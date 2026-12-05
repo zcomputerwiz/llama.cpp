@@ -1700,6 +1700,29 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
 }
 
+static bool common_draft_needs_mtp(const common_params & params) {
+    if (!params.speculative.has_dft()) {
+        return false;
+    }
+    const std::string & path = params.speculative.draft.mparams.path;
+    if (path.empty()) {
+        return false;
+    }
+    struct gguf_init_params gguf_params = {
+        /*.no_alloc = */ true,
+        /*.ctx      = */ nullptr,
+    };
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return false;
+    }
+    const int64_t key_id = gguf_find_key(gguf_ctx.get(), "dflash.mtp_prefix_rank");
+    if (key_id < 0 || gguf_get_kv_type(gguf_ctx.get(), key_id) != GGUF_TYPE_UINT32) {
+        return false;
+    }
+    return gguf_get_val_u32(gguf_ctx.get(), key_id) > 0;
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -1734,7 +1757,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    mparams.load_mtp                    = params.load_mtp ||
+            std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
+            common_draft_needs_mtp(params);
 
     return mparams;
 }
