@@ -531,22 +531,25 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers_qwen4_hc(ggml_tensor 
         const int64_t n_blocks = ubatch.n_seqs_unq;
         GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
         const int64_t tokens_per_block = n_tokens / n_blocks;
-        GGML_ASSERT(tokens_per_block >= 2);
+        if (tokens_per_block >= 2) {
+            // inject low-rank MTP T1 residual into slot 1 of each draft block
+            ggml_tensor * h_slot1 = ggml_cont(ctx0,
+                    ggml_view_2d(ctx0, inp_mtp_state, n_embd, n_blocks,
+                            tokens_per_block * inp_mtp_state->nb[1], inp_mtp_state->nb[1]));
+            ggml_tensor * h_norm = ggml_rms_norm(ctx0, h_slot1, hparams.dflash_mtp_prefix_eps);
+            h_norm = ggml_mul(ctx0, h_norm, model.dflash_mtp_prefix_norm);
 
-        // inject low-rank MTP T1 residual into slot 1 of each draft block
-        ggml_tensor * h_slot1 = ggml_cont(ctx0,
-                ggml_view_2d(ctx0, inp_mtp_state, n_embd, n_blocks,
-                        tokens_per_block * inp_mtp_state->nb[1], inp_mtp_state->nb[1]));
-        ggml_tensor * h_norm = ggml_rms_norm(ctx0, h_slot1, hparams.dflash_mtp_prefix_eps);
-        h_norm = ggml_mul(ctx0, h_norm, model.dflash_mtp_prefix_norm);
+            ggml_tensor * delta = build_lora_mm(model.dflash_mtp_prefix_down, h_norm);
+            delta = build_lora_mm(model.dflash_mtp_prefix_up, delta);
 
-        ggml_tensor * delta = build_lora_mm(model.dflash_mtp_prefix_down, h_norm);
-        delta = build_lora_mm(model.dflash_mtp_prefix_up, delta);
-
-        delta = ggml_reshape_3d(ctx0, delta, n_embd, 1, n_blocks);
-        delta = ggml_pad_ext(ctx0, delta, 0, 0, 1, tokens_per_block - 2, 0, 0, 0, 0);
-        delta = ggml_reshape_2d(ctx0, delta, n_embd, n_tokens);
-        inpL  = ggml_add(ctx0, inpL, delta);
+            delta = ggml_reshape_3d(ctx0, delta, n_embd, 1, n_blocks);
+            delta = ggml_pad_ext(ctx0, delta, 0, 0, 1, tokens_per_block - 2, 0, 0, 0, 0);
+            delta = ggml_reshape_2d(ctx0, delta, n_embd, n_tokens);
+            inpL  = ggml_add(ctx0, inpL, delta);
+        } else {
+            // reserve/dummy single-token graphs keep inp_mtp_state attached without slot-1 slicing
+            inpL = ggml_add(ctx0, inpL, ggml_scale(ctx0, inp_mtp_state, 0.0f));
+        }
     }
     cb(inpL, "inp_noise_embd", -1);
 
