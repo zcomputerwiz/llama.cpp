@@ -746,12 +746,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (is_dsv4 || hparams.n_vocab_unpadded > 0) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_NONE);
         }
         if (std::regex_match(tensor_name, pattern_output_bias)) {
             const ggml_tensor * output_weight = ud->model->get_tensor("output.weight");
             GGML_ASSERT(output_weight != nullptr);
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_NONE);
         }
 
         // everything else
@@ -1149,7 +1149,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         memset(split_state.ne, 0, sizeof(split_state.ne));
         split_state.nr[0] = 1;
         split_state.n_segments = 1;
-        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+            const float * tensor_split = ud->model->tensor_split();
+            size_t j_owner = 0;
+            if (tensor_split != nullptr) {
+                for (size_t j = 1; j < ud->n_devices; j++) {
+                    if (tensor_split[j] > tensor_split[j_owner]) {
+                        j_owner = j;
+                    }
+                }
+            }
+            split_state.ne[j_owner] = 1;
+        } else if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
             GGML_ASSERT(tc.tensor_axis_0 != tensor);
             const ggml_backend_meta_split_state source_split_state = llama_meta_device_get_split_state(tc.tensor_axis_0, userdata);
             GGML_ASSERT(source_split_state.axis >= 0 && source_split_state.axis < GGML_MAX_DIMS);
