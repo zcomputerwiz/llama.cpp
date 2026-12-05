@@ -207,6 +207,7 @@ llama_context::llama_context(
     cparams.embeddings              = params.embeddings;
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
+    cparams.embeddings_mtp_head     = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
 
@@ -1509,8 +1510,8 @@ void llama_context::layer_inp_dev_alloc() {
     }
 
     int64_t n_layer_inp = 0;
-    for (bool enabled : cparams.embeddings_layer_inp) {
-        n_layer_inp += enabled ? 1 : 0;
+    for (auto src : cparams.embeddings_layer_inp) {
+        n_layer_inp += src != LLAMA_LAYER_INPUT_NONE ? 1 : 0;
     }
     if (n_layer_inp == 0) {
         return;
@@ -1548,6 +1549,18 @@ void llama_context::layer_inp_dev_alloc() {
         ev_layer_inp_written.reset(ggml_backend_event_new(layer_inp_dev_dev));
         ev_layer_inp_read.reset(ggml_backend_event_new(layer_inp_dev_dev));
         ev_layer_inp_read_recorded = false;
+    }
+    if (!layer_inp_backend || !ev_layer_inp_written || !ev_layer_inp_read) {
+        LLAMA_LOG_WARN("%s: layer input device events unavailable, using host copies\n", __func__);
+        cparams.embeddings_layer_inp_dev = false;
+        layer_inp_dev     = nullptr;
+        layer_inp_dev_dev = nullptr;
+        layer_inp_backend = nullptr;
+        ev_layer_inp_written.reset();
+        ev_layer_inp_read.reset();
+        ev_layer_inp_read_recorded = false;
+        buf_layer_inp_dev.reset();
+        ctx_layer_inp_dev.reset();
     }
 }
 
@@ -1689,6 +1702,13 @@ bool llama_context::supports_state_row() const {
 
 void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
+}
+
+void llama_context::set_embeddings_mtp_head(bool value) {
+    if (cparams.embeddings_mtp_head != value) {
+        sched_need_reserve = true;
+    }
+    cparams.embeddings_mtp_head = value;
 }
 
 void llama_context::set_causal_attn(bool value) {
@@ -2673,8 +2693,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         embd_nextn.size = (size_t) n_embd_out * n_batch;
     }
 
-    for (bool enabled : cparams.embeddings_layer_inp) {
-        if (enabled && !cparams.embeddings_layer_inp_dev) {
+    for (auto src : cparams.embeddings_layer_inp) {
+        if (src != LLAMA_LAYER_INPUT_NONE && !cparams.embeddings_layer_inp_dev) {
             embd_layer_inp_float_count += (size_t) n_embd * n_batch;
         }
     }
@@ -4788,13 +4808,17 @@ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool valu
 
 void llama_set_embeddings_layer_inp_for_draft(llama_context * ctx, uint32_t lid, llama_dflash_variant variant) {
     const auto & target = ctx->get_model();
-    const bool attn_mix = target.arch == LLM_ARCH_QWEN4EXP && target.type == LLM_TYPE_35B_A3B &&
+    const bool attn_mix = target.arch == LLM_ARCH_QWEN4EXP &&
                           variant == LLAMA_DFLASH_VARIANT_DFLASH2;
     ctx->set_embeddings_layer_inp(lid, attn_mix ? LLAMA_LAYER_INPUT_ATTN_MIX : LLAMA_LAYER_INPUT_DEFAULT);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_embeddings_mtp_head(llama_context * ctx, bool value) {
+    ctx->set_embeddings_mtp_head(value);
 }
 
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {

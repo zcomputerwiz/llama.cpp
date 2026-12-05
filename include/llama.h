@@ -704,6 +704,11 @@ extern "C" {
     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
     LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
 
+    // DMTP draft model queries: true when the DFlash draft conditions slot 1 on a target MTP head state
+    LLAMA_API bool     llama_model_dflash_has_mtp_prefix(const struct llama_model * model);
+    LLAMA_API bool     llama_model_dflash_mask_consecutive(const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_dflash_tail_slots(const struct llama_model * model);
+
     // returns pointer to the target-model layer indices
     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
     // returns the number of extracted layers from target model
@@ -1191,6 +1196,9 @@ extern "C" {
     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
+
+    // Output the normalized MTP head input (before lm_head) in h_nextn instead of the post-layer HC residual
+    LLAMA_API void llama_set_embeddings_mtp_head(struct llama_context * ctx, bool value);
 
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);

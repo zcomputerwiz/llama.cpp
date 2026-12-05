@@ -1118,6 +1118,7 @@ private:
 
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
+    llama_context * ctx_mtp   = nullptr;
 
     common_speculative_init_result_ptr spec_init;
 
@@ -1173,6 +1174,7 @@ private:
         spec_init.reset();
 
         ctx_dft   = nullptr;
+        ctx_mtp   = nullptr;
         model_dft = nullptr;
 
         llama_init.reset();
@@ -1382,6 +1384,7 @@ private:
                 spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
                 model_dft = spec_init->model();
                 ctx_dft   = spec_init->context();
+                ctx_mtp   = spec_init->context_mtp();
 
                 if (has_draft && model_dft == nullptr) {
                     SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
@@ -1395,6 +1398,7 @@ private:
 
                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
+                params_base.speculative.draft.ctx_mtp = ctx_mtp;
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
@@ -1546,6 +1550,7 @@ private:
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
+            ctx_mtp   = nullptr;
             model_dft = nullptr;
         }
 
@@ -1560,7 +1565,7 @@ private:
             slot.id      = i;
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
-            slot.mem.init(ctx_tgt, ctx_dft);
+            slot.mem.init(ctx_tgt, ctx_dft, ctx_mtp);
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
 
@@ -2962,6 +2967,9 @@ private:
     size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+        }
+        if (ctx_mtp != nullptr) {
+            llama_memory_seq_rm(llama_get_memory(ctx_mtp), slot.id, -1, -1);
         }
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;

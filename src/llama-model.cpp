@@ -444,7 +444,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
-        (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
+        (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0 && hparams.hc_low_rank == 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
 
     // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
@@ -3430,7 +3430,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_DFLASH:
             {
                 // DSV4 and ML4 DSpark stages store a single MLA-style K per position (window = the draft ring)
-                if (hparams.dsv4_hc_mult > 0 || hparams.n_lora_kv > 0) {
+                if ((hparams.dsv4_hc_mult > 0 && hparams.hc_low_rank == 0) || hparams.n_lora_kv > 0) {
                     GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
                     res = new llama_kv_cache_iswa(
@@ -3809,6 +3809,18 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }
 
+bool llama_model_dflash_has_mtp_prefix(const llama_model * model) {
+    return model && model->arch == LLM_ARCH_DFLASH && model->hparams.dflash_mtp_prefix_rank > 0;
+}
+
+bool llama_model_dflash_mask_consecutive(const llama_model * model) {
+    return model && model->hparams.dflash_mask_consecutive;
+}
+
+uint32_t llama_model_dflash_tail_slots(const llama_model * model) {
+    return model ? model->hparams.dflash_tail_slots : 0;
+}
+
 int32_t llama_model_n_head(const llama_model * model) {
     return model->hparams.n_head();
 }
@@ -4040,7 +4052,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
                 return LLAMA_ROPE_TYPE_MROPE;
             }
             // DSV4 and ML4 DSpark drafters use normal RoPE; legacy DFlash backbones are NeoX
-            return model->hparams.dsv4_hc_mult > 0 || model->hparams.n_lora_kv > 0 ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NEOX;
+            return (model->hparams.dsv4_hc_mult > 0 && model->hparams.hc_low_rank == 0) || model->hparams.n_lora_kv > 0 ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_SENSENOVA_U1:
         case LLM_ARCH_QWEN2VL:

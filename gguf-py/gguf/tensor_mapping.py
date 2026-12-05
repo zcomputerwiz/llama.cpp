@@ -463,6 +463,7 @@ class TensorNameMap:
 
         MODEL_TENSOR.ATTN_GATE: (
             "model.layers.{bid}.self_attn.gate_proj", # afmoe muse-glimmer
+            "model.layers.{bid}.self_attn.output_gate_proj", # dflash2 hc
             "model.layers.{bid}.linear_attn.in_proj_z",  # qwen3.5
             "layers.{bid}.linear_attn.in_proj_z",        # qwen3.5 text
             "model.layers.{bid}.self_attn.g_proj",    # step3.5 head-wise attention gate
@@ -3542,6 +3543,50 @@ class TensorNameMap:
             ),
             MODEL_TENSOR.PLE_CONV1D: (
                 "model.layers.{bid}.ple.conv1d",
+            ),
+        },
+        MODEL_ARCH.DFLASH: {
+            MODEL_TENSOR.HC_ATTN_NORM: (
+                "model.layers.{bid}.attn_hc.hc_norm",
+            ),
+            MODEL_TENSOR.HC_ATTN_DOWN: (
+                "model.layers.{bid}.attn_hc.input_mix_weight_down",
+            ),
+            MODEL_TENSOR.HC_ATTN_UP: (
+                "model.layers.{bid}.attn_hc.input_mix_weight_up",
+            ),
+            MODEL_TENSOR.HC_ATTN_INJECT: (
+                "model.layers.{bid}.attn_hc.block_inject_weight",
+            ),
+            MODEL_TENSOR.HC_FFN_NORM: (
+                "model.layers.{bid}.mlp_hc.hc_norm",
+            ),
+            MODEL_TENSOR.HC_FFN_DOWN: (
+                "model.layers.{bid}.mlp_hc.input_mix_weight_down",
+            ),
+            MODEL_TENSOR.HC_FFN_UP: (
+                "model.layers.{bid}.mlp_hc.input_mix_weight_up",
+            ),
+            MODEL_TENSOR.HC_FFN_INJECT: (
+                "model.layers.{bid}.mlp_hc.block_inject_weight",
+            ),
+            MODEL_TENSOR.HC_HEAD_NORM: (
+                "model.hc_mixer.hc_norm",
+            ),
+            MODEL_TENSOR.HC_HEAD_DOWN: (
+                "model.hc_mixer.input_mix_weight_down",
+            ),
+            MODEL_TENSOR.HC_HEAD_UP: (
+                "model.hc_mixer.input_mix_weight_up",
+            ),
+            MODEL_TENSOR.DFLASH_MTP_PREFIX_NORM: (
+                "model.mtp_prefix_conditioner.norm",
+            ),
+            MODEL_TENSOR.DFLASH_MTP_PREFIX_DOWN: (
+                "model.mtp_prefix_conditioner.down_proj",
+            ),
+            MODEL_TENSOR.DFLASH_MTP_PREFIX_UP: (
+                "model.mtp_prefix_conditioner.proj",
             ),
         },
     }

@@ -177,6 +177,12 @@ class Keys:
         SELECTOR_RANK                     = "{arch}.selector_rank"
         SELECTOR_TOP_K                    = "{arch}.selector_top_k"
         SELECTOR_SOFTCAP_AFTER_CORRECTION = "{arch}.selector_softcap_after_correction"
+        CLIP_ATTN_OUTPUT                  = "{arch}.clip_attn_output"
+        CLIP_MLP_OUTPUT                   = "{arch}.clip_mlp_output"
+        MASK_CONSECUTIVE                  = "{arch}.mask_consecutive"
+        MTP_PREFIX_RANK                   = "{arch}.mtp_prefix_rank"
+        MTP_PREFIX_EPS                    = "{arch}.mtp_prefix_eps"
+        TAIL_SLOTS                        = "{arch}.tail_slots"
         SAMPLE_FROM_ANCHOR                = "{arch}.sample_from_anchor"
         HAS_CONFIDENCE_HEAD               = "{arch}.has_confidence_head"
         HAS_MARKOV_CONTEXT                = "{arch}.has_markov_context"
@@ -1568,6 +1574,9 @@ class MODEL_TENSOR(IntEnum):
     DFLASH_ATTN_K_CTX      = auto()  # per-layer context K projection
     DFLASH_ATTN_V_CTX      = auto()  # per-layer context V projection
     DFLASH_ATTN_K_CTX_NORM = auto()
+    DFLASH_MTP_PREFIX_NORM = auto()
+    DFLASH_MTP_PREFIX_DOWN = auto()
+    DFLASH_MTP_PREFIX_UP   = auto()
     LILICORR_TOKEN_PROJ           = auto()
     LILICORR_PASS_HIDDEN_PROJ     = auto()
     LILICORR_SLOT_EMBD            = auto()
@@ -2641,6 +2650,9 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.DFLASH_ATTN_K_CTX:         "blk.{bid}.attn_k_ctx",
     MODEL_TENSOR.DFLASH_ATTN_V_CTX:         "blk.{bid}.attn_v_ctx",
     MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM:    "blk.{bid}.attn_k_ctx_norm",
+    MODEL_TENSOR.DFLASH_MTP_PREFIX_NORM:    "mtp_prefix_norm",
+    MODEL_TENSOR.DFLASH_MTP_PREFIX_DOWN:    "mtp_prefix_down",
+    MODEL_TENSOR.DFLASH_MTP_PREFIX_UP:      "mtp_prefix_up",
     MODEL_TENSOR.LILICORR_TOKEN_PROJ:                   "lilicorr.token_proj",
     MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ:             "lilicorr.pass_hidden_proj",
     MODEL_TENSOR.LILICORR_SLOT_EMBD:                    "lilicorr.slot_embedding",
@@ -6686,6 +6698,7 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.ATTN_KV_A_NORM,
         MODEL_TENSOR.ATTN_K_B,
         MODEL_TENSOR.ATTN_V_B,
+        MODEL_TENSOR.ATTN_GATE,
         MODEL_TENSOR.HC_ATTN_FN,
         MODEL_TENSOR.HC_ATTN_BASE,
         MODEL_TENSOR.HC_ATTN_SCALE,
@@ -6695,6 +6708,19 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.HC_HEAD_FN,
         MODEL_TENSOR.HC_HEAD_BASE,
         MODEL_TENSOR.HC_HEAD_SCALE,
+        MODEL_TENSOR.HC_HEAD_NORM,
+        MODEL_TENSOR.HC_HEAD_DOWN,
+        MODEL_TENSOR.HC_HEAD_UP,
+        MODEL_TENSOR.HC_ATTN_NORM,
+        MODEL_TENSOR.HC_ATTN_DOWN,
+        MODEL_TENSOR.HC_ATTN_UP,
+        MODEL_TENSOR.HC_ATTN_INJECT,
+        MODEL_TENSOR.HC_ATTN_DOWN_INJECT,
+        MODEL_TENSOR.HC_FFN_NORM,
+        MODEL_TENSOR.HC_FFN_DOWN,
+        MODEL_TENSOR.HC_FFN_UP,
+        MODEL_TENSOR.HC_FFN_INJECT,
+        MODEL_TENSOR.HC_FFN_DOWN_INJECT,
         MODEL_TENSOR.FFN_NORM,
         MODEL_TENSOR.FFN_GATE,
         MODEL_TENSOR.FFN_DOWN,
@@ -6730,6 +6756,9 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.DFLASH_ATTN_K_CTX,
         MODEL_TENSOR.DFLASH_ATTN_V_CTX,
         MODEL_TENSOR.DFLASH_ATTN_K_CTX_NORM,
+        MODEL_TENSOR.DFLASH_MTP_PREFIX_NORM,
+        MODEL_TENSOR.DFLASH_MTP_PREFIX_DOWN,
+        MODEL_TENSOR.DFLASH_MTP_PREFIX_UP,
         MODEL_TENSOR.LILICORR_TOKEN_PROJ,
         MODEL_TENSOR.LILICORR_PASS_HIDDEN_PROJ,
         MODEL_TENSOR.LILICORR_SLOT_EMBD,

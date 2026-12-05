@@ -893,7 +893,12 @@ class DFlashModel(Qwen3Model):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
-        if self.target_model_dir is not None:
+        self._target_is_gguf = (
+            self.target_model_dir is not None
+            and self.target_model_dir.is_file()
+            and self.target_model_dir.suffix.lower() == ".gguf"
+        )
+        if self.target_model_dir is not None and not self._target_is_gguf:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
             self._target_is_inkling2 = target_arch.startswith("Inkling2")
@@ -907,6 +912,26 @@ class DFlashModel(Qwen3Model):
                 if (loop := target_hparams.get("loop_config")) is not None:
                     self._target_n_visits += (loop["num_passes"] - 1) * (loop["core_end"] - loop["core_start"])
 
+    def _set_vocab_from_gguf(self) -> None:
+        assert self.target_model_dir is not None
+        reader = gguf.GGUFReader(self.target_model_dir)
+        copied = 0
+        for key, field in reader.fields.items():
+            if not key.startswith("tokenizer.") or not field.types:
+                continue
+            vtype = field.types[0]
+            sub_type = field.types[-1] if vtype == gguf.GGUFValueType.ARRAY else None
+            self.gguf_writer.add_key_value(key, field.contents(), vtype, sub_type)
+            copied += 1
+        if copied == 0:
+            raise ValueError(f"No tokenizer.* metadata found in target GGUF: {self.target_model_dir}")
+        tokens_field = reader.get_field(gguf.Keys.Tokenizer.LIST)
+        if tokens_field is not None:
+            n_tokens_target = len(tokens_field.data)
+            vocab_size = self.hparams.get("vocab_size")
+            if vocab_size is not None and n_tokens_target != vocab_size:
+                logger.warning(f"DFlash: target GGUF tokenizer has {n_tokens_target} tokens vs draft vocab_size {vocab_size}")
+
     def set_vocab(self):
         if self.target_model_dir is None:
             raise ValueError(
@@ -914,32 +939,36 @@ class DFlashModel(Qwen3Model):
                 "Please provide the path to the target model directory containing the tokenizer."
             )
         logger.info(f"DFlash: Using tokenizer from target model: {self.target_model_dir}")
-        # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
-        # own tokenizer logic, not the Qwen default).
-        from . import get_model_class
-        with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
-            target_hparams = json.load(f)
-        target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
-        target_cls = get_model_class(target_arch)
-
-        if target_cls.model_arch == gguf.MODEL_ARCH.QWEN4EXP:
-            from .qwen4exp import write_qwen4_vocab
-            write_qwen4_vocab(self, self.target_model_dir)
+        if self._target_is_gguf:
+            self._set_vocab_from_gguf()
         else:
-            original_dir = self.dir_model
-            self.dir_model = self.target_model_dir
-            try:
-                if target_cls is type(self):
-                    super().set_vocab()
-                else:
-                    if target_arch == "NemotronHForCausalLM":
-                        setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-                    target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
-            finally:
-                self.dir_model = original_dir
+            # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
+            # own tokenizer logic, not the Qwen default).
+            from . import get_model_class
+            with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
+                target_hparams = json.load(f)
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            target_cls = get_model_class(target_arch)
+
+            if target_cls.model_arch == gguf.MODEL_ARCH.QWEN4EXP:
+                from .qwen4exp import write_qwen4_vocab
+                write_qwen4_vocab(self, self.target_model_dir)
+            else:
+                original_dir = self.dir_model
+                self.dir_model = self.target_model_dir
+                try:
+                    if target_cls is type(self):
+                        super().set_vocab()
+                    else:
+                        if target_arch == "NemotronHForCausalLM":
+                            setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+                        target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+                finally:
+                    self.dir_model = original_dir
 
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
+            self.gguf_writer.remove_key(gguf.Keys.Tokenizer.MASK_ID)
             self.gguf_writer.add_mask_token_id(mask_token_id)
 
     def set_gguf_parameters(self):
@@ -979,7 +1008,7 @@ class DFlashModel(Qwen3Model):
         embedding_scale = dflash_config.get(
             "input_embedding_scale", self.hparams.get("input_embedding_scale")
         )
-        if embedding_scale is None and self.target_model_dir is not None:
+        if embedding_scale is None and self.target_model_dir is not None and not self._target_is_gguf:
             # the draft shares the target's token embeddings, and Gemma scales them by sqrt(hidden_size) in the forward pass
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Gemma"):
@@ -987,6 +1016,26 @@ class DFlashModel(Qwen3Model):
                 embedding_scale = target_hparams["hidden_size"] ** 0.5
         if embedding_scale is not None:
             self.gguf_writer.add_embedding_scale(float(embedding_scale))
+
+        if dflash_config.get("use_hc", False):
+            self.gguf_writer.add_hyper_connection_count(int(dflash_config.get("hc_count", 4)))
+            self.gguf_writer.add_hyper_connection_low_rank(int(dflash_config.get("hc_lowrank", 256)))
+
+        if (clip_attn := dflash_config.get("clip_attn_output")) is not None and float(clip_attn) > 0:
+            self.gguf_writer.add_dflash_clip_attn_output(float(clip_attn))
+        if (clip_mlp := dflash_config.get("clip_mlp_output")) is not None and float(clip_mlp) > 0:
+            self.gguf_writer.add_dflash_clip_mlp_output(float(clip_mlp))
+
+        if dflash_config.get("mask_mode") == "consecutive":
+            self.gguf_writer.add_dflash_mask_consecutive(True)
+
+        if dflash_config.get("mtp_t1_residual") or dflash_config.get("mtp_prefix") or dflash_config.get("mtp"):
+            mtp_rank = int(dflash_config.get("mtp_t1_residual_rank") or dflash_config.get("mtp_prefix_rank") or 256)
+            mtp_eps = float(dflash_config.get("mtp_t1_residual_eps", dflash_config.get("mtp_prefix_eps", self.hparams.get("rms_norm_eps", 1e-6))))
+            tail_slots = int(dflash_config.get("dflash_proposal_token_count", 6))
+            self.gguf_writer.add_dflash_mtp_prefix_rank(mtp_rank)
+            self.gguf_writer.add_dflash_mtp_prefix_eps(mtp_eps)
+            self.gguf_writer.add_dflash_tail_slots(tail_slots)
 
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
         if target_layer_ids:
@@ -999,9 +1048,9 @@ class DFlashModel(Qwen3Model):
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
         sliding_window = dflash_config.get("swa_window_size") or self.hparams.get("sliding_window")
         layer_types = self.hparams.get("layer_types")
-        if use_sliding_window and sliding_window:
-            is_swa = ([True] * self.block_count if dflash_config.get("use_swa", False)
-                      else [lt == "sliding_attention" for lt in layer_types or []])
+        if (use_sliding_window or layer_types) and sliding_window:
+            is_swa = ([lt == "sliding_attention" for lt in layer_types]
+                      if layer_types else [True] * self.block_count)
             self.gguf_writer.add_sliding_window(sliding_window)
             self.gguf_writer.add_sliding_window_pattern(is_swa)
 
@@ -1015,7 +1064,10 @@ class DFlashModel(Qwen3Model):
         # degenerate sections [n_rot/2, 0, 0, 0]
         if self._target_uses_mrope():
             head_dim = self.hparams.get("head_dim") or self.hparams["hidden_size"] // self.hparams["num_attention_heads"]
-            self.gguf_writer.add_rope_dimension_sections([head_dim // 2, 0, 0, 0])
+            partial_rotary_factor = self.rope_parameters.get("partial_rotary_factor") or dflash_config.get("partial_rotary_factor")
+            n_rot = int(head_dim * partial_rotary_factor) if partial_rotary_factor is not None else head_dim
+            self.gguf_writer.remove_key(gguf.Keys.Rope.DIMENSION_SECTIONS.format(arch=gguf.MODEL_ARCH_NAMES[self.model_arch]))
+            self.gguf_writer.add_rope_dimension_sections([n_rot // 2, 0, 0, 0])
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         yield from super().generate_extra_tensors()
@@ -1078,8 +1130,17 @@ class DFlashModel(Qwen3Model):
         yield embedding_name, embeddings
 
     def _target_uses_mrope(self) -> bool:
+        if "mrope_section" in self.rope_parameters:
+            return True
         if self.target_model_dir is None:
             return False
+        if self._target_is_gguf:
+            reader = gguf.GGUFReader(self.target_model_dir)
+            arch_field = reader.get_field(gguf.Keys.General.ARCHITECTURE)
+            if arch_field is None:
+                return False
+            arch = arch_field.contents()
+            return reader.get_field(gguf.Keys.Rope.DIMENSION_SECTIONS.format(arch=arch)) is not None
         with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
             cfg = json.load(f)
         cfg = cfg.get("text_config", cfg)
@@ -1111,6 +1172,16 @@ class DFlashModel(Qwen3Model):
             head_dim = self.hparams["head_dim"]
             shape = data_torch.shape
             data_torch = data_torch.reshape(-1, head_dim // 2, 2, *shape[1:]).transpose(1, 2).reshape(shape)
+
+        # fold zero-centered Gemma RMSNorm offsets (+1.0) so runtime uses standard RMSNorm
+        dflash_config = self.hparams.get("dflash_config", {})
+        zcg = dflash_config.get("zero_centered_gamma") or {}
+        if name == "model.hidden_norm.weight" and zcg.get("hidden_norm", False):
+            data_torch = data_torch + 1.0
+        elif zcg.get("block_norms", False) and name.endswith(("self_attn.q_norm.weight", "self_attn.k_norm.weight")):
+            data_torch = data_torch + 1.0
+        elif dflash_config.get("use_hc", False) and name.endswith((".attn_hc.hc_norm.weight", ".mlp_hc.hc_norm.weight", "hc_mixer.hc_norm.weight")):
+            data_torch = data_torch + 1.0
 
         if name in (
             "model.candidate_selector.predecessor_codebook",

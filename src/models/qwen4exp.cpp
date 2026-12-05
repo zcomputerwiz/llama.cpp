@@ -504,6 +504,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    const auto capture_final = cparams.embeddings_layer_inp[n_layer];
+
     for (int il = 0; il < n_layer; ++il) {
         const auto capture = cparams.embeddings_layer_inp[il];
         if (capture == LLAMA_LAYER_INPUT_DEFAULT) {
@@ -537,7 +539,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids) && capture_final == LLAMA_LAYER_INPUT_NONE) {
             // everything below is per token, so drop the rows that produce no output
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
             attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
@@ -567,12 +569,28 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         cb(res_hc, "l_last", il);
     }
 
+    if (capture_final == LLAMA_LAYER_INPUT_DEFAULT) {
+        res->t_layer_inp[n_layer] = hc_stream_mean(ctx0, res_hc);
+        cb(res->t_layer_inp[n_layer], "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
+        if (crop_before_nextn(inp_out_ids)) {
+            res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+            res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+            res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+        }
+    }
+
     // the MTP head reads the hc-wide residual, before the final mixer
-    res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+    if (capture_final == LLAMA_LAYER_INPUT_ATTN_MIX) {
+        ggml_tensor * h_flat = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+        res->t_h_nextn = crop_before_nextn(inp_out_ids) ? ggml_get_rows(ctx0, h_flat, inp_out_ids) : h_flat;
+    } else {
+        res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+    }
     cb(res->t_h_nextn, "h_nextn", -1);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
-    if (crop_after_nextn(inp_out_ids)) {
+    if (capture_final != LLAMA_LAYER_INPUT_ATTN_MIX && crop_after_nextn(inp_out_ids)) {
         res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
         res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
         res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
@@ -583,6 +601,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             model.hc_head_norm, model.hc_head_down, model.hc_head_up,
             nullptr, nullptr, -1);
     ggml_tensor * cur = head_mix.cur;
+
+    if (capture_final == LLAMA_LAYER_INPUT_ATTN_MIX) {
+        res->t_layer_inp[n_layer] = cur;
+        cb(cur, "layer_inp", n_layer);
+        ggml_build_forward_expand(gf, cur);
+        if (crop_before_nextn(inp_out_ids) || crop_after_nextn(inp_out_ids)) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
@@ -671,14 +698,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // the next draft step reads this residual as its h
     ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
     ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
-    res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
-    cb(res->t_h_nextn, "h_nextn", il);
-    ggml_build_forward_expand(gf, res->t_h_nextn);
+    if (!cparams.embeddings_mtp_head) {
+        res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
+        cb(res->t_h_nextn, "h_nextn", il);
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+    }
 
     hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
             layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
             nullptr, nullptr, il);
     cur = head_mix.cur;
+    if (cparams.embeddings_mtp_head) {
+        res->t_h_nextn = ggml_pad(ctx0, cur, n_embd * (hc - 1), 0, 0, 0);
+        cb(res->t_h_nextn, "h_nextn_mtp_head", il);
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+    }
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 

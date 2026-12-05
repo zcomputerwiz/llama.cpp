@@ -35,6 +35,13 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
+    ml.get_key(LLM_KV_DFLASH_CLIP_ATTN_OUTPUT, hparams.dflash_clip_attn_output, false);
+    ml.get_key(LLM_KV_DFLASH_CLIP_MLP_OUTPUT,  hparams.dflash_clip_mlp_output,  false);
+    ml.get_key(LLM_KV_DFLASH_MASK_CONSECUTIVE, hparams.dflash_mask_consecutive, false);
+    ml.get_key(LLM_KV_DFLASH_MTP_PREFIX_RANK,  hparams.dflash_mtp_prefix_rank,  false);
+    hparams.dflash_mtp_prefix_eps = hparams.f_norm_rms_eps;
+    ml.get_key(LLM_KV_DFLASH_MTP_PREFIX_EPS,   hparams.dflash_mtp_prefix_eps,   false);
+    ml.get_key(LLM_KV_DFLASH_TAIL_SLOTS,       hparams.dflash_tail_slots,       false);
 
     const bool has_markov   = ml.get_tensor_meta("markov_w1.weight")       != nullptr;
     const bool has_selector = ml.get_tensor_meta("selector_hidden.weight") != nullptr;
@@ -68,20 +75,27 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     }
     LLAMA_LOG_INFO("%s: DFlash extract_layers = [%s]\n", __func__, layers.c_str());
 
-    ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
-    if (hparams.dsv4_hc_mult > 0) {
+    ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT,    hparams.dsv4_hc_mult, false);
+    ml.get_key(LLM_KV_HYPER_CONNECTION_LOW_RANK, hparams.hc_low_rank,  false);
+    if (hparams.dsv4_hc_mult > 0 && hparams.hc_low_rank > 0) {
+        backbone = BACKBONE_QWEN4_HC;
+    } else if (hparams.dsv4_hc_mult > 0) {
         load_hparams_dsv4(ml);
         backbone = hparams.dsv4_hc_single_pass ? BACKBONE_DSV41 : BACKBONE_DSV4;
     } else if (ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv, false)) {
         load_hparams_mistral_large4(ml);
         backbone = BACKBONE_MISTRAL_LARGE4;
-    } else if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
-        // optional interleaved sliding-window attention with per-layer pattern array.
-        // DFlash has a single rope, so the SWA rope == main rope.
-        hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
-        ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
-        hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
-        hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+    }
+
+    if (backbone == BACKBONE_BASE || backbone == BACKBONE_QWEN4_HC) {
+        if (ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false) && hparams.n_swa > 0) {
+            // optional interleaved sliding-window attention with per-layer pattern array.
+            // DFlash has a single rope, so the SWA rope == main rope.
+            hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
+            ml.get_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, hparams.is_swa_impl);
+            hparams.rope_freq_base_train_swa  = hparams.rope_freq_base_train;
+            hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+        }
     }
 
     ml.get_key_or_arr(LLM_KV_ATTENTION_ROPE_PATTERN, hparams.rope_pattern, hparams.n_layer(), false);
@@ -117,7 +131,11 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
 
     fc              = create_tensor(tn(LLM_TENSOR_FC,              "weight"), { n_embd_inp, n_embd }, fc_flags);
     output_norm_enc = create_tensor(tn(LLM_TENSOR_ENC_OUTPUT_NORM, "weight"), { n_embd }, fc_flags); // encoder hidden_norm (after fc)
-    output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, 0); // decoder final norm
+    output_norm     = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,    "weight"), { n_embd }, backbone == BACKBONE_QWEN4_HC ? TENSOR_NOT_REQUIRED : 0); // decoder final norm
+
+    if (hparams.dflash_mtp_prefix_rank > 0) {
+        load_tensors_dmtp_prefix();
+    }
 
     // optional: norm of the anchor embedding
     tok_norm        = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD_NORM, "weight", 0), { n_embd }, TENSOR_NOT_REQUIRED);
@@ -131,12 +149,13 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case BACKBONE_DSV4:
         case BACKBONE_DSV41:          load_tensors_layers_dsv4();           break;
         case BACKBONE_MISTRAL_LARGE4: load_tensors_layers_mistral_large4(); break;
+        case BACKBONE_QWEN4_HC:       load_tensors_layers_qwen4_hc();       break;
     }
 }
 
 uint32_t llama_model_dflash::graph_nodes_per_tensor() const {
     if (hparams.dsv4_hc_mult > 0) {
-        return 32;
+        return std::max<uint32_t>(32u, 16u * std::max<uint32_t>(1u, hparams.dflash_block_size / 8u));
     }
     if (hparams.dflash_selector_rank > 0) {
         // DFlash2's convolutions and selector are shape work rather than matmuls,
@@ -185,6 +204,63 @@ void llama_model_dflash::load_tensors_layers_base() {
             layer.dflash_wv_ctx          = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_V_CTX,      "weight", i), { n_embd, n_embd_v_gqa }, 0);
             layer.dflash_attn_k_ctx_norm = create_tensor(tn(LLM_TENSOR_DFLASH_ATTN_K_CTX_NORM, "weight", i), { n_embd_head_k }, 0);
         }
+    }
+}
+
+void llama_model_dflash::load_tensors_dmtp_prefix() {
+    LLAMA_LOAD_LOCALS;
+
+    const int64_t rank = hparams.dflash_mtp_prefix_rank;
+    if (rank <= 0) {
+        return;
+    }
+
+    dflash_mtp_prefix_norm = create_tensor(tn(LLM_TENSOR_DFLASH_MTP_PREFIX_NORM, "weight"), { n_embd }, 0);
+    dflash_mtp_prefix_down = create_tensor(tn(LLM_TENSOR_DFLASH_MTP_PREFIX_DOWN, "weight"), { n_embd, rank }, 0);
+    dflash_mtp_prefix_up   = create_tensor(tn(LLM_TENSOR_DFLASH_MTP_PREFIX_UP,   "weight"), { rank, n_embd }, 0);
+}
+
+void llama_model_dflash::load_tensors_layers_qwen4_hc() {
+    LLAMA_LOAD_LOCALS;
+
+    const int64_t hc     = hparams.dsv4_hc_mult;
+    const int64_t hc_dim = hc * n_embd;
+    const int64_t hc_lr  = hparams.hc_low_rank;
+
+    hc_head_norm = create_tensor(tn(LLM_TENSOR_HC_HEAD_NORM, "weight"), { n_embd, hc }, TENSOR_ALLOW_RESHAPE | TENSOR_NOT_REQUIRED);
+    if (hc_head_norm) {
+        hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, 0);
+        hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, 0);
+    }
+
+    for (int i = 0; i < n_layer; ++i) {
+        auto & layer = layers[i];
+
+        layer.hc_attn_norm   = create_tensor(tn(LLM_TENSOR_HC_ATTN_NORM,   "weight", i), { n_embd, hc }, TENSOR_ALLOW_RESHAPE);
+        layer.hc_attn_down   = create_tensor(tn(LLM_TENSOR_HC_ATTN_DOWN,   "weight", i), { hc_dim, hc_lr }, 0);
+        layer.hc_attn_up     = create_tensor(tn(LLM_TENSOR_HC_ATTN_UP,     "weight", i), { hc_lr, hc_dim }, 0);
+        layer.hc_attn_inject = create_tensor(tn(LLM_TENSOR_HC_ATTN_INJECT, "weight", i), { hc_dim, hc }, 0);
+
+        layer.hc_ffn_norm    = create_tensor(tn(LLM_TENSOR_HC_FFN_NORM,    "weight", i), { n_embd, hc }, TENSOR_ALLOW_RESHAPE);
+        layer.hc_ffn_down    = create_tensor(tn(LLM_TENSOR_HC_FFN_DOWN,    "weight", i), { hc_dim, hc_lr }, 0);
+        layer.hc_ffn_up      = create_tensor(tn(LLM_TENSOR_HC_FFN_UP,      "weight", i), { hc_lr, hc_dim }, 0);
+        layer.hc_ffn_inject  = create_tensor(tn(LLM_TENSOR_HC_FFN_INJECT,  "weight", i), { hc_dim, hc }, 0);
+
+        layer.wq        = create_tensor(tn(LLM_TENSOR_ATTN_Q,      "weight", i), { n_embd, n_embd_head_k * n_head }, 0);
+        layer.wk        = create_tensor(tn(LLM_TENSOR_ATTN_K,      "weight", i), { n_embd, n_embd_k_gqa }, 0);
+        layer.wv        = create_tensor(tn(LLM_TENSOR_ATTN_V,      "weight", i), { n_embd, n_embd_v_gqa }, TENSOR_NOT_REQUIRED);
+        layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,    "weight", i), { n_embd_head_k * n_head, n_embd }, 0);
+        layer.wqkv_gate = create_tensor(tn(LLM_TENSOR_ATTN_GATE,   "weight", i), { n_embd, n_embd_head_k * n_head }, TENSOR_NOT_REQUIRED);
+
+        layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), { n_embd_head_k }, 0);
+        layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), { n_embd_head_k }, 0);
+
+        layer.attn_sinks = create_tensor(tn(LLM_TENSOR_ATTN_SINKS, "weight", i), { n_head }, TENSOR_NOT_REQUIRED);
+        layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight", i), { n_embd_head_k/2 }, TENSOR_NOT_REQUIRED | (i > 0 ? TENSOR_DUPLICATED : 0));
+
+        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), { n_embd, n_ff }, 0);
+        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), { n_ff, n_embd }, 0);
+        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), { n_embd, n_ff }, 0);
     }
 }
 
@@ -440,7 +516,220 @@ ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens() {
     return inp_tokens;
 }
 
-ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens) {
+ggml_tensor * llama_model_dflash::graph_base::build_layers_qwen4_hc(ggml_tensor * inp_tokens, ggml_tensor * inp_mtp_state) {
+    const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
+    const int64_t hc     = hparams.dsv4_hc_mult;
+    const int64_t hc_dim = hc * n_embd;
+
+    ggml_tensor * inpL = ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+    if (hparams.f_embedding_scale != 0.0f) {
+        inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
+    }
+
+    if (model.dflash_mtp_prefix_norm) {
+        GGML_ASSERT(inp_mtp_state != nullptr && "DMTP requires MTP head state input");
+        const int64_t n_blocks = ubatch.n_seqs_unq;
+        GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
+        const int64_t tokens_per_block = n_tokens / n_blocks;
+        GGML_ASSERT(tokens_per_block >= 2);
+
+        // inject low-rank MTP T1 residual into slot 1 of each draft block
+        ggml_tensor * h_slot1 = ggml_cont(ctx0,
+                ggml_view_2d(ctx0, inp_mtp_state, n_embd, n_blocks,
+                        tokens_per_block * inp_mtp_state->nb[1], inp_mtp_state->nb[1]));
+        ggml_tensor * h_norm = ggml_rms_norm(ctx0, h_slot1, hparams.dflash_mtp_prefix_eps);
+        h_norm = ggml_mul(ctx0, h_norm, model.dflash_mtp_prefix_norm);
+
+        ggml_tensor * delta = build_lora_mm(model.dflash_mtp_prefix_down, h_norm);
+        delta = build_lora_mm(model.dflash_mtp_prefix_up, delta);
+
+        delta = ggml_reshape_3d(ctx0, delta, n_embd, 1, n_blocks);
+        delta = ggml_pad_ext(ctx0, delta, 0, 0, 1, tokens_per_block - 2, 0, 0, 0, 0);
+        delta = ggml_reshape_2d(ctx0, delta, n_embd, n_tokens);
+        inpL  = ggml_add(ctx0, inpL, delta);
+    }
+    cb(inpL, "inp_noise_embd", -1);
+
+    ggml_tensor * res_hc = ggml_repeat_4d(ctx0,
+            ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens),
+            n_embd, hc, n_tokens, 1);
+    cb(res_hc, "hc_init", -1);
+
+    struct hc_mix_res {
+        ggml_tensor * cur;
+        ggml_tensor * inject;
+    };
+
+    auto build_hc_mix = [&](ggml_tensor * x, ggml_tensor * w_norm, ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * w_inject, int il) -> hc_mix_res {
+        ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
+        xn = ggml_reshape_2d(ctx0, xn, hc_dim, n_tokens);
+        cb(xn, "hc_norm", il);
+
+        ggml_tensor * lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
+        lo = ggml_silu(ctx0, lo);
+        ggml_tensor * gate = build_lora_mm(w_up, lo);
+        cb(gate, "hc_gate", il);
+
+        ggml_tensor * mixed = nullptr;
+        if (cparams.fused_dsv4_hc_pre && il >= 0) {
+            mixed = ggml_dsv4_hc_pre_gated(ctx0,
+                    ggml_reshape_3d(ctx0, xn,   n_embd, hc, n_tokens),
+                    ggml_reshape_3d(ctx0, gate, n_embd, hc, n_tokens), 1.0f / (float) hc);
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        } else {
+            ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
+            gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, n_tokens);
+
+            mixed = ggml_cont(ctx0, ggml_view_2d(ctx0, gated, n_embd, n_tokens,
+                    ggml_row_size(gated->type, n_embd) * hc, 0));
+            for (int64_t c = 1; c < hc; ++c) {
+                ggml_tensor * s = ggml_view_2d(ctx0, gated, n_embd, n_tokens,
+                        ggml_row_size(gated->type, n_embd) * hc,
+                        ggml_row_size(gated->type, n_embd) * c);
+                mixed = ggml_add(ctx0, mixed, s);
+            }
+            mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
+        }
+        cb(mixed, "hc_mixed", il);
+
+        ggml_tensor * inject = w_inject ? ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc) : nullptr;
+        if (inject) {
+            cb(inject, "hc_inject", il);
+        }
+        return { mixed, inject };
+    };
+
+    auto build_hc_combine = [&](ggml_tensor * residual, ggml_tensor * block_out, ggml_tensor * inject, int il) -> ggml_tensor * {
+        ggml_tensor * w = ggml_scale(ctx0, ggml_sigmoid(ctx0, inject), 2.0f);
+        ggml_tensor * cur = nullptr;
+        if (cparams.fused_dsv4_hc_post && il >= 0) {
+            cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
+        } else {
+            w = ggml_reshape_3d(ctx0, w, 1, hc, n_tokens);
+            ggml_tensor * b = ggml_repeat_4d(ctx0,
+                    ggml_reshape_3d(ctx0, block_out, n_embd, 1, n_tokens),
+                    n_embd, hc, n_tokens, 1);
+            cur = ggml_add(ctx0, residual, ggml_mul(ctx0, b, w));
+        }
+        cb(cur, "hc_combine", il);
+        return cur;
+    };
+
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+
+        hc_mix_res attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, il);
+        ggml_tensor * mixed = attn_mix.cur;
+
+        ggml_tensor * attn_dynamic = nullptr;
+        if (layer.dflash_attn_conv_proj) {
+            attn_dynamic = build_lora_mm(layer.dflash_attn_conv_proj, mixed);
+            mixed = build_dflash2_conv(*this, mixed, attn_dynamic, layer.dflash_attn_conv_base, 0);
+            cb(mixed, "attn_conv_in", il);
+        }
+
+        ggml_tensor * Qcur = build_lora_mm(layer.wq, mixed);
+        ggml_tensor * Kcur = build_lora_mm(layer.wk, mixed);
+        const bool shared_kv = layer.wv == nullptr;
+        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, mixed);
+
+        Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
+        Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+        Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+
+        Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
+        Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+        if (shared_kv) {
+            Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+        }
+
+        Qcur = build_rope(Qcur, inp_pos, il);
+        Kcur = build_rope(Kcur, inp_pos, il);
+        cb(Qcur, "Qcur", il);
+        cb(Kcur, "Kcur", il);
+        cb(Vcur, "Vcur", il);
+
+        ggml_tensor * wo = layer.wqkv_gate ? nullptr : layer.wo;
+        ggml_tensor * cur = use_iswa
+            ? build_attn(inp_attn_iswa, wo, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
+            : build_attn(inp_attn,      wo, NULL, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
+
+        if (layer.wqkv_gate) {
+            ggml_tensor * gate = build_lora_mm(layer.wqkv_gate, mixed);
+            cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
+            cur = build_lora_mm(layer.wo, cur);
+        }
+
+        if (hparams.f_attn_value_scale != 0.0f) {
+            cur = ggml_scale(ctx0, cur, hparams.f_attn_value_scale);
+        }
+
+        if (attn_dynamic) {
+            cur = build_dflash2_conv(*this, cur, attn_dynamic, layer.dflash_attn_conv_base, 1);
+            cb(cur, "attn_conv_out", il);
+        }
+
+        if (hparams.dflash_clip_attn_output > 0.0f) {
+            cur = ggml_clamp(ctx0, cur, -hparams.dflash_clip_attn_output, hparams.dflash_clip_attn_output);
+        }
+
+        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+
+        hc_mix_res ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, il);
+        mixed = ffn_mix.cur;
+
+        ggml_tensor * ffn_dynamic = nullptr;
+        if (layer.dflash_ffn_conv_proj) {
+            ffn_dynamic = build_lora_mm(layer.dflash_ffn_conv_proj, mixed);
+            mixed = build_dflash2_conv(*this, mixed, ffn_dynamic, layer.dflash_ffn_conv_base, 0);
+            cb(mixed, "ffn_conv_in", il);
+        }
+
+        cur = build_ffn(mixed,
+                layer.ffn_up,   NULL,
+                layer.ffn_gate, NULL,
+                layer.ffn_down, NULL,
+                NULL,
+                hparams.llm_ffn_op, LLM_FFN_PAR, il);
+        cb(cur, "ffn_out", il);
+
+        if (ffn_dynamic) {
+            cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 1);
+            cb(cur, "ffn_conv_out", il);
+        }
+
+        if (hparams.dflash_clip_mlp_output > 0.0f) {
+            cur = ggml_clamp(ctx0, cur, -hparams.dflash_clip_mlp_output, hparams.dflash_clip_mlp_output);
+        }
+
+        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+    }
+
+    ggml_tensor * cur = nullptr;
+    if (model.hc_head_norm) {
+        cur = build_hc_mix(res_hc, model.hc_head_norm, model.hc_head_down, model.hc_head_up, nullptr, -1).cur;
+    } else {
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, res_hc, n_embd, n_tokens, res_hc->nb[2], 0));
+        for (int64_t s = 1; s < hc; ++s) {
+            cur = ggml_add(ctx0, cur, ggml_view_2d(ctx0, res_hc, n_embd, n_tokens, res_hc->nb[2], s * res_hc->nb[1]));
+        }
+        cur = ggml_scale(ctx0, cur, 1.0f / (float) hc);
+        if (model.output_norm) {
+            cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
+        }
+    }
+    cb(cur, "result_norm", -1);
+
+    res->t_embd = cur;
+
+    return cur;
+}
+
+ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tokens, ggml_tensor * inp_mtp_state) {
+    if (static_cast<const llama_model_dflash &>(model).backbone == BACKBONE_QWEN4_HC) {
+        return build_layers_qwen4_hc(inp_tokens, inp_mtp_state);
+    }
     const float kq_scale = hparams.f_attention_scale != 0.0f ? hparams.f_attention_scale : 1.0f/sqrtf(float(n_embd_head));
 
     ggml_tensor * inpL = model.dspark_mask_embd
@@ -619,7 +908,8 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
         case LLM_GRAPH_TYPE_DEFAULT:
         case LLM_GRAPH_TYPE_DECODER:
             switch (backbone) {
-                case BACKBONE_BASE:           break;
+                case BACKBONE_BASE:
+                case BACKBONE_QWEN4_HC:       break;
                 case BACKBONE_DSV4:           return std::make_unique<graph_dsv4>(params);
                 case BACKBONE_DSV41:          return std::make_unique<graph_dsv41>(params);
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);

@@ -191,19 +191,31 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * packed = ggml_fill(ctx0,
             ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, 1, n_blocks), 0.0f);
 
-    if (block_size > 1) {
-        // Position 1 alone: its predecessor is the anchor token, one id per
-        // sequence rather than a candidate set.
-        ggml_tensor * anchor_ids = ggml_cont_1d(ctx0,
-                ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0], 0), n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(1, 1, anchor_ids), 1);
+    const bool is_dmtp = hparams.dflash_mtp_prefix_rank > 0;
+    const int64_t score_end = is_dmtp
+        ? std::min<int64_t>(block_size, 1 + (hparams.dflash_tail_slots > 0 ? hparams.dflash_tail_slots : std::max<int64_t>(1, block_size - 2)))
+        : block_size;
+
+    if (score_end > 1) {
+        // Position 1 alone: its predecessor is T1 (slot 1) for DMTP or anchor A (slot 0) for DFlash2,
+        // one id per sequence rather than a candidate set.
+        const size_t pred_offset = is_dmtp ? tokens->nb[0] : 0;
+        ggml_tensor * pred_slot = ggml_cont_1d(ctx0,
+                ggml_view_2d(ctx0, tokens, 1, n_blocks, tokens_per_block * tokens->nb[0], pred_offset), n_blocks);
+        packed = ggml_concat(ctx0, packed, score_run(1, 1, pred_slot), 1);
     }
-    if (block_size > 2) {
+    if (score_end > 2) {
+        const int64_t n_rest = score_end - 2;
         ggml_tensor * prev_ids = ggml_reshape_1d(ctx0,
-                ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, block_size - 2, n_blocks,
+                ggml_cont(ctx0, ggml_view_3d(ctx0, cand_blk, top_k, n_rest, n_blocks,
                         cand_blk->nb[1], cand_blk->nb[2], cand_blk->nb[1])),
-                top_k * (block_size - 2) * n_blocks);
-        packed = ggml_concat(ctx0, packed, score_run(2, block_size - 2, prev_ids), 1);
+                top_k * n_rest * n_blocks);
+        packed = ggml_concat(ctx0, packed, score_run(2, n_rest, prev_ids), 1);
+    }
+    if (score_end < block_size) {
+        ggml_tensor * tail_pad = ggml_fill(ctx0,
+                ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, block_size - score_end, n_blocks), 0.0f);
+        packed = ggml_concat(ctx0, packed, tail_pad, 1);
     }
 
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
@@ -219,8 +231,22 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
         return;
     }
 
-    ggml_tensor * inp_tokens = build_inp_tokens();
-    ggml_tensor * cur        = build_layers(inp_tokens);
+    ggml_tensor * inp_tokens = nullptr;
+    ggml_tensor * inp_h      = nullptr;
+    if (model.dflash_mtp_prefix_norm) {
+        auto inp = std::make_unique<llm_graph_input_embd_h>(n_embd, n_embd);
+        inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->tokens);
+        res->t_inp_tokens = inp->tokens;
+        inp->h = build_inp_embd_state(inp.get(), n_embd);
+        inp_tokens = inp->tokens;
+        inp_h      = inp->h;
+        res->add_input(std::move(inp));
+    } else {
+        inp_tokens = build_inp_tokens();
+    }
+
+    ggml_tensor * cur = build_layers(inp_tokens, inp_h);
 
     build_logits(cur);
 

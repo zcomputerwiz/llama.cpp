@@ -1117,6 +1117,24 @@ class GGUFWriter:
     def add_selector_softcap_after_correction(self, value: bool) -> None:
         self.add_bool(Keys.LLM.SELECTOR_SOFTCAP_AFTER_CORRECTION.format(arch=self.arch), value)
 
+    def add_dflash_clip_attn_output(self, value: float) -> None:
+        self.add_float32(Keys.LLM.CLIP_ATTN_OUTPUT.format(arch=self.arch), value)
+
+    def add_dflash_clip_mlp_output(self, value: float) -> None:
+        self.add_float32(Keys.LLM.CLIP_MLP_OUTPUT.format(arch=self.arch), value)
+
+    def add_dflash_mask_consecutive(self, value: bool) -> None:
+        self.add_bool(Keys.LLM.MASK_CONSECUTIVE.format(arch=self.arch), value)
+
+    def add_dflash_mtp_prefix_rank(self, value: int) -> None:
+        self.add_uint32(Keys.LLM.MTP_PREFIX_RANK.format(arch=self.arch), value)
+
+    def add_dflash_mtp_prefix_eps(self, value: float) -> None:
+        self.add_float32(Keys.LLM.MTP_PREFIX_EPS.format(arch=self.arch), value)
+
+    def add_dflash_tail_slots(self, value: int) -> None:
+        self.add_uint32(Keys.LLM.TAIL_SLOTS.format(arch=self.arch), value)
+
     def add_sample_from_anchor(self, value: bool) -> None:
         self.add_bool(Keys.LLM.SAMPLE_FROM_ANCHOR.format(arch=self.arch), value)
 
