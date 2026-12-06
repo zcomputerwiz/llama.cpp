@@ -294,6 +294,9 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
+    ggml_backend_sched_t active_sched() const;
+    void gf_cache_reset();
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_params graph_params(
@@ -466,6 +469,19 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // Multi-shape cache for small contexts whose alternating batch shapes thrash single-slot reuse.
+    struct graph_cache_slot {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched; // null for slot 0, which reuses primary sched
+        uint64_t               last_use        = 0;
+        bool                   valid           = false;
+        bool                   had_first_alloc = false;
+    };
+    std::vector<graph_cache_slot> gf_cache;
+    ggml_backend_sched_t          sched_active     = nullptr;
+    uint64_t                      gf_cache_tick    = 0;
+    bool                          gf_cache_enabled = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
