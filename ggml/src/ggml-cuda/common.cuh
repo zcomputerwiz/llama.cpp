@@ -1461,6 +1461,7 @@ struct ggml_backend_cuda_context {
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
+    uint64_t cuda_graph_invalidation_gen = 0;
 
     // defined in ggml-cuda.cu, which includes graph.cuh
     ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());

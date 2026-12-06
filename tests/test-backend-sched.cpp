@@ -1043,6 +1043,202 @@ static test_result test_meta_copy(
     return run_and_check(sched.get(), g, backends, {{ out, roundtrip ? 3.0f : 2.0f }}, n);
 }
 
+static ggml_backend_meta_split_state meta_mat_allreduce(const ggml_tensor * tensor, void * /*user_data*/) {
+    ggml_backend_meta_split_state split = {};
+    if (std::strstr(tensor->name, "w_up") != nullptr) {
+        split.axis = GGML_BACKEND_SPLIT_AXIS_1;
+        split.ne[0] = tensor->ne[1] / 2;
+        split.ne[1] = tensor->ne[1] / 2;
+        split.nr[0] = 1;
+        split.n_segments = 1;
+        return split;
+    }
+    if (std::strstr(tensor->name, "w_down") != nullptr) {
+        split.axis = GGML_BACKEND_SPLIT_AXIS_0;
+        split.ne[0] = tensor->ne[0] / 2;
+        split.ne[1] = tensor->ne[0] / 2;
+        split.nr[0] = 1;
+        split.n_segments = 1;
+        return split;
+    }
+    split.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    split.nr[0] = 1;
+    split.n_segments = 1;
+    return split;
+}
+
+static test_result test_meta_allreduce_replay(
+        ggml_backend_t gpu0, ggml_backend_t gpu1, ggml_backend_t cpu, int n_layers) {
+    ggml_backend_dev_t devices[] = { ggml_backend_get_device(gpu0), ggml_backend_get_device(gpu1) };
+    ggml_backend_dev_t meta_device = ggml_backend_meta_device(devices, 2, meta_mat_allreduce, nullptr);
+    ggml_backend_ptr meta(ggml_backend_dev_init(meta_device, nullptr));
+    if (!meta) {
+        return skip("meta backend unavailable");
+    }
+
+    const std::vector<ggml_backend_t> backends = { meta.get(), cpu };
+    constexpr int64_t dim = 8;
+    constexpr int64_t n_cols = 2;
+    const size_t graph_size = (size_t) n_layers * 4 + 16;
+
+    ggml_backend_buffer_type_t meta_buft = ggml_backend_get_default_buffer_type(meta.get());
+    ggml_init_params wparams = { (size_t) (2 * n_layers + 4) * ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx_w(ggml_init(wparams));
+
+    std::vector<ggml_tensor *> w_up(n_layers);
+    std::vector<ggml_tensor *> w_down(n_layers);
+    for (int l = 0; l < n_layers; ++l) {
+        w_up[l] = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, dim, dim);
+        ggml_format_name(w_up[l], "w_up_%d", l);
+        w_down[l] = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, dim, dim);
+        ggml_format_name(w_down[l], "w_down_%d", l);
+    }
+    ggml_tensor * x = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, dim, n_cols);
+    ggml_set_name(x, "x");
+    ggml_set_input(x);
+
+    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors_from_buft(ctx_w.get(), meta_buft));
+    std::vector<float> w_up_data(dim * dim, 0.25f);
+    std::vector<float> w_down_data(dim * dim, 0.125f);
+    for (int l = 0; l < n_layers; ++l) {
+        ggml_backend_tensor_set(w_up[l], w_up_data.data(), 0, ggml_nbytes(w_up[l]));
+        ggml_backend_tensor_set(w_down[l], w_down_data.data(), 0, ggml_nbytes(w_down[l]));
+    }
+
+    ggml_init_params gparams = { graph_size * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true };
+    ggml_context_ptr ctx_g(ggml_init(gparams));
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx_g.get(), graph_size, false);
+    ggml_tensor * cur = x;
+    for (int l = 0; l < n_layers; ++l) {
+        ggml_tensor * h = ggml_mul_mat(ctx_g.get(), w_up[l], cur);
+        cur = ggml_mul_mat(ctx_g.get(), w_down[l], h);
+    }
+    cur = ggml_relu(ctx_g.get(), cur);
+    ggml_set_output(cur);
+    ggml_build_forward_expand(gf, cur);
+
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, false);
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        return fail("failed to allocate graph");
+    }
+
+    const float scale = (float) (1 << n_layers);
+    std::vector<float> in_data(dim * n_cols);
+    std::vector<float> out_data(dim * n_cols);
+    for (int step = 1; step <= 6; ++step) {
+        const float v = (float) step;
+        std::fill(in_data.begin(), in_data.end(), v);
+        ggml_backend_tensor_set(x, in_data.data(), 0, ggml_nbytes(x));
+        if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+            return fail("compute failed at step %d", step);
+        }
+        ggml_backend_tensor_get(cur, out_data.data(), 0, ggml_nbytes(cur));
+        const float expected = v * scale;
+        for (size_t k = 0; k < out_data.size(); ++k) {
+            if (out_data[k] != expected) {
+                return fail("step %d out[%zu] = %f, expected %f", step, k, out_data[k], expected);
+            }
+        }
+    }
+
+    return TEST_OK;
+}
+
+static test_result test_meta_allreduce_shape_switch(
+        ggml_backend_t gpu0, ggml_backend_t gpu1, ggml_backend_t cpu) {
+    ggml_backend_dev_t devices[] = { ggml_backend_get_device(gpu0), ggml_backend_get_device(gpu1) };
+    ggml_backend_dev_t meta_device = ggml_backend_meta_device(devices, 2, meta_mat_allreduce, nullptr);
+    ggml_backend_ptr meta(ggml_backend_dev_init(meta_device, nullptr));
+    if (!meta) {
+        return skip("meta backend unavailable");
+    }
+
+    const std::vector<ggml_backend_t> backends = { meta.get(), cpu };
+    constexpr int64_t dim = 8;
+    constexpr int n_layers = 2;
+    const size_t graph_size = 24;
+
+    ggml_backend_buffer_type_t meta_buft = ggml_backend_get_default_buffer_type(meta.get());
+    ggml_init_params wparams = { 8 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx_w(ggml_init(wparams));
+
+    ggml_tensor * w_up[n_layers] = {};
+    ggml_tensor * w_down[n_layers] = {};
+    for (int l = 0; l < n_layers; ++l) {
+        w_up[l] = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, dim, dim);
+        ggml_format_name(w_up[l], "w_up_%d", l);
+        w_down[l] = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, dim, dim);
+        ggml_format_name(w_down[l], "w_down_%d", l);
+    }
+    ggml_tensor * x2 = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, dim, 2);
+    ggml_tensor * x4 = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, dim, 4);
+    ggml_set_input(x2);
+    ggml_set_input(x4);
+
+    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors_from_buft(ctx_w.get(), meta_buft));
+    std::vector<float> w_up_data(dim * dim, 0.25f);
+    std::vector<float> w_down_data(dim * dim, 0.125f);
+    for (int l = 0; l < n_layers; ++l) {
+        ggml_backend_tensor_set(w_up[l], w_up_data.data(), 0, ggml_nbytes(w_up[l]));
+        ggml_backend_tensor_set(w_down[l], w_down_data.data(), 0, ggml_nbytes(w_down[l]));
+    }
+
+    auto run_shape = [&](ggml_backend_sched_t sched, ggml_tensor * x, int64_t n_cols, float val) -> bool {
+        ggml_init_params gparams = { graph_size * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true };
+        ggml_context_ptr ctx_g(ggml_init(gparams));
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx_g.get(), graph_size, false);
+        ggml_tensor * cur = x;
+        for (int l = 0; l < n_layers; ++l) {
+            cur = ggml_mul_mat(ctx_g.get(), w_down[l], ggml_mul_mat(ctx_g.get(), w_up[l], cur));
+        }
+        cur = ggml_relu(ctx_g.get(), cur);
+        ggml_set_output(cur);
+        ggml_build_forward_expand(gf, cur);
+
+        ggml_backend_sched_reset(sched);
+        if (!ggml_backend_sched_alloc_graph(sched, gf)) {
+            return false;
+        }
+        std::vector<float> in_data((size_t) (dim * n_cols), val);
+        ggml_backend_tensor_set(x, in_data.data(), 0, ggml_nbytes(x));
+        if (ggml_backend_sched_graph_compute(sched, gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        std::vector<float> out_data((size_t) (dim * n_cols));
+        ggml_backend_tensor_get(cur, out_data.data(), 0, ggml_nbytes(cur));
+        const float expected = val * 4.0f;
+        for (float v : out_data) {
+            if (v != expected) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    ggml_backend_sched_ptr sched2 = create_test_scheduler(backends, graph_size, false);
+    ggml_backend_sched_ptr sched4 = create_test_scheduler(backends, graph_size, false);
+
+    // Warm up and capture both shapes, rebuild to flip stc_compute, then alternate shapes.
+    for (int step = 1; step <= 3; ++step) {
+        if (!run_shape(sched2.get(), x2, 2, (float) step)) {
+            return fail("sched2 failed during warmup step %d", step);
+        }
+        if (!run_shape(sched4.get(), x4, 4, (float) step)) {
+            return fail("sched4 failed during warmup step %d", step);
+        }
+    }
+    for (int step = 4; step <= 8; ++step) {
+        ggml_backend_sched_ptr & s = (step & 1) ? sched2 : sched4;
+        ggml_tensor * x = (step & 1) ? x2 : x4;
+        const int64_t cols = (step & 1) ? 2 : 4;
+        if (!run_shape(s.get(), x, cols, (float) step)) {
+            return fail("shape switch failed at step %d (cols=%d)", step, (int) cols);
+        }
+    }
+
+    return TEST_OK;
+}
+
 static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
 
     // cf. GGML_SCHED_MAX_BACKENDS
@@ -1167,6 +1363,12 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        for (int n_layers : { 1, 4 }) {
+            case_begin("test_meta_allreduce_replay       n_layers = %d", n_layers);
+            case_end(test_meta_allreduce_replay(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), n_layers));
+        }
+        case_begin("test_meta_allreduce_shape_switch");
+        case_end(test_meta_allreduce_shape_switch(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
     }
 
     // Test cases for all present backend subsets

@@ -27,3 +27,19 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+// Return true if tensors[0..1] can use single-stream capture-safe AllReduce.
+bool ggml_cuda_ar_can_capture(
+    const ggml_cuda_ar_pipeline * pipeline,
+    ggml_tensor * const         * tensors);
+
+// Allocate capture-dedicated staging, arrival, and device token counters before stream capture.
+bool ggml_cuda_ar_ensure_capture_resources(
+    ggml_cuda_ar_pipeline * pipeline);
+
+// Enqueue one rank's capture-safe AllReduce kernel on backend's active stream.
+void ggml_cuda_ar_launch_capture_rank(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t          backend,
+    int                     rank,
+    ggml_tensor           * tensor);
+

@@ -120,7 +120,7 @@ static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
 // handled only by block 0 to avoid cross-block writes to the same slots.
 // ---------------------------------------------------------------------------
 template <typename T_dst, typename T_wire>
-static __global__ void ggml_cuda_ar_kernel(
+static __device__ __forceinline__ void ggml_cuda_ar_kernel_body(
         const T_dst  *              sendbuf,
         T_dst        *              recvbuf,
         T_wire       * __restrict__ host_mine,
@@ -244,6 +244,58 @@ static __global__ void ggml_cuda_ar_kernel(
                 ggml_cuda_cast<float>(host_other[tail + tid]));
         }
     }
+}
+
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_kernel(
+        const T_dst  *              sendbuf,
+        T_dst        *              recvbuf,
+        T_wire       * __restrict__ host_mine,
+        const T_wire * __restrict__ host_other,
+        int                         count,
+        int *                       arrival_mine,
+        int *                       arrival_other,
+        int                         token) {
+    ggml_cuda_ar_kernel_body<T_dst, T_wire>(
+        sendbuf, recvbuf, host_mine, host_other, count, arrival_mine, arrival_other, token);
+}
+
+// Capture-safe variant: advances per-block token on device so CUDA graph captures stay static.
+template <typename T_dst, typename T_wire>
+static __global__ void ggml_cuda_ar_capture_kernel(
+        const T_dst  *              sendbuf,
+        T_dst        *              recvbuf,
+        T_wire       * __restrict__ stage_mine_base,
+        const T_wire * __restrict__ stage_other_base,
+        size_t                      slot_stride_elems,
+        int                         count,
+        int *                       arrival_mine_base,
+        int *                       arrival_other_base,
+        int *                       token_mine_base) {
+    constexpr int ARRIVAL_INTS = (int) (GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+    constexpr int BLOCK_ARRIVAL_INTS = GGML_CUDA_AR_KERNEL_BLOCKS * ARRIVAL_INTS;
+
+    __shared__ int s_token;
+    if (threadIdx.x == 0) {
+        int * tok_ptr = token_mine_base + blockIdx.x * ARRIVAL_INTS;
+        const int next_tok = (int) ((unsigned int) (*tok_ptr) + 1u);
+        *tok_ptr = next_tok;
+        s_token = next_tok;
+    }
+    __syncthreads();
+
+    const int token = s_token;
+    const int slot  = token & 1;
+
+    ggml_cuda_ar_kernel_body<T_dst, T_wire>(
+        sendbuf,
+        recvbuf,
+        stage_mine_base + (size_t) slot * slot_stride_elems,
+        stage_other_base + (size_t) slot * slot_stride_elems,
+        count,
+        arrival_mine_base + (size_t) slot * BLOCK_ARRIVAL_INTS,
+        arrival_other_base + (size_t) slot * BLOCK_ARRIVAL_INTS,
+        token);
 }
 
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
@@ -388,6 +440,14 @@ struct ggml_cuda_ar_pipeline {
     // memory; CPU never reads/writes -- only the kernel and cudaMemset.
     // Use ggml_cuda_ar_arrival_ptr() to index.
     ggml_cuda_ar_host_mapping arrival;
+
+    // Disjoint resources for CUDA-graph-captured AllReduce so eager warmup never collides.
+    bool                      capture_ready = false;
+    uint8_t *                 capture_peer_buf[GGML_CUDA_MAX_DEVICES];
+    int *                     capture_peer_arrival[GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_ar_host_mapping capture_host_buf[GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_ar_host_mapping capture_arrival;
+    int *                     capture_token_dev[GGML_CUDA_MAX_DEVICES];
 };
 
 // Base pointer for the (slot, rank) per-block token block.  The kernel adds
@@ -401,6 +461,12 @@ static int * ggml_cuda_ar_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot,
 static int * ggml_cuda_ar_peer_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot, int rank) {
     const size_t offset_ints = ((size_t) slot * GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE) / sizeof(int);
     return p->peer_arrival[rank] + offset_ints;
+}
+
+static int * ggml_cuda_ar_capture_arrival_ptr(const ggml_cuda_ar_pipeline * p, int rank) {
+    const size_t offset = (size_t) rank * GGML_CUDA_AR_POOL_SIZE *
+                          GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+    return reinterpret_cast<int *>(p->capture_arrival.dev + offset);
 }
 
 static uint64_t ggml_cuda_ar_env_u64(const char * name, uint64_t default_value) {
@@ -686,6 +752,29 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     return p;
 }
 
+static void ggml_cuda_ar_free_capture_resources(ggml_cuda_ar_pipeline * p) {
+    for (int i = 0; i < p->n_devices; ++i) {
+        p->capture_host_buf[i].free();
+        if (p->capture_peer_buf[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->capture_peer_buf[i]));
+            p->capture_peer_buf[i] = nullptr;
+        }
+        if (p->capture_peer_arrival[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->capture_peer_arrival[i]));
+            p->capture_peer_arrival[i] = nullptr;
+        }
+        if (p->capture_token_dev[i]) {
+            ggml_cuda_set_device(p->devices[i]);
+            CUDA_CHECK(cudaFree(p->capture_token_dev[i]));
+            p->capture_token_dev[i] = nullptr;
+        }
+    }
+    p->capture_arrival.free();
+    p->capture_ready = false;
+}
+
 void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
     if (!p) {
         return;
@@ -741,6 +830,7 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         }
     }
     p->arrival.free();
+    ggml_cuda_ar_free_capture_resources(p);
     delete p;
 }
 
@@ -1200,6 +1290,183 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
+static bool ggml_cuda_ar_uses_bf16(const ggml_cuda_ar_pipeline * p, ggml_type input_type, int64_t ne) {
+    const size_t input_nbytes = (size_t) ne * ggml_type_size(input_type);
+    return input_type == GGML_TYPE_F32 && p->bf16_threshold > 0 && input_nbytes >= p->bf16_threshold;
+}
+
+bool ggml_cuda_ar_can_capture(
+        const ggml_cuda_ar_pipeline * p,
+        ggml_tensor * const         * tensors) {
+    if (p == nullptr || p->n_devices != 2 || tensors == nullptr) {
+        return false;
+    }
+    if (tensors[0] == nullptr || tensors[1] == nullptr) {
+        return false;
+    }
+
+    const ggml_type input_type = tensors[0]->type;
+    if (input_type != GGML_TYPE_F32 && input_type != GGML_TYPE_F16 && input_type != GGML_TYPE_BF16) {
+        return false;
+    }
+
+    const int64_t ne = ggml_nelements(tensors[0]);
+    for (int i = 0; i < 2; ++i) {
+        if (ggml_nelements(tensors[i]) != ne || tensors[i]->type != input_type) {
+            return false;
+        }
+        if (!ggml_is_contiguously_allocated(tensors[i])) {
+            return false;
+        }
+        if (((uintptr_t) tensors[i]->data & 0xF) != 0 || (ggml_nbytes(tensors[i]) & 0xF) != 0) {
+            return false;
+        }
+    }
+
+    if (ne == 0) {
+        return true;
+    }
+
+    const bool      use_bf16    = ggml_cuda_ar_uses_bf16(p, input_type, ne);
+    const ggml_type wire_type   = use_bf16 ? GGML_TYPE_BF16 : input_type;
+    const size_t    wire_nbytes = (size_t) ne * ggml_type_size(wire_type);
+    if (p->copy_threshold > 0 && wire_nbytes >= p->copy_threshold) {
+        return false;
+    }
+    if (wire_nbytes > p->buf_bytes) {
+        return false;
+    }
+    return true;
+}
+
+bool ggml_cuda_ar_ensure_capture_resources(ggml_cuda_ar_pipeline * p) {
+    if (p == nullptr || p->n_devices != 2) {
+        return false;
+    }
+    if (p->capture_ready) {
+        return true;
+    }
+
+    const size_t token_bytes = (size_t) GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+    const size_t stage_bytes = (size_t) GGML_CUDA_AR_POOL_SIZE * p->buf_bytes;
+    const size_t peer_arrival_bytes =
+        (size_t) GGML_CUDA_AR_POOL_SIZE * GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
+
+    for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        if (cudaMalloc(reinterpret_cast<void **>(&p->capture_token_dev[i]), token_bytes) != cudaSuccess ||
+            cudaMemset(p->capture_token_dev[i], 0, token_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ggml_cuda_ar_free_capture_resources(p);
+            return false;
+        }
+    }
+
+    if (p->peer_ok) {
+        for (int i = 0; i < p->n_devices; ++i) {
+            ggml_cuda_set_device(p->devices[i]);
+            if (cudaMalloc(reinterpret_cast<void **>(&p->capture_peer_buf[i]), stage_bytes) != cudaSuccess ||
+                cudaMalloc(reinterpret_cast<void **>(&p->capture_peer_arrival[i]), peer_arrival_bytes) != cudaSuccess ||
+                cudaMemset(p->capture_peer_arrival[i], 0, peer_arrival_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ggml_cuda_ar_free_capture_resources(p);
+                return false;
+            }
+        }
+    } else {
+        const size_t arrival_bytes = (size_t) p->n_devices * peer_arrival_bytes;
+        ggml_cuda_set_device(p->devices[0]);
+        if (p->capture_arrival.alloc(arrival_bytes) != cudaSuccess ||
+            cudaMemset(p->capture_arrival.dev, 0, arrival_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ggml_cuda_ar_free_capture_resources(p);
+            return false;
+        }
+        for (int i = 0; i < p->n_devices; ++i) {
+            if (p->capture_host_buf[i].alloc(stage_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ggml_cuda_ar_free_capture_resources(p);
+                return false;
+            }
+        }
+    }
+
+    // cudaMemset runs asynchronously on stream 0; wait before non-blocking streams read these buffers.
+    for (int i = 0; i < p->n_devices; ++i) {
+        ggml_cuda_set_device(p->devices[i]);
+        if (cudaStreamSynchronize(0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ggml_cuda_ar_free_capture_resources(p);
+            return false;
+        }
+    }
+
+    p->capture_ready = true;
+    return true;
+}
+
+void ggml_cuda_ar_launch_capture_rank(
+        ggml_cuda_ar_pipeline * p,
+        ggml_backend_t          backend,
+        int                     rank,
+        ggml_tensor           * tensor) {
+    GGML_ASSERT(p != nullptr && p->capture_ready && p->n_devices == 2);
+    GGML_ASSERT(rank == 0 || rank == 1);
+
+    const int peer = 1 - rank;
+    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    GGML_ASSERT(cuda_ctx->device == p->devices[rank]);
+    ggml_cuda_set_device(p->devices[rank]);
+    cudaStream_t stream = cuda_ctx->stream();
+
+    const int64_t ne = ggml_nelements(tensor);
+    if (ne == 0) {
+        return;
+    }
+
+    const ggml_type input_type  = tensor->type;
+    const size_t    input_bytes = (size_t) ne * ggml_type_size(input_type);
+    const bool      use_bf16    = ggml_cuda_ar_uses_bf16(p, input_type, ne);
+    const bool      compute     = (tensor->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+
+    if (!compute) {
+        CUDA_CHECK(cudaMemsetAsync(tensor->data, 0, input_bytes, stream));
+    }
+
+    uint8_t * stage_mine_raw  = p->peer_ok ? p->capture_peer_buf[peer] : p->capture_host_buf[rank].dev;
+    uint8_t * stage_other_raw = p->peer_ok ? p->capture_peer_buf[rank] : p->capture_host_buf[peer].dev;
+    int * arrival_mine_base   = p->peer_ok ? p->capture_peer_arrival[peer] : ggml_cuda_ar_capture_arrival_ptr(p, rank);
+    int * arrival_other_base  = p->peer_ok ? p->capture_peer_arrival[rank] : ggml_cuda_ar_capture_arrival_ptr(p, peer);
+    int * token_mine_base     = p->capture_token_dev[rank];
+
+#define LAUNCH_AR_CAPTURE_KERNEL(T_dst, T_wire) \
+    ggml_cuda_ar_capture_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
+        reinterpret_cast<const T_dst *>(tensor->data), \
+        reinterpret_cast<T_dst *>(tensor->data), \
+        reinterpret_cast<T_wire *>(stage_mine_raw), \
+        reinterpret_cast<const T_wire *>(stage_other_raw), \
+        p->buf_bytes / sizeof(T_wire), \
+        static_cast<int>(ne), \
+        arrival_mine_base, \
+        arrival_other_base, \
+        token_mine_base)
+
+    if (use_bf16) {
+        GGML_ASSERT(input_type == GGML_TYPE_F32);
+        LAUNCH_AR_CAPTURE_KERNEL(float, nv_bfloat16);
+    } else {
+        switch (input_type) {
+            case GGML_TYPE_F32:  LAUNCH_AR_CAPTURE_KERNEL(float,       float);       break;
+            case GGML_TYPE_F16:  LAUNCH_AR_CAPTURE_KERNEL(half,        half);        break;
+            case GGML_TYPE_BF16: LAUNCH_AR_CAPTURE_KERNEL(nv_bfloat16, nv_bfloat16); break;
+            default: GGML_ASSERT(false);
+        }
+    }
+
+#undef LAUNCH_AR_CAPTURE_KERNEL
+    CUDA_CHECK(cudaGetLastError());
+}
+
 #else // defined(GGML_USE_MUSA)
 
 // MUSA lacks the host-mapped pinned-memory APIs (cudaHostAllocPortable
@@ -1215,6 +1482,15 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline *) {
 }
 bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tensor **) {
     return false;
+}
+bool ggml_cuda_ar_can_capture(const ggml_cuda_ar_pipeline *, ggml_tensor * const *) {
+    return false;
+}
+bool ggml_cuda_ar_ensure_capture_resources(ggml_cuda_ar_pipeline *) {
+    return false;
+}
+void ggml_cuda_ar_launch_capture_rank(ggml_cuda_ar_pipeline *, ggml_backend_t, int, ggml_tensor *) {
+    GGML_ASSERT(false);
 }
 
 #endif // !defined(GGML_USE_MUSA)
