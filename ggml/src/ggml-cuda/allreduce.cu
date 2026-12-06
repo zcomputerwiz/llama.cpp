@@ -1085,6 +1085,7 @@ bool ggml_cuda_ar_allreduce(
     // inner paths see them as already-prepared compute tensors.
     const bool use_bf16 =
         input_type == GGML_TYPE_F32 &&
+        tensors[0]->op != GGML_OP_PAD &&
         p->bf16_threshold > 0 &&
         input_nbytes >= p->bf16_threshold;
 
@@ -1290,9 +1291,9 @@ bool ggml_cuda_ar_allreduce(
     return ok;
 }
 
-static bool ggml_cuda_ar_uses_bf16(const ggml_cuda_ar_pipeline * p, ggml_type input_type, int64_t ne) {
+static bool ggml_cuda_ar_uses_bf16(const ggml_cuda_ar_pipeline * p, ggml_type input_type, int64_t ne, ggml_op op) {
     const size_t input_nbytes = (size_t) ne * ggml_type_size(input_type);
-    return input_type == GGML_TYPE_F32 && p->bf16_threshold > 0 && input_nbytes >= p->bf16_threshold;
+    return input_type == GGML_TYPE_F32 && op != GGML_OP_PAD && p->bf16_threshold > 0 && input_nbytes >= p->bf16_threshold;
 }
 
 bool ggml_cuda_ar_can_capture(
@@ -1327,7 +1328,7 @@ bool ggml_cuda_ar_can_capture(
         return true;
     }
 
-    const bool      use_bf16    = ggml_cuda_ar_uses_bf16(p, input_type, ne);
+    const bool      use_bf16    = ggml_cuda_ar_uses_bf16(p, input_type, ne, tensors[0]->op);
     const ggml_type wire_type   = use_bf16 ? GGML_TYPE_BF16 : input_type;
     const size_t    wire_nbytes = (size_t) ne * ggml_type_size(wire_type);
     if (p->copy_threshold > 0 && wire_nbytes >= p->copy_threshold) {
@@ -1426,7 +1427,7 @@ void ggml_cuda_ar_launch_capture_rank(
 
     const ggml_type input_type  = tensor->type;
     const size_t    input_bytes = (size_t) ne * ggml_type_size(input_type);
-    const bool      use_bf16    = ggml_cuda_ar_uses_bf16(p, input_type, ne);
+    const bool      use_bf16    = ggml_cuda_ar_uses_bf16(p, input_type, ne, tensor->op);
     const bool      compute     = (tensor->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
 
     if (!compute) {

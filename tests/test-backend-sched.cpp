@@ -1239,6 +1239,257 @@ static test_result test_meta_allreduce_shape_switch(
     return TEST_OK;
 }
 
+static ggml_backend_meta_split_state meta_topk_split(const ggml_tensor * tensor, void * /*user_data*/) {
+    ggml_backend_meta_split_state split = {};
+    if (std::strstr(tensor->name, "w_out") != nullptr) {
+        split.axis = GGML_BACKEND_SPLIT_AXIS_1;
+        split.ne[0] = tensor->ne[1] / 2;
+        split.ne[1] = tensor->ne[1] / 2;
+        split.nr[0] = 1;
+        split.n_segments = 1;
+        return split;
+    }
+    if (std::strstr(tensor->name, "bias_vals") != nullptr) {
+        split.axis = GGML_BACKEND_SPLIT_AXIS_1;
+        split.ne[0] = tensor->ne[1] / 2;
+        split.ne[1] = tensor->ne[1] / 2;
+        split.nr[0] = 1;
+        split.n_segments = 1;
+        return split;
+    }
+    if (std::strstr(tensor->name, "bias_idxs") != nullptr || std::strstr(tensor->name, "shard_off") != nullptr) {
+        split.axis = GGML_BACKEND_SPLIT_AXIS_0;
+        split.ne[0] = tensor->ne[0] / 2;
+        split.ne[1] = tensor->ne[0] / 2;
+        split.nr[0] = 1;
+        split.n_segments = 1;
+        return split;
+    }
+    split.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    split.nr[0] = 1;
+    split.n_segments = 1;
+    return split;
+}
+
+static test_result test_meta_distributed_topk_and_split_state(
+        ggml_backend_t gpu0, ggml_backend_t gpu1, ggml_backend_t cpu) {
+    ggml_backend_dev_t devices[] = { ggml_backend_get_device(gpu0), ggml_backend_get_device(gpu1) };
+    ggml_backend_dev_t meta_device = ggml_backend_meta_device(devices, 2, meta_topk_split, nullptr);
+    ggml_backend_ptr meta(ggml_backend_dev_init(meta_device, nullptr));
+    if (!meta) {
+        return skip("meta backend unavailable");
+    }
+
+    const std::vector<ggml_backend_t> backends = { meta.get(), cpu };
+    constexpr int64_t n_embd  = 64;
+    constexpr int64_t n_vocab = 1024;
+    constexpr int64_t n_rows  = 3;
+    const size_t graph_size = 64;
+
+    ggml_backend_buffer_type_t meta_buft = ggml_backend_get_default_buffer_type(meta.get());
+    ggml_init_params wparams = { 8 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx_w(ggml_init(wparams));
+
+    ggml_tensor * w_out     = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, n_embd, n_vocab);
+    ggml_tensor * x         = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, n_embd, n_rows);
+    ggml_tensor * bias_vals = ggml_new_tensor_3d(ctx_w.get(), GGML_TYPE_F32, 1, 2, n_rows);
+    ggml_tensor * bias_idxs = ggml_new_tensor_1d(ctx_w.get(), GGML_TYPE_I32, 2);
+    ggml_tensor * shard_off = ggml_new_tensor_1d(ctx_w.get(), GGML_TYPE_F32, 2);
+    ggml_set_name(w_out,     "w_out");
+    ggml_set_name(x,         "x");
+    ggml_set_name(bias_vals, "bias_vals");
+    ggml_set_name(bias_idxs, "bias_idxs");
+    ggml_set_name(shard_off, "shard_off");
+    ggml_set_input(x);
+    ggml_set_input(bias_vals);
+    ggml_set_input(bias_idxs);
+    ggml_set_input(shard_off);
+
+    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors_from_buft(ctx_w.get(), meta_buft));
+
+    ggml_backend_meta_split_state ss = {};
+    size_t n_devs = 0;
+    if (!ggml_backend_meta_tensor_split_state(w_out, &ss, &n_devs) ||
+            n_devs != 2 || ss.axis != GGML_BACKEND_SPLIT_AXIS_1 ||
+            ss.ne[0] != n_vocab / 2 || ss.ne[1] != n_vocab / 2) {
+        return fail("unexpected w_out split state (axis=%d n_devs=%zu ne=%lld,%lld)",
+                (int) ss.axis, n_devs, (long long) ss.ne[0], (long long) ss.ne[1]);
+    }
+
+    // Use exact binary floats (multiples of 0.125) so CPU and GPU matmul sums match bit-for-bit.
+    std::vector<float> w_data((size_t) (n_embd * n_vocab), 0.0f);
+    for (int64_t t = 0; t < n_vocab; ++t) {
+        w_data[(size_t) t * n_embd + 0] = 0.125f * (float) ((t * 5 + 1) % 31);
+        w_data[(size_t) t * n_embd + 1] = 0.125f * (float) (((t / 7) * 3) % 29);
+        w_data[(size_t) t * n_embd + 2] = 0.125f * (float) (((n_vocab - t) * 11) % 23);
+    }
+    // Force highest pre-bias scores on biased tokens (10 in shard 0, 900 in shard 1).
+    w_data[10  * n_embd + 0] = 64.0f;
+    w_data[900 * n_embd + 1] = 64.0f;
+    // Plant high scores across both shards for different rows.
+    const int64_t hot_shard0[6] = { 17, 123, 255, 301, 412, 509 };
+    const int64_t hot_shard1[6] = { 515, 620, 744, 811, 933, 1019 };
+    for (int i = 0; i < 6; ++i) {
+        w_data[(size_t) hot_shard0[i] * n_embd + (i % 3)] = 10.0f + 0.5f * (float) i;
+        w_data[(size_t) hot_shard1[i] * n_embd + ((i + 1) % 3)] = 10.25f + 0.5f * (float) i;
+    }
+    ggml_backend_tensor_set(w_out, w_data.data(), 0, ggml_nbytes(w_out));
+
+    std::vector<float> bvals_data(2 * n_rows, -INFINITY);
+    ggml_backend_tensor_set(bias_vals, bvals_data.data(), 0, ggml_nbytes(bias_vals));
+    const int32_t bidxs_data[2] = { 10, (int32_t) (900 - n_vocab / 2) };
+    ggml_backend_tensor_set(bias_idxs, bidxs_data, 0, ggml_nbytes(bias_idxs));
+    const float soff_data[2] = { 0.0f, (float) (n_vocab / 2) };
+    ggml_backend_tensor_set(shard_off, soff_data, 0, ggml_nbytes(shard_off));
+
+    auto run_case = [&](int k) -> test_result {
+        ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, false);
+        for (int step = 0; step < 4; ++step) {
+            ggml_init_params gparams = { graph_size * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true };
+            ggml_context_ptr ctx_g(ggml_init(gparams));
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx_g.get(), graph_size, false);
+
+            ggml_tensor * logits = ggml_mul_mat(ctx_g.get(), w_out, x);
+            ggml_tensor * logits_3d = ggml_reshape_3d(ctx_g.get(), logits, 1, n_vocab, n_rows);
+            ggml_tensor * bias_buf  = ggml_fill(ctx_g.get(), logits_3d, 0.0f);
+            bias_buf = ggml_set_rows(ctx_g.get(), bias_buf, bias_vals, bias_idxs);
+            ggml_tensor * biased    = ggml_reshape_2d(ctx_g.get(), ggml_add(ctx_g.get(), logits_3d, bias_buf), n_vocab, n_rows);
+
+            ggml_tensor * local_idx = ggml_top_k(ctx_g.get(), biased, 2 * k);
+            ggml_tensor * local_val = ggml_reshape_2d(ctx_g.get(),
+                    ggml_get_rows(ctx_g.get(), ggml_reshape_3d(ctx_g.get(), biased, 1, n_vocab, n_rows), local_idx),
+                    2 * k, n_rows);
+            ggml_tensor * local_gid = ggml_add(ctx_g.get(), ggml_cast(ctx_g.get(), local_idx, GGML_TYPE_F32), shard_off);
+            ggml_tensor * packed    = ggml_concat(ctx_g.get(), local_val, local_gid, 2);
+            ggml_tensor * gathered  = ggml_backend_meta_allgather_axis0(ctx_g.get(), packed);
+
+            ggml_tensor * merged_val = ggml_reshape_2d(ctx_g.get(),
+                    ggml_view_2d(ctx_g.get(), gathered, 2 * k, n_rows, gathered->nb[1], 0), 2 * k, n_rows);
+            ggml_tensor * merged_gid = ggml_cast(ctx_g.get(),
+                    ggml_reshape_2d(ctx_g.get(),
+                            ggml_view_2d(ctx_g.get(), gathered, 2 * k, n_rows, gathered->nb[1], gathered->nb[2]),
+                            2 * k, n_rows),
+                    GGML_TYPE_I32);
+
+            ggml_tensor * sel_k    = ggml_top_k(ctx_g.get(), merged_val, k);
+            ggml_tensor * out_vals = ggml_reshape_2d(ctx_g.get(),
+                    ggml_get_rows(ctx_g.get(), ggml_reshape_3d(ctx_g.get(), merged_val, 1, 2 * k, n_rows), sel_k),
+                    k, n_rows);
+            ggml_tensor * out_ids  = ggml_reshape_2d(ctx_g.get(),
+                    ggml_get_rows(ctx_g.get(), ggml_reshape_3d(ctx_g.get(), merged_gid, 1, 2 * k, n_rows), sel_k),
+                    k, n_rows);
+            ggml_tensor * arg      = ggml_argmax(ctx_g.get(), merged_val);
+            ggml_tensor * arg_id   = ggml_reshape_1d(ctx_g.get(),
+                    ggml_get_rows(ctx_g.get(), ggml_reshape_3d(ctx_g.get(), merged_gid, 1, 2 * k, n_rows), ggml_reshape_2d(ctx_g.get(), arg, 1, n_rows)),
+                    n_rows);
+
+            ggml_set_output(out_vals);
+            ggml_set_output(out_ids);
+            ggml_set_output(arg_id);
+            ggml_build_forward_expand(gf, out_vals);
+            ggml_build_forward_expand(gf, out_ids);
+            ggml_build_forward_expand(gf, arg_id);
+
+            ggml_backend_sched_reset(sched.get());
+            if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                return fail("sched alloc failed for k=%d step=%d", k, step);
+            }
+
+            if (step == 0) {
+                ggml_backend_meta_split_state lss = {};
+                size_t lnd = 0;
+                if (!ggml_backend_meta_tensor_split_state(logits, &lss, &lnd) ||
+                        lnd != 2 || lss.axis != GGML_BACKEND_SPLIT_AXIS_0 ||
+                        lss.ne[0] != n_vocab / 2 || lss.ne[1] != n_vocab / 2) {
+                    return fail("unexpected logits split state (axis=%d n_devs=%zu ne=%lld,%lld)",
+                            (int) lss.axis, lnd, (long long) lss.ne[0], (long long) lss.ne[1]);
+                }
+            }
+
+            std::vector<float> x_data((size_t) (n_embd * n_rows), 0.0f);
+            for (int64_t r = 0; r < n_rows; ++r) {
+                x_data[(size_t) r * n_embd + 0] = 0.5f * (float) ((r + step) % 3 + 1);
+                x_data[(size_t) r * n_embd + 1] = 0.5f * (float) ((r + step + 1) % 3 + 1);
+                x_data[(size_t) r * n_embd + 2] = 0.5f * (float) ((r + step + 2) % 3 + 1);
+            }
+            ggml_backend_tensor_set(x, x_data.data(), 0, ggml_nbytes(x));
+
+            if (ggml_backend_sched_graph_compute(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+                return fail("graph compute failed for k=%d step=%d", k, step);
+            }
+
+            std::vector<float>   got_vals((size_t) (k * n_rows));
+            std::vector<int32_t> got_ids((size_t) (k * n_rows));
+            std::vector<int32_t> got_arg((size_t) n_rows);
+            ggml_backend_tensor_get(out_vals, got_vals.data(), 0, ggml_nbytes(out_vals));
+            ggml_backend_tensor_get(out_ids,  got_ids.data(),  0, ggml_nbytes(out_ids));
+            ggml_backend_tensor_get(arg_id,   got_arg.data(),  0, ggml_nbytes(arg_id));
+
+            for (int64_t r = 0; r < n_rows; ++r) {
+                std::vector<std::pair<float, int32_t>> ref;
+                ref.reserve(n_vocab);
+                for (int64_t t = 0; t < n_vocab; ++t) {
+                    float s = 0.0f;
+                    for (int64_t d = 0; d < n_embd; ++d) {
+                        s += w_data[(size_t) t * n_embd + d] * x_data[(size_t) r * n_embd + d];
+                    }
+                    if (t == 10 || t == 900) {
+                        s = -INFINITY;
+                    }
+                    ref.push_back({ s, (int32_t) t });
+                }
+                std::sort(ref.begin(), ref.end(), [](const auto & a, const auto & b) {
+                    if (a.first != b.first) {
+                        return a.first > b.first;
+                    }
+                    return a.second < b.second;
+                });
+
+                if (got_arg[r] != ref[0].second && got_vals[(size_t) r * k] != ref[0].first) {
+                    return fail("argmax mismatch k=%d step=%d row=%d: got %d expected %d",
+                            k, step, (int) r, got_arg[r], ref[0].second);
+                }
+
+                // Verify top-k set matches reference scores bit-exactly and honors biased exclusions.
+                std::vector<std::pair<float, int32_t>> got_row;
+                for (int m = 0; m < k; ++m) {
+                    const int32_t id = got_ids[(size_t) r * k + m];
+                    if (id == 10 || id == 900 || id < 0 || id >= n_vocab) {
+                        return fail("invalid or biased token id=%d at k=%d step=%d row=%d", id, k, step, (int) r);
+                    }
+                    float expected_score = 0.0f;
+                    for (int64_t d = 0; d < n_embd; ++d) {
+                        expected_score += w_data[(size_t) id * n_embd + d] * x_data[(size_t) r * n_embd + d];
+                    }
+                    if (got_vals[(size_t) r * k + m] != expected_score) {
+                        return fail("score mismatch k=%d step=%d row=%d id=%d: got=%g expected=%g",
+                                k, step, (int) r, id, got_vals[(size_t) r * k + m], expected_score);
+                    }
+                    got_row.push_back({ got_vals[(size_t) r * k + m], id });
+                }
+                std::sort(got_row.begin(), got_row.end(), [](const auto & a, const auto & b) {
+                    if (a.first != b.first) {
+                        return a.first > b.first;
+                    }
+                    return a.second < b.second;
+                });
+                for (int m = 0; m < k; ++m) {
+                    if (got_row[m].first != ref[m].first) {
+                        return fail("topk value rank mismatch k=%d step=%d row=%d m=%d: got=%g expected=%g",
+                                k, step, (int) r, m, got_row[m].first, ref[m].first);
+                    }
+                }
+            }
+        }
+        return TEST_OK;
+    };
+
+    if (test_result tr = run_case(8); tr != TEST_OK) {
+        return tr;
+    }
+    return run_case(1);
+}
+
 static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
 
     // cf. GGML_SCHED_MAX_BACKENDS
@@ -1369,6 +1620,8 @@ int main(int argc, char ** argv) {
         }
         case_begin("test_meta_allreduce_shape_switch");
         case_end(test_meta_allreduce_shape_switch(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
+        case_begin("test_meta_distributed_topk_and_split_state");
+        case_end(test_meta_distributed_topk_and_split_state(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
     }
 
     // Test cases for all present backend subsets

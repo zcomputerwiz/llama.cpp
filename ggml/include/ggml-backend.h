@@ -458,6 +458,17 @@ extern "C" {
     // unwrap a static meta tensor (NONE or MIRRORED) to its simple tensor on dev (or first/owner if dev is NULL)
     GGML_API struct ggml_tensor * ggml_backend_meta_unwrap_tensor(const struct ggml_tensor * tensor, ggml_backend_dev_t dev);
 
+    // query resolved meta split-state and device count for a tensor in a meta buffer
+    GGML_API bool ggml_backend_meta_tensor_split_state(
+            const struct ggml_tensor * tensor,
+            struct ggml_backend_meta_split_state * out_state,
+            size_t * out_n_devs);
+
+    // gather an axis-0 sharded F32 meta tensor into a mirrored tensor via per-device zero-pad and exact allreduce
+    GGML_API struct ggml_tensor * ggml_backend_meta_allgather_axis0(
+            struct ggml_context * ctx,
+            struct ggml_tensor * a);
+
     // record or synchronize the sub-event of a meta event for a single simple backend/device
     GGML_API bool ggml_backend_meta_event_record_simple     (ggml_backend_event_t event, ggml_backend_t simple_backend);
     GGML_API bool ggml_backend_meta_event_synchronize_simple(ggml_backend_event_t event, ggml_backend_dev_t simple_dev);
