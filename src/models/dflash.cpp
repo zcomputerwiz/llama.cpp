@@ -329,6 +329,18 @@ ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const 
     return g.build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
 }
 
+static ggml_tensor * unwrap_shared_meta_tensor(const llama_model & model, ggml_tensor * tensor) {
+    if (tensor == nullptr) {
+        return nullptr;
+    }
+    for (const auto & dev : model.devices) {
+        if (ggml_tensor * simple = ggml_backend_meta_unwrap_tensor(tensor, dev.dev)) {
+            return simple;
+        }
+    }
+    return tensor;
+}
+
 // tok_embd from the target model (shared via ctx_other) when the draft has none
 ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, const llama_model & model) {
     if (model.tok_embd) {
@@ -338,7 +350,7 @@ ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, cons
     const auto * model_other = llama_get_model(g.cparams.ctx_other);
 
     GGML_ASSERT(model_other->tok_embd != nullptr && "DFlash draft requires the target model's token embeddings");
-    return model_other->tok_embd;
+    return unwrap_shared_meta_tensor(model, model_other->tok_embd);
 }
 
 // lm_head from the target model (shared via ctx_other) when the draft has none
@@ -350,7 +362,7 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
     const auto * model_other = llama_get_model(g.cparams.ctx_other);
 
     GGML_ASSERT(model_other->output != nullptr && "DFlash draft requires the target model's output projection");
-    return model_other->output;
+    return unwrap_shared_meta_tensor(model, model_other->output);
 }
 
 // DFlash decoder, dual-mode by batch type:

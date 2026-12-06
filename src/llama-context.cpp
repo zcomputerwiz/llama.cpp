@@ -1465,26 +1465,30 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     layer_inp_dev_alloc();
 }
 
-bool llama_context::supports_embd_row() const {
-    // the DFlash/DSpark decoder graphs read the device buffer
-    if (model.arch != LLM_ARCH_DFLASH) {
-        return false;
-    }
-
-    const ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
+ggml_tensor * llama_context::resolve_layer_inp_src() const {
+    ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
     if (src == nullptr) {
-        return false;
+        return nullptr;
     }
 
-    // one of this model's own devices must be able to read the buffer directly
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
     for (const auto & dev : model.devices) {
         if (ggml_backend_dev_supports_buft(dev.dev, buft)) {
-            return true;
+            return src;
+        }
+    }
+    for (const auto & dev : model.devices) {
+        if (ggml_tensor * simple = ggml_backend_meta_unwrap_tensor(src, dev.dev)) {
+            return simple;
         }
     }
 
-    return false;
+    return nullptr;
+}
+
+bool llama_context::supports_embd_row() const {
+    // the DFlash/DSpark decoder graphs read the device buffer
+    return model.arch == LLM_ARCH_DFLASH && resolve_layer_inp_src() != nullptr;
 }
 
 ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
@@ -2350,14 +2354,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_tokens_prev  = 0;
 
     // ordering for the layer input device buffer
-    llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
-    ggml_backend_t  inject_backend = nullptr;
+    llama_context * inject_src         = has_embd_row ? cparams.ctx_other : nullptr;
+    ggml_backend_t  inject_backend     = nullptr;
+    bool            inject_meta_simple = false;
     if (inject_src) {
-        inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
+        ggml_tensor * resolved_src = resolve_layer_inp_src();
+        ggml_backend_dev_t resolved_dev = resolved_src && resolved_src->buffer
+            ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(resolved_src->buffer))
+            : inject_src->layer_inp_dev_dev;
+        inject_meta_simple = resolved_dev != nullptr && resolved_dev != inject_src->layer_inp_dev_dev;
+        inject_backend = inject_src->ev_layer_inp_written && resolved_dev ? backend_from_dev(resolved_dev) : nullptr;
         if (inject_backend) {
             // wait on the host: a device-side wait would stall our queue for the whole target batch,
             // which trips the Metal command buffer timeout on long prompts
-            ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            if (!inject_meta_simple || !ggml_backend_meta_event_synchronize_simple(inject_src->ev_layer_inp_written.get(), resolved_dev)) {
+                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            }
         } else {
             inject_src->synchronize();
         }
@@ -2591,8 +2603,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
     if (inject_src) {
         if (inject_backend) {
-            ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
-            inject_src->ev_layer_inp_read_recorded = true;
+            if (!inject_meta_simple) {
+                ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
+                inject_src->ev_layer_inp_read_recorded = true;
+            } else if (ggml_backend_meta_event_record_simple(inject_src->ev_layer_inp_read.get(), inject_backend)) {
+                inject_src->ev_layer_inp_read_recorded = true;
+            } else {
+                synchronize();
+            }
         } else {
             synchronize();
         }
@@ -3127,7 +3145,7 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
-        /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+        /*.layer_inp_src =*/ supports_embd_row() ? resolve_layer_inp_src() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,

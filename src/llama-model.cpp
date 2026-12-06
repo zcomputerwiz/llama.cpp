@@ -2582,8 +2582,13 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    // keep token_embd on Meta() in tensor-parallel mode so MTP and draft contexts stay single-split
+    const buft_list_t * buft_list_input =
+        tn.tensor == LLM_TENSOR_TOKEN_EMBD && params.split_mode == LLAMA_SPLIT_MODE_TENSOR
+        ? pimpl->dev_output.buft_list
+        : pimpl->dev_input.buft_list;
     ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        hparams, &pimpl->cpu_buft_list, buft_list_input, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
@@ -2617,7 +2622,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             ne = gguf_get_tensor_ne(ml.metadata, tid);
         }
         ggml_tensor * s = ml.create_tensor(
-            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            hparams, &pimpl->cpu_buft_list, buft_list_input, pimpl->dev_output.buft_list, buft_list_layer,
             tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags);
         if (t != nullptr && s != nullptr) {
             if (s->type != GGML_TYPE_F32) {

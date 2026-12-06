@@ -454,6 +454,13 @@ extern "C" {
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
 
+    // unwrap a static meta tensor (NONE or MIRRORED) to its simple tensor on dev (or first/owner if dev is NULL)
+    GGML_API struct ggml_tensor * ggml_backend_meta_unwrap_tensor(const struct ggml_tensor * tensor, ggml_backend_dev_t dev);
+
+    // record or synchronize the sub-event of a meta event for a single simple backend/device
+    GGML_API bool ggml_backend_meta_event_record_simple     (ggml_backend_event_t event, ggml_backend_t simple_backend);
+    GGML_API bool ggml_backend_meta_event_synchronize_simple(ggml_backend_event_t event, ggml_backend_dev_t simple_dev);
+
     //
     // Utils
     //

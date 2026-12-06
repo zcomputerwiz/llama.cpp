@@ -997,6 +997,52 @@ static const char * dev_type_name(enum ggml_backend_dev_type type) {
     return "UNKNOWN";
 }
 
+static ggml_backend_meta_split_state meta_mirrored(const ggml_tensor * /*tensor*/, void * /*user_data*/) {
+    ggml_backend_meta_split_state split = {};
+    split.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    split.nr[0] = 1;
+    split.n_segments = 1;
+    return split;
+}
+
+static ggml_backend_meta_split_state meta_single_device(const ggml_tensor * /*tensor*/, void * user_data) {
+    ggml_backend_meta_split_state split = {};
+    split.axis = GGML_BACKEND_SPLIT_AXIS_NONE;
+    split.ne[*static_cast<int *>(user_data)] = 1;
+    split.nr[0] = 1;
+    split.n_segments = 1;
+    return split;
+}
+
+static test_result test_meta_copy(
+        ggml_backend_t gpu0, ggml_backend_t gpu1, ggml_backend_t cpu,
+        bool mirrored, int owner, int receiver, bool parallel, bool roundtrip) {
+    static int owners[] = { 0, 1 };
+    ggml_backend_dev_t devices[] = { ggml_backend_get_device(gpu0), ggml_backend_get_device(gpu1) };
+    ggml_backend_dev_t meta_device = mirrored
+        ? ggml_backend_meta_device(devices, 2, meta_mirrored, nullptr)
+        : ggml_backend_meta_device(devices, 2, meta_single_device, &owners[owner]);
+    ggml_backend_ptr meta(ggml_backend_dev_init(meta_device, nullptr));
+    if (!meta) {
+        return skip("meta backend unavailable");
+    }
+
+    const std::vector<ggml_backend_t> backends = { meta.get(), receiver == 0 ? gpu0 : gpu1, cpu };
+    constexpr int64_t n = 4096;
+    constexpr size_t graph_size = 32;
+    backend_consts consts(backends, n);
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, false, parallel);
+    ggml_init_params params = { (graph_size + 8)*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    helper_graph g(ctx.get(), graph_size);
+    ggml_tensor * src = roundtrip
+        ? g.add(ggml_add(ctx.get(), g.add(ggml_add(ctx.get(), consts.zero[1], consts.one[1]), 1), consts.one[0]), 0)
+        : g.add(ggml_add(ctx.get(), consts.zero[0], consts.one[0]), 0);
+    ggml_tensor * out = g.add(ggml_add(ctx.get(), src, consts.one[1]), 1);
+    ggml_set_output(out);
+    return run_and_check(sched.get(), g, backends, {{ out, roundtrip ? 3.0f : 2.0f }}, n);
+}
+
 static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
 
     // cf. GGML_SCHED_MAX_BACKENDS
@@ -1105,6 +1151,21 @@ int main(int argc, char ** argv) {
             }
 
             log_maybe("\n");
+        }
+    }
+
+    if (backend_ptrs.size() >= 3) {
+        for (bool roundtrip : { false, true }) {
+            for (int receiver : { 0, 1 }) {
+                for (bool parallel : { false, true }) {
+                    case_begin("test_meta_copy mirrored = 1, receiver = %d, parallel = %d, roundtrip = %d", receiver, parallel, roundtrip);
+                    case_end(test_meta_copy(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), true, 0, receiver, parallel, roundtrip));
+                    for (int owner : { 0, 1 }) {
+                        case_begin("test_meta_copy owner = %d, receiver = %d, parallel = %d, roundtrip = %d", owner, receiver, parallel, roundtrip);
+                        case_end(test_meta_copy(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), false, owner, receiver, parallel, roundtrip));
+                    }
+                }
+            }
         }
     }
 
