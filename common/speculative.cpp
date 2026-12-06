@@ -2757,6 +2757,9 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         this->params.n_min = std::min(this->params.n_min, this->params.n_max);
         this->n_max        = this->params.n_max;
 
+        const int32_t n_tail_max = std::min<int32_t>((int32_t) tail_slots, std::max<int32_t>(0, this->params.n_max - 1));
+        llama_set_dflash_max_tail(this->params.ctx_dft, n_tail_max);
+
         mtp = std::make_unique<common_speculative_impl_draft_mtp>(make_mtp_params(params_in), n_seq, /*capture_mtp_head=*/ true);
         GGML_ASSERT(n_embd_dec == mtp->n_embd_mtp_head && "DMTP conditioner width mismatch");
 
@@ -2769,6 +2772,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     }
 
     ~common_speculative_impl_draft_dmtp() override {
+        llama_set_dflash_max_tail(this->params.ctx_dft, 0);
         if (t1_hidden_dev) {
             llama_set_ctx_state_src(this->params.ctx_dft, nullptr);
         }

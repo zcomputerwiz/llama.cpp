@@ -1722,6 +1722,10 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_dflash_max_tail(int32_t max_tail) {
+    cparams.dflash_max_tail = std::max<int32_t>(0, max_tail);
+}
+
 void llama_context::set_embeddings_mtp_head(bool value) {
     if (cparams.embeddings_mtp_head != value) {
         sched_need_reserve = true;
@@ -4861,6 +4865,10 @@ void llama_set_embeddings_layer_inp_for_draft(llama_context * ctx, uint32_t lid,
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_dflash_max_tail(llama_context * ctx, int32_t max_tail) {
+    ctx->set_dflash_max_tail(max_tail);
 }
 
 void llama_set_embeddings_mtp_head(llama_context * ctx, bool value) {

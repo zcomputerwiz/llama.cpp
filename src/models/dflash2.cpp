@@ -267,8 +267,12 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     const int64_t tokens_per_block = n_tokens / n_blocks;
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const bool is_dmtp = hparams.dflash_mtp_prefix_rank > 0;
+    int64_t tail_slots = hparams.dflash_tail_slots > 0 ? (int64_t) hparams.dflash_tail_slots : std::max<int64_t>(1, block_size - 2);
+    if (cparams.dflash_max_tail > 0) {
+        tail_slots = std::min<int64_t>(tail_slots, cparams.dflash_max_tail);
+    }
     const int64_t score_end = is_dmtp
-        ? std::min<int64_t>(block_size, 1 + (hparams.dflash_tail_slots > 0 ? hparams.dflash_tail_slots : std::max<int64_t>(1, block_size - 2)))
+        ? std::min<int64_t>(block_size, 1 + tail_slots)
         : block_size;
 
     // project only block slots [1 .. score_end - 1] through output.weight and the selector

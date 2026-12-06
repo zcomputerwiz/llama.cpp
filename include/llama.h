@@ -1197,6 +1197,9 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // Cap the number of DFlash2 tail slots scored per draft block (0 = full model default).
+    LLAMA_API void llama_set_dflash_max_tail(struct llama_context * ctx, int32_t max_tail);
+
     // Output the normalized MTP head input (before lm_head) in h_nextn instead of the post-layer HC residual
     LLAMA_API void llama_set_embeddings_mtp_head(struct llama_context * ctx, bool value);
 

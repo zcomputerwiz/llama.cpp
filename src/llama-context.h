@@ -138,6 +138,7 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_dflash_max_tail(int32_t max_tail);
     void set_embeddings_mtp_head(bool value);
     void set_causal_attn(bool value);
 
