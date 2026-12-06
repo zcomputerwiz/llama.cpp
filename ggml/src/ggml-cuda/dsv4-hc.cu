@@ -1,8 +1,101 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
+#include "mma.cuh"
+#include "quantize.cuh"
+#include "vecdotq.cuh"
 
 
 static constexpr int DSV4_HC = 4;
+
+static __global__ void dsv4_hc_pre_q8(
+        const block_q8_0 * weights, const block_q8_1 * input, const float * x,
+        float * dst, int n_tokens, float scale) {
+#if defined(TURING_MMA_AVAILABLE) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    using namespace ggml_cuda_mma;
+    constexpr int width = 2048;
+    constexpr int blocks = 256 / QK8_0;
+    using a_tile = tile<16, 8, int>;
+    using b_tile = tile<8, 8, int>;
+    using c_tile = tile<16, 8, int>;
+    // Each warp projects one residual stream. Only the mixed tile is written to global memory.
+    __shared__ float gated[DSV4_HC][c_tile::ne][WARP_SIZE];
+    const int stream = threadIdx.y;
+    const int row0 = blockIdx.x * c_tile::I;
+    const int row_lane = threadIdx.x / 4;
+    const int k_lane = threadIdx.x % 4;
+    const block_q8_0 * wa = weights + (stream * width + row0 + row_lane) * blocks;
+    const block_q8_0 * wb = wa + 8 * blocks;
+    float sums[c_tile::ne] = {};
+
+#pragma unroll
+    for (int k = 0; k < blocks; ++k) {
+        a_tile a;
+        a.x[0] = get_int_b2(wa[k].qs, k_lane);
+        a.x[1] = get_int_b2(wb[k].qs, k_lane);
+        a.x[2] = get_int_b2(wa[k].qs, k_lane + 4);
+        a.x[3] = get_int_b2(wb[k].qs, k_lane + 4);
+        b_tile b;
+        if (row_lane < n_tokens) {
+            const block_q8_1 & in = input[row_lane * blocks + k];
+            b.x[0] = get_int_b4(in.qs, k_lane);
+            b.x[1] = get_int_b4(in.qs, k_lane + 4);
+        }
+        c_tile dots;
+        mma(dots, a, b);
+#pragma unroll
+        for (int i = 0; i < c_tile::ne; ++i) {
+            const int token = c_tile::get_j(i);
+            if (token < n_tokens) {
+                const float dw = __half2float(i < 2 ? wa[k].d : wb[k].d);
+                sums[i] += (dw * __low2float(input[token * blocks + k].ds)) * dots.x[i];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < c_tile::ne; ++i) {
+        const int token = c_tile::get_j(i);
+        if (token < n_tokens) {
+            const int feature = row0 + c_tile::get_i(i);
+            const float value = x[(token * DSV4_HC + stream) * width + feature];
+            gated[stream][i][threadIdx.x] = value * (1.0f / (1.0f + expf(-sums[i])));
+        }
+    }
+    __syncthreads();
+
+    if (stream == 0) {
+#pragma unroll
+        for (int i = 0; i < c_tile::ne; ++i) {
+            const int token = c_tile::get_j(i);
+            if (token < n_tokens) {
+                const int feature = row0 + c_tile::get_i(i);
+                const int lane = threadIdx.x;
+                dst[token * width + feature] = scale *
+                    (((gated[0][i][lane] + gated[1][i][lane]) + gated[2][i][lane]) + gated[3][i][lane]);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(weights, input, x, dst, n_tokens, scale);
+    NO_DEVICE_CODE;
+#endif
+}
+
+void ggml_cuda_dsv4_hc_pre_q8(ggml_backend_cuda_context & ctx, const ggml_tensor * projection, ggml_tensor * dst) {
+    const ggml_tensor * weights = projection->src[0];
+    const ggml_tensor * input = projection->src[1];
+    const int n_tokens = input->ne[1];
+    const int n_values = 256;
+    ggml_cuda_pool_alloc<block_q8_1> quantized(ctx.pool(), n_tokens * (n_values / QK8_1));
+    const cudaStream_t stream = ctx.stream();
+    quantize_row_q8_1_cuda(input->data, input->type, quantized.get(), n_values,
+            input->nb[1] / sizeof(float), input->nb[2] / sizeof(float), input->nb[3] / sizeof(float),
+            n_values, n_tokens, 1, 1, stream);
+
+    const ggml_cuda_kernel_launch_params params(dim3(2048 / 16), dim3(WARP_SIZE, DSV4_HC), 0, stream);
+    ggml_cuda_kernel_launch(dsv4_hc_pre_q8, params, (const block_q8_0 *) weights->data, quantized.get(),
+            (const float *) dst->src[0]->data, (float *) dst->data, n_tokens, ggml_get_op_params_f32(dst, 0));
+}
 
 
 static __device__ void dsv4_hc_comb_norm_cols(float * comb, float eps) {

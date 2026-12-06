@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-backend.h"
+#include "ggml-backend-meta-graph.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
@@ -11,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <set>
@@ -478,6 +480,39 @@ struct ggml_backend_meta_simple_tensor_container {
     ggml_backend_meta_simple_tensor_container() {}
 };
 
+struct ggml_backend_meta_graph_storage {
+    std::deque<ggml_backend_meta_simple_tensor_container> chunks;
+
+    ggml_backend_meta_simple_tensor_container & reserve_tensor(size_t n_devices) {
+        const size_t overhead = ggml_tensor_overhead();
+        if (chunks.empty() || chunks.back().ctxs.size() != n_devices ||
+                ggml_get_mem_size(chunks.back().ctxs[0].get()) - ggml_used_mem(chunks.back().ctxs[0].get()) < overhead) {
+            const ggml_init_params params = { 256 * overhead, nullptr, true };
+            chunks.emplace_back(params, n_devices);
+        }
+        return chunks.back();
+    }
+};
+
+static thread_local ggml_backend_meta_graph_storage * meta_graph_storage = nullptr;
+
+ggml_backend_meta_graph_storage * ggml_backend_meta_graph_storage_new() {
+    return new ggml_backend_meta_graph_storage;
+}
+
+void ggml_backend_meta_graph_storage_free(ggml_backend_meta_graph_storage * storage) {
+    delete storage;
+}
+
+bool ggml_backend_meta_sched_alloc_graph(ggml_backend_sched_t sched, ggml_cgraph * graph,
+        ggml_backend_meta_graph_storage * storage) {
+    struct restore_storage {
+        ggml_backend_meta_graph_storage * prev;
+        ~restore_storage() { meta_graph_storage = prev; }
+    } restore { std::exchange(meta_graph_storage, storage) };
+    return ggml_backend_sched_alloc_graph(sched, graph);
+}
+
 struct ggml_backend_meta_buffer_context {
     // FIXME
     // Most tensors can simply be stored statically in their own buffer.
@@ -545,6 +580,10 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct 
     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     GGML_ASSERT(index < buf_ctx->bufs.size());
+    // Cached graphs own their device tensor mappings independently of the buffer's rotating containers.
+    if (tensor->extra != nullptr) {
+        return static_cast<ggml_tensor **>(tensor->extra)[index];
+    }
 
     ggml_backend_meta_simple_tensor_container & stc = buf_ctx->get_simple_tensor_container(tensor);
     auto it = stc.simple_tensors.find(tensor);
@@ -1824,7 +1863,7 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         }
     }
 
-    stc.simple_tensors[tensor] = simple_tensors;
+    stc.simple_tensors[tensor] = std::move(simple_tensors);
 
     return GGML_STATUS_SUCCESS;
 }
@@ -1832,6 +1871,15 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
+    if (meta_graph_storage != nullptr) {
+        GGML_ASSERT(tensor->extra == nullptr);
+        auto & stc = meta_graph_storage->reserve_tensor(buf_ctx->bufs.size());
+        const auto status = ggml_backend_meta_buffer_init_tensor_impl(stc, tensor);
+        if (status == GGML_STATUS_SUCCESS) {
+            tensor->extra = stc.simple_tensors.at(tensor).data();
+        }
+        return status;
+    }
     buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
     return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
 }

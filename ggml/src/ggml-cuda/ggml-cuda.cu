@@ -160,6 +160,32 @@ static bool ggml_cuda_env_set(const char * name) {
     return getenv(name) != nullptr;
 }
 
+static std::atomic<int> g_qwen4_hc_mmq{-1};
+static std::atomic<int> g_qwen4_hc_fuse{-1};
+
+bool ggml_cuda_qwen4_hc_mmq_enabled() {
+    const int val = g_qwen4_hc_mmq.load(std::memory_order_relaxed);
+    if (val >= 0) {
+        return val != 0;
+    }
+    static const bool env_val = ggml_cuda_env_flag("GGML_CUDA_QWEN4_HC_MMQ");
+    return env_val;
+}
+
+bool ggml_cuda_qwen4_hc_fuse_enabled() {
+    const int val = g_qwen4_hc_fuse.load(std::memory_order_relaxed);
+    if (val >= 0) {
+        return val != 0;
+    }
+    static const bool env_val = ggml_cuda_env_flag("GGML_CUDA_QWEN4_HC_FUSE");
+    return env_val;
+}
+
+static void ggml_backend_cuda_set_qwen4_hc_options(bool mmq, bool fuse) {
+    g_qwen4_hc_mmq.store(mmq ? 1 : 0, std::memory_order_relaxed);
+    g_qwen4_hc_fuse.store(fuse ? 1 : 0, std::memory_order_relaxed);
+}
+
 static bool ggml_cuda_unified_memory_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_ENABLE_UNIFIED_MEMORY");
     return enabled;
@@ -2344,7 +2370,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    const bool enable_hc_mmq = ggml_cuda_qwen4_hc_mmq_enabled();
+    const bool use_hc_mmq = enable_hc_mmq && cc == GGML_CUDA_CC_AMPERE_GA10X && src0->type == GGML_TYPE_Q8_0 &&
+                            src0->ne[0] == 256 && ne01 == 8192 && ne11 >= 5 && ne11 <= 8 &&
+                            ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
+    if (!use_mmq_few && !use_hc_mmq && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
@@ -5365,6 +5395,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_qwen4_hc_options") == 0) {
+        return (void *)ggml_backend_cuda_set_qwen4_hc_options;
     }
     return nullptr;
 }

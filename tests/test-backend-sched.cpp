@@ -14,6 +14,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-backend-meta-graph.h"
 #include "ggml-cpp.h"
 
 #include <algorithm>
@@ -1271,6 +1272,60 @@ static ggml_backend_meta_split_state meta_topk_split(const ggml_tensor * tensor,
     return split;
 }
 
+static test_result test_meta_cached_graph_views(ggml_backend_t gpu0, ggml_backend_t gpu1, ggml_backend_t cpu) {
+    ggml_backend_dev_t devices[] = { ggml_backend_get_device(gpu0), ggml_backend_get_device(gpu1) };
+    ggml_backend_ptr meta(ggml_backend_dev_init(ggml_backend_meta_device(devices, 2, meta_topk_split, nullptr), nullptr));
+    if (!meta) {
+        return skip("meta backend unavailable");
+    }
+
+    const std::vector<ggml_backend_t> backends = { meta.get(), cpu };
+    const float data[] = { 1.0f, 2.0f, 3.0f, 4.0f };
+    ggml_context_ptr weights(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * weight = ggml_new_tensor_1d(weights.get(), GGML_TYPE_F32, 4);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(weights.get(), ggml_backend_get_default_buffer_type(meta.get())));
+    ggml_backend_tensor_set(weight, data, 0, sizeof(data));
+
+    struct slot {
+        ggml_context_ptr ctx;
+        ggml_backend_sched_ptr sched;
+        std::unique_ptr<ggml_backend_meta_graph_storage, decltype(&ggml_backend_meta_graph_storage_free)> storage{
+            nullptr, ggml_backend_meta_graph_storage_free};
+        ggml_cgraph * graph = nullptr;
+        ggml_tensor * output = nullptr;
+    } slots[3];
+
+    constexpr size_t graph_size = 16;
+    for (int step = 0; step < 9; ++step) {
+        const int index = step % 3;
+        auto & slot = slots[index];
+        if (!slot.graph) {
+            slot.ctx.reset(ggml_init({ graph_size * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true }));
+            slot.sched = create_test_scheduler(backends, graph_size, false);
+            slot.storage.reset(ggml_backend_meta_graph_storage_new());
+            slot.graph = ggml_new_graph_custom(slot.ctx.get(), graph_size, false);
+            ggml_tensor * view = ggml_view_1d(slot.ctx.get(), weight, index + 1, sizeof(float));
+            slot.output = ggml_scale(slot.ctx.get(), view, 2.0f);
+            ggml_set_output(slot.output);
+            ggml_build_forward_expand(slot.graph, slot.output);
+            if (!ggml_backend_meta_sched_alloc_graph(slot.sched.get(), slot.graph, slot.storage.get())) {
+                return fail("cannot allocate cached graph %d", index);
+            }
+        }
+        if (ggml_backend_sched_graph_compute(slot.sched.get(), slot.graph) != GGML_STATUS_SUCCESS) {
+            return fail("cannot compute cached graph %d", index);
+        }
+        float out[3];
+        ggml_backend_tensor_get(slot.output, out, 0, ggml_nbytes(slot.output));
+        for (int i = 0; i <= index; ++i) {
+            if (out[i] != data[i + 1] * 2.0f) {
+                return fail("wrong result after switching to cached graph %d", index);
+            }
+        }
+    }
+    return TEST_OK;
+}
+
 static test_result test_meta_distributed_topk_and_split_state(
         ggml_backend_t gpu0, ggml_backend_t gpu1, ggml_backend_t cpu) {
     ggml_backend_dev_t devices[] = { ggml_backend_get_device(gpu0), ggml_backend_get_device(gpu1) };
@@ -1620,6 +1675,8 @@ int main(int argc, char ** argv) {
         }
         case_begin("test_meta_allreduce_shape_switch");
         case_end(test_meta_allreduce_shape_switch(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
+        case_begin("test_meta_cached_graph_views");
+        case_end(test_meta_cached_graph_views(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
         case_begin("test_meta_distributed_topk_and_split_state");
         case_end(test_meta_distributed_topk_and_split_state(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
     }

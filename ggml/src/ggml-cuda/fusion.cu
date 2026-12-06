@@ -1953,7 +1953,48 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 // try and fuse nodes and return the number of nodes to skip
+static bool ggml_cuda_try_fuse_hc_pre_q8(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+    if (!ggml_cuda_qwen4_hc_fuse_enabled() || i + 2 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT ||
+            cgraph->nodes[i + 1]->op != GGML_OP_RESHAPE || cgraph->nodes[i + 2]->op != GGML_OP_DSV4_HC_PRE ||
+            ggml_cuda_info().devices[ctx->device].cc != GGML_CUDA_CC_AMPERE_GA10X) {
+        return false;
+    }
+
+    const ggml_tensor * mm = cgraph->nodes[i];
+    const ggml_tensor * gate = cgraph->nodes[i + 1];
+    ggml_tensor * dst = cgraph->nodes[i + 2];
+    const ggml_tensor * weights = mm->src[0];
+    const ggml_tensor * input = mm->src[1];
+    const ggml_tensor * x = dst->src[0];
+    const int64_t n_tokens = input->ne[1];
+    const ggml_prec input_prec = ggml_prec_get_src(mm, 1);
+    const ggml_prec acc = ggml_prec_get_acc(mm);
+    if (gate->src[0] != mm || gate != dst->src[1] || ggml_get_op_params_i32(dst, 1) != 1 ||
+            weights->type != GGML_TYPE_Q8_0 || weights->ne[0] != 256 || weights->ne[1] != 8192 ||
+            input->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            x->ne[0] != 2048 || x->ne[1] != 4 || x->ne[2] != n_tokens || x->ne[3] != 1 ||
+            n_tokens < 5 || n_tokens > 8 || !ggml_is_matrix(weights) || !ggml_is_matrix(input) ||
+            !ggml_is_contiguous(weights) || !ggml_is_contiguous(input) || !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) ||
+            ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) ||
+            (input_prec != GGML_PREC_UNDEFINED && input_prec != GGML_PREC_Q8) ||
+            (acc != GGML_PREC_UNDEFINED && acc != GGML_PREC_F32)) {
+        return false;
+    }
+
+    const int outputs[] = { i + 2 };
+    const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+    if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, outputs, 1) ||
+            !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, outputs, 1)) {
+        return false;
+    }
+    ggml_cuda_dsv4_hc_pre_q8(*ctx, mm, dst);
+    return true;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_try_fuse_hc_pre_q8(cuda_ctx, cgraph, i)) {
+        return 2;
+    }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }

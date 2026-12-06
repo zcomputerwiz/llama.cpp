@@ -5366,6 +5366,24 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 };
 
+struct test_qwen4_hc_pre_projection : public test_case {
+    const int64_t n_tokens;
+
+    explicit test_qwen4_hc_pre_projection(int64_t n_tokens) : n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor *) override { return "QWEN4_HC_PRE_PROJECTION"; }
+    std::string vars() override { return VARS_TO_STR1(n_tokens); }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, n_tokens);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 8192);
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, n_tokens);
+        ggml_tensor * gate = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w, lo), 2048, 4, n_tokens);
+        return ggml_dsv4_hc_pre_gated(ctx, x, gate, 0.25f);
+    }
+};
+
 struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -12477,6 +12495,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
+    for (int64_t n_tokens : {4, 5, 6, 7, 8, 9}) {
+        test_cases.emplace_back(new test_qwen4_hc_pre_projection(n_tokens));
+    }
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
