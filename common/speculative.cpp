@@ -3607,6 +3607,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     if (params_spec.n_ubatch > 0) {
         result.n_ubatch = params_spec.n_ubatch;
+    } else if (result.split_mode == LLAMA_SPLIT_MODE_TENSOR &&
+            std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end()) {
+        constexpr uint32_t dflash2_block_size = 8;
+        result.n_ubatch = std::max<uint32_t>(64, params.n_parallel*dflash2_block_size);
     }
 
     // the MoE cache is only used by the target context

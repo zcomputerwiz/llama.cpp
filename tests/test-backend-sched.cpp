@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -1043,6 +1044,83 @@ static test_result test_meta_copy(
     return run_and_check(sched.get(), g, backends, {{ out, roundtrip ? 3.0f : 2.0f }}, n);
 }
 
+static test_result test_meta_topk(ggml_backend_t gpu0, ggml_backend_t gpu1, ggml_backend_t cpu, bool trailing_node) {
+    ggml_backend_dev_t devices[] = { ggml_backend_get_device(gpu0), ggml_backend_get_device(gpu1) };
+    ggml_backend_dev_t meta_device = ggml_backend_meta_device(devices, 2, meta_mirrored, nullptr);
+    ggml_backend_ptr meta(ggml_backend_dev_init(meta_device, nullptr));
+    if (!meta) {
+        return skip("meta backend unavailable");
+    }
+
+    constexpr int n_experts = 8;
+    constexpr int n_used = 3;
+    constexpr int n_tokens = 2;
+    constexpr size_t graph_size = 64;
+    const ggml_init_params input_params = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr input_ctx(ggml_init(input_params));
+    ggml_tensor * input = ggml_new_tensor_2d(input_ctx.get(), GGML_TYPE_F32, n_experts, n_tokens);
+    ggml_backend_buffer_ptr input_buf(ggml_backend_alloc_ctx_tensors(input_ctx.get(), meta.get()));
+    GGML_ASSERT(input_buf);
+    float input_data[n_experts*n_tokens];
+    for (int i = 0; i < n_experts; i++) {
+        input_data[i] = 0.5f * i;
+        input_data[n_experts + i] = 0.5f * (n_experts - 1 - i);
+    }
+    ggml_backend_tensor_set(input, input_data, 0, sizeof(input_data));
+
+    const ggml_init_params graph_params = {
+        graph_size*ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true
+    };
+    ggml_context_ptr ctx(ggml_init(graph_params));
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx.get(), graph_size, false);
+    ggml_tensor * logits = ggml_add(ctx.get(), input, input);
+    ggml_tensor * probs = ggml_soft_max(ctx.get(), logits);
+    ggml_tensor * ids = ggml_argsort_top_k(ctx.get(), probs, n_used);
+    ggml_tensor * weights = ggml_get_rows(ctx.get(), ggml_reshape_3d(ctx.get(), probs, 1, n_experts, n_tokens), ids);
+    weights = ggml_reshape_2d(ctx.get(), weights, n_used, n_tokens);
+    ggml_tensor * sum = ggml_clamp(ctx.get(), ggml_sum_rows(ctx.get(), weights), 6.103515625e-5f, INFINITY);
+    weights = ggml_reshape_3d(ctx.get(), ggml_div(ctx.get(), weights, sum), 1, n_used, n_tokens);
+    ggml_tensor * output = ggml_scale(ctx.get(), weights, 1.0f);
+    if (trailing_node) {
+        output = ggml_scale(ctx.get(), output, 1.0f);
+    }
+    ggml_set_output(output);
+    ggml_build_forward_expand(graph, output);
+
+    for (int i = 0; i < ggml_graph_n_nodes(graph); i++) {
+        ggml_tensor * node = ggml_graph_node(graph, i);
+        if (!backend_supports_op(meta.get(), node)) {
+            return skip("%s does not support %s", ggml_backend_name(meta.get()), ggml_op_name(node->op));
+        }
+    }
+    const std::vector<ggml_backend_t> backends = { meta.get(), cpu };
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, false);
+    ggml_backend_sched_set_tensor_backend(sched.get(), logits, meta.get());
+    ggml_backend_sched_set_tensor_backend(sched.get(), output, meta.get());
+    if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) {
+        return fail("failed to allocate top-k graph");
+    }
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) {
+        return fail("failed to compute top-k graph");
+    }
+    if (ggml_backend_sched_get_n_splits(sched.get()) != 1) {
+        return fail("top-k graph has unexpected scheduler splits");
+    }
+
+    float result[n_used*n_tokens];
+    ggml_backend_tensor_get(output, result, 0, sizeof(result));
+    const float denom = 1.0f + std::exp(-1.0f) + std::exp(-2.0f);
+    for (int token = 0; token < n_tokens; token++) {
+        for (int i = 0; i < n_used; i++) {
+            const float expected_weight = std::exp(-float(i)) / denom;
+            if (std::fabs(result[token*n_used + i] - expected_weight) > 1e-5f) {
+                return fail("top-k mismatch for token %d candidate %d", token, i);
+            }
+        }
+    }
+    return TEST_OK;
+}
+
 static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
 
     // cf. GGML_SCHED_MAX_BACKENDS
@@ -1155,6 +1233,10 @@ int main(int argc, char ** argv) {
     }
 
     if (backend_ptrs.size() >= 3) {
+        for (bool trailing_node : { false, true }) {
+            case_begin("test_meta_topk trailing_node = %d", trailing_node);
+            case_end(test_meta_topk(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), trailing_node));
+        }
         for (bool roundtrip : { false, true }) {
             for (int receiver : { 0, 1 }) {
                 for (bool parallel : { false, true }) {

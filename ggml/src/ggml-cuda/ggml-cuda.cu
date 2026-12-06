@@ -3617,14 +3617,20 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+static void ggml_backend_cuda_graph_optimize_fusions(
+        ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params, bool allow_reorder) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (!ggml_cuda_fusion_disabled()) {
+        ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params, allow_reorder);
+    }
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
-    if (!ggml_cuda_fusion_disabled()) {
-        // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
-        // TODO: consolidate fusion paths in graph_optimize and graph_compute
-        ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
-    }
+    // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
+    // TODO: consolidate fusion paths in graph_optimize and graph_compute
+    ggml_backend_cuda_graph_optimize_fusions(backend, cgraph, params, true);
 
 #ifdef USE_CUDA_GRAPH
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
@@ -4857,6 +4863,9 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_graph_optimize_fusions") == 0) {
+        return (void *) ggml_backend_cuda_graph_optimize_fusions;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

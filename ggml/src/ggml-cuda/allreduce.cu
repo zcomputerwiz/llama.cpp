@@ -49,21 +49,25 @@
 // between calls; we initialize once at pipeline init and let the values
 // accumulate.
 //
-// There is exactly one writer (the owning GPU) and one reader (the peer), so
-// we don't need atomics.  A volatile store paired with __threadfence_system()
-// provides the release ordering that makes the D2H writes visible system-wide
-// before the arrival token is observed.
-//
-// atomicAdd_system() requires hostNativeAtomicSupported, which is unavailable
-// on PCIe-attached consumer GPUs without NVLink, so the volatile path is the
-// portable choice.
+// NVIDIA Volta+ uses system-scope release/acquire PTX. HIP/MUSA and older
+// CUDA keep the volatile store + system fence path.
 // ---------------------------------------------------------------------------
 
 static __device__ __forceinline__ void ggml_cuda_ar_signal_set(int * p, int token) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    asm volatile("st.release.sys.global.b32 [%0], %1;" :: "l"(p), "r"(token));
+#else
     *(volatile int *)p = token;
+#endif
 }
 static __device__ __forceinline__ int ggml_cuda_ar_signal_get(const int * p) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    int token;
+    asm volatile("ld.acquire.sys.global.b32 %0, [%1];" : "=r"(token) : "l"(const_cast<int *>(p)));
+    return token;
+#else
     return *(const volatile int *)p;
+#endif
 }
 
 // Byte spacing between adjacent arrival ints.  64 bytes (one cache line)
@@ -130,20 +134,35 @@ static __global__ void ggml_cuda_ar_kernel(
     const int gnt       = gridDim.x * nt;
     const int count_vec = count / ELEMS_PER_VEC;
     const int tail      = count_vec * ELEMS_PER_VEC;
+    T_wire wire_low[ELEMS_PER_VEC];
+    T_wire tail_low = T_wire();
+    const bool cache_low = count_vec <= gnt;
 
     // Phase 1: cast sendbuf (T_dst) -> host_mine (T_wire) and store as vectors.
     {
-        for (int i = gtid; i < count_vec; i += gnt) {
-            const int off = i * ELEMS_PER_VEC;
-            T_wire wire[ELEMS_PER_VEC];
-            #pragma unroll
-            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
-                wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+        if (cache_low) {
+            if (gtid < count_vec) {
+                const int off = gtid * ELEMS_PER_VEC;
+                #pragma unroll
+                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                    wire_low[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+                }
+                ggml_cuda_memcpy_1<sizeof(wire_low)>(&host_mine[off], wire_low);
             }
-            ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
+        } else {
+            for (int i = gtid; i < count_vec; i += gnt) {
+                const int off = i * ELEMS_PER_VEC;
+                T_wire wire[ELEMS_PER_VEC];
+                #pragma unroll
+                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                    wire[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+                }
+                ggml_cuda_memcpy_1<sizeof(wire)>(&host_mine[off], wire);
+            }
         }
         if (bid == 0 && tid < count - tail) {
-            host_mine[tail + tid] = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+            tail_low = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
+            host_mine[tail + tid] = tail_low;
         }
     }
 
@@ -159,7 +178,9 @@ static __global__ void ggml_cuda_ar_kernel(
         const int * other_slot = arrival_other + bid * ARRIVAL_INTS;
 
         ggml_cuda_ar_signal_set(my_slot, token);
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
         __threadfence_system(); // make our signal visible system-wide
+#endif
 
         while (ggml_cuda_ar_signal_get(other_slot) != token) {
 #ifdef GGML_USE_HIP
@@ -176,26 +197,40 @@ static __global__ void ggml_cuda_ar_kernel(
     __syncthreads();
 
     // Acquire peer's host_other writes (this block's stripe of them).
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
     __threadfence_system();
+#endif
 
     // Phase 3: read peer's T_wire vector, cast both sides through T_wire for
     // bit-equivalence, sum in T_dst precision, and write back to recvbuf.
     {
-        for (int i = gtid; i < count_vec; i += gnt) {
-            const int off = i * ELEMS_PER_VEC;
-            T_wire wire[ELEMS_PER_VEC];
-            ggml_cuda_memcpy_1<sizeof(wire)>(wire, &host_other[off]);
-            #pragma unroll
-            for (int k = 0; k < ELEMS_PER_VEC; ++k) {
-                const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
-                recvbuf[off + k] = ggml_cuda_cast<T_dst>(
-                    ggml_cuda_cast<float>(d_low) + ggml_cuda_cast<float>(wire[k]));
+        if (cache_low) {
+            if (gtid < count_vec) {
+                const int off = gtid * ELEMS_PER_VEC;
+                T_wire wire[ELEMS_PER_VEC];
+                ggml_cuda_memcpy_1<sizeof(wire)>(wire, &host_other[off]);
+                #pragma unroll
+                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                    recvbuf[off + k] = ggml_cuda_cast<T_dst>(
+                        ggml_cuda_cast<float>(wire_low[k]) + ggml_cuda_cast<float>(wire[k]));
+                }
+            }
+        } else {
+            for (int i = gtid; i < count_vec; i += gnt) {
+                const int off = i * ELEMS_PER_VEC;
+                T_wire wire[ELEMS_PER_VEC];
+                ggml_cuda_memcpy_1<sizeof(wire)>(wire, &host_other[off]);
+                #pragma unroll
+                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
+                    const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
+                    recvbuf[off + k] = ggml_cuda_cast<T_dst>(
+                        ggml_cuda_cast<float>(d_low) + ggml_cuda_cast<float>(wire[k]));
+                }
             }
         }
         if (bid == 0 && tid < count - tail) {
-            const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[tail + tid]);
             recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(
-                ggml_cuda_cast<float>(d_low) +
+                ggml_cuda_cast<float>(tail_low) +
                 ggml_cuda_cast<float>(host_other[tail + tid]));
         }
     }

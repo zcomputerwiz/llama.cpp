@@ -1511,7 +1511,8 @@ static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
     return (void *) 0x1000000000000000; // FIXME
 }
 
-static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor) {
+static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(
+        ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor, bool metadata_only = false) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     const size_t n_simple_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
@@ -1591,14 +1592,16 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         // TODO: revisit once the graph allocator has been refactored, see https://github.com/ggml-org/llama.cpp/pull/25051#issuecomment-4842873396
         ggml_backend_buffer_t init_buf = simple_buf;
         if (t_ij->view_src != nullptr) {
-            t_ij->data = (char *) t_ij->view_src->data + t_ij->view_offs;
+            if (!metadata_only) {
+                t_ij->data = (char *) t_ij->view_src->data + t_ij->view_offs;
+            }
             // views inherit the source slice's concrete sub-buffer (issue 22197)
             if (tensor->view_src != nullptr && ggml_backend_buffer_is_meta(tensor->view_src->buffer)
                     && t_ij->view_src->buffer != nullptr) {
                 t_ij->buffer = t_ij->view_src->buffer;
                 init_buf     = t_ij->view_src->buffer;
             }
-        } else if (simple_buf != nullptr) {
+        } else if (simple_buf != nullptr && !metadata_only) {
             if (ggml_backend_buffer_is_multi_buffer(simple_buf)) {
                 GGML_ABORT("multi buffers are not supported by the meta backend");
             }
@@ -1606,10 +1609,10 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                 + size_t(tensor->data) - size_t(ggml_backend_buffer_get_base(tensor->buffer));
         }
 
-        if (init_buf) {
+        if (init_buf && !metadata_only) {
             // the backend that owns the buffer will set .extra
             ggml_backend_buffer_init_tensor(init_buf, t_ij);
-        } else {
+        } else if (!init_buf) {
             t_ij->extra = tensor->extra;
         }
 
@@ -3055,6 +3058,255 @@ bool ggml_backend_meta_event_synchronize_simple(ggml_backend_event_t event, ggml
     return false;
 }
 
+static void ggml_backend_meta_graph_optimize(
+        ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (cgraph->n_nodes == 0) {
+        return;
+    }
+
+    const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    std::vector<ggml_backend_graph_optimize_fusions_t> optimizers(n_backends, nullptr);
+    bool has_optimizer = false;
+    for (size_t j = 0; j < n_backends; j++) {
+        ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backend));
+        if (reg != nullptr) {
+            optimizers[j] = (ggml_backend_graph_optimize_fusions_t)
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_graph_optimize_fusions");
+            has_optimizer |= optimizers[j] != nullptr;
+        }
+    }
+    if (!has_optimizer) {
+        return;
+    }
+
+    const std::set<ggml_tensor *> graph_nodes(cgraph->nodes, cgraph->nodes + cgraph->n_nodes);
+    auto is_external = [&](const ggml_tensor * tensor) {
+        return graph_nodes.count(const_cast<ggml_tensor *>(tensor)) == 0 && tensor->buffer != nullptr &&
+            !ggml_backend_buffer_is_meta(tensor->buffer);
+    };
+    auto is_static = [](const ggml_tensor * tensor) {
+        return tensor->op == GGML_OP_NONE && tensor->view_src == nullptr &&
+            ggml_backend_buffer_is_meta(tensor->buffer) &&
+            ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+    };
+
+    struct visit_frame {
+        ggml_tensor * tensor;
+        int next_src;
+    };
+    std::map<ggml_tensor *, int> visited;
+    std::vector<ggml_tensor *> tensors;
+    std::vector<visit_frame> stack;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        ggml_tensor * node = cgraph->nodes[i];
+        if (visited[node] != 0) {
+            continue;
+        }
+        visited[node] = 1;
+        stack.push_back({ node, 0 });
+        while (!stack.empty()) {
+            visit_frame & frame = stack.back();
+            if (!is_external(frame.tensor) && !is_static(frame.tensor) && frame.next_src <= GGML_MAX_SRC) {
+                ggml_tensor * src = frame.next_src == GGML_MAX_SRC
+                    ? frame.tensor->view_src : frame.tensor->src[frame.next_src];
+                frame.next_src++;
+                if (src == nullptr || src == frame.tensor) {
+                    continue;
+                }
+                if (visited[src] == 1) {
+                    GGML_LOG_WARN("%s: cannot optimize a graph with cyclic tensor dependencies\n", __func__);
+                    return;
+                }
+                if (visited[src] == 0) {
+                    visited[src] = 1;
+                    stack.push_back({ src, 0 });
+                }
+                continue;
+            }
+            visited[frame.tensor] = 2;
+            tensors.push_back(frame.tensor);
+            stack.pop_back();
+        }
+    }
+
+    size_t n_shadow = 0;
+    for (const ggml_tensor * tensor : tensors) {
+        n_shadow += !is_static(tensor);
+    }
+    GGML_ASSERT(n_shadow <= SIZE_MAX / ggml_tensor_overhead());
+    const ggml_init_params tensor_params = {
+        /* .mem_size   = */ std::max<size_t>(1, n_shadow) * ggml_tensor_overhead(),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context_ptr shadow_ctx(ggml_init(tensor_params));
+    GGML_ASSERT(shadow_ctx);
+
+    ggml_backend_buffer_type_t meta_buft = ggml_backend_get_default_buffer_type(backend);
+    std::vector<ggml_backend_buffer_t> bufs;
+    bufs.reserve(n_backends);
+    for (size_t j = 0; j < n_backends; j++) {
+        bufs.push_back(ggml_backend_buft_alloc_buffer(ggml_backend_meta_buft_simple_buft(meta_buft, j), 0));
+        GGML_ASSERT(bufs.back() != nullptr);
+    }
+    ggml_backend_meta_simple_tensor_container stc_static;
+    ggml_backend_meta_simple_tensor_container stc_compute(tensor_params, (int) n_backends);
+    ggml_backend_meta_simple_tensor_container stc_unused;
+    ggml_backend_meta_buffer_context * meta_buf_ctx =
+        new ggml_backend_meta_buffer_context(stc_static, stc_compute, stc_unused, bufs);
+    ggml_backend_buffer_ptr meta_buf(ggml_backend_buffer_init(meta_buft, ggml_backend_meta_buffer_iface, meta_buf_ctx, 0));
+    ggml_backend_buffer_set_usage(meta_buf.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+
+    std::map<ggml_tensor *, ggml_tensor *> shadows;
+    for (ggml_tensor * tensor : tensors) {
+        if (is_static(tensor)) {
+            shadows[tensor] = tensor;
+            continue;
+        }
+        ggml_tensor * shadow = ggml_dup_tensor(shadow_ctx.get(), tensor);
+        *shadow = *tensor;
+        shadow->buffer = meta_buf.get();
+        shadow->data   = nullptr;
+        shadow->extra  = nullptr;
+        if (is_external(tensor)) {
+            shadow->op = GGML_OP_NONE;
+            shadow->view_src = nullptr;
+            shadow->view_offs = 0;
+            std::fill(std::begin(shadow->src), std::end(shadow->src), nullptr);
+        }
+        shadows[tensor] = shadow;
+    }
+    for (ggml_tensor * tensor : tensors) {
+        if (is_static(tensor) || is_external(tensor)) {
+            continue;
+        }
+        ggml_tensor * shadow = shadows.at(tensor);
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            shadow->src[i] = tensor->src[i] != nullptr ? shadows.at(tensor->src[i]) : nullptr;
+        }
+        shadow->view_src = tensor->view_src != nullptr ? shadows.at(tensor->view_src) : nullptr;
+    }
+
+    std::map<ggml_tensor *, ggml_tensor *> parents;
+    for (ggml_tensor * tensor : tensors) {
+        ggml_tensor * shadow = shadows.at(tensor);
+        if (!is_static(tensor)) {
+            GGML_ASSERT(ggml_backend_meta_buffer_init_tensor_impl(meta_buf_ctx->stc_compute[0], shadow, true) == GGML_STATUS_SUCCESS);
+        }
+        for (size_t j = 0; j < n_backends; j++) {
+            ggml_tensor * simple = ggml_backend_meta_buffer_simple_tensor(shadow, j);
+            GGML_ASSERT(simple != nullptr);
+            auto inserted = parents.emplace(simple, tensor);
+            GGML_ASSERT(inserted.second || inserted.first->second == tensor);
+        }
+    }
+
+    const ggml_init_params graph_params = {
+        /* .mem_size   = */ ggml_graph_overhead_custom((size_t) cgraph->n_nodes, false),
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context_ptr graph_ctx(ggml_init(graph_params));
+    GGML_ASSERT(graph_ctx);
+
+    using dependency = std::pair<ggml_tensor *, ggml_tensor *>;
+    struct dependency_state {
+        const std::map<ggml_tensor *, ggml_tensor *> * parents;
+        std::vector<dependency> * deps;
+    };
+    auto optimize = [&](bool allow_reorder, std::vector<dependency> & deps, std::vector<ggml_tensor *> & order) {
+        bool same_order = true;
+        for (size_t j = 0; j < n_backends; j++) {
+            ggml_reset(graph_ctx.get());
+            ggml_cgraph * simple_graph = ggml_new_graph_custom(graph_ctx.get(), (size_t) cgraph->n_nodes, false);
+            simple_graph->n_nodes = cgraph->n_nodes;
+            for (int i = 0; i < cgraph->n_nodes; i++) {
+                ggml_tensor * simple = ggml_backend_meta_buffer_simple_tensor(shadows.at(cgraph->nodes[i]), j);
+                simple_graph->nodes[i] = simple;
+                const size_t hash_pos = ggml_hash_insert(&simple_graph->visited_hash_set, simple);
+                GGML_ASSERT(hash_pos < simple_graph->visited_hash_set.size);
+                simple_graph->use_counts[hash_pos] = ggml_node_get_use_count(cgraph, i);
+            }
+            dependency_state state = { &parents, &deps };
+            ggml_backend_graph_optimize_params simple_params = {
+                /* .add_alloc_dep = */ [](void * user_data, ggml_tensor * tensor, ggml_tensor * until) {
+                    dependency_state & state = *(dependency_state *) user_data;
+                    auto src = state.parents->find(tensor);
+                    auto dst = state.parents->find(until);
+                    GGML_ASSERT(src != state.parents->end() && dst != state.parents->end());
+                    state.deps->emplace_back(src->second, dst->second);
+                },
+                /* .add_scratch   = */ nullptr,
+                /* .user_data     = */ &state,
+            };
+            if (optimizers[j] != nullptr) {
+                optimizers[j](ggml_backend_meta_simple_backend(backend, j), simple_graph, &simple_params, allow_reorder);
+            }
+            for (int i = 0; i < cgraph->n_nodes; i++) {
+                ggml_tensor * parent = parents.at(simple_graph->nodes[i]);
+                if (j == 0) {
+                    order.push_back(parent);
+                } else if (order[i] != parent) {
+                    same_order = false;
+                }
+            }
+        }
+        return same_order;
+    };
+
+    auto valid_order = [&](const std::vector<ggml_tensor *> & order) {
+        std::map<ggml_tensor *, int> old_positions;
+        std::map<ggml_tensor *, int> new_positions;
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            old_positions[cgraph->nodes[i]] = i;
+            new_positions[order[i]] = i;
+        }
+        auto modifies_view = [](const ggml_tensor * node) {
+            return node->view_src != nullptr && node->op != GGML_OP_NONE && node->op != GGML_OP_VIEW &&
+                node->op != GGML_OP_RESHAPE && node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE;
+        };
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            ggml_tensor * node = order[i];
+            for (int k = 0; k < GGML_MAX_SRC; k++) {
+                ggml_tensor * src = node->src[k];
+                auto it = new_positions.find(src);
+                if (it != new_positions.end()) {
+                    if (it->second >= i) {
+                        return false;
+                    }
+                }
+            }
+            ggml_tensor * view_src = node->view_src;
+            auto it = new_positions.find(view_src);
+            if (it != new_positions.end()) {
+                if (it->second >= i) {
+                    return false;
+                }
+            }
+            if (modifies_view(node)) {
+                const int old_pos = old_positions.at(node);
+                if (old_pos != i) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    std::vector<dependency> deps;
+    std::vector<ggml_tensor *> order;
+    if (!optimize(true, deps, order) || !valid_order(order)) {
+        deps.clear();
+        order.clear();
+        GGML_ASSERT(optimize(false, deps, order));
+    }
+    std::copy(order.begin(), order.end(), cgraph->nodes);
+    for (const dependency & dep : deps) {
+        params->add_alloc_dep(params->user_data, dep.first, dep.second);
+    }
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -3071,7 +3323,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ ggml_backend_meta_event_record,
     /* .event_wait              = */ ggml_backend_meta_event_wait,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

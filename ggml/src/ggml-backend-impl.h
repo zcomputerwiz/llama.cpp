@@ -138,6 +138,10 @@ extern "C" {
         void * user_data;
     };
 
+    typedef void (*ggml_backend_graph_optimize_fusions_t)(
+            ggml_backend_t backend, struct ggml_cgraph * cgraph,
+            struct ggml_backend_graph_optimize_params * params, bool allow_reorder);
+
     struct ggml_backend_i {
         const char * (*get_name)(ggml_backend_t backend);
 
