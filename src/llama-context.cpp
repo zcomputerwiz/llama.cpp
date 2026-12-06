@@ -941,7 +941,8 @@ void llama_context::sched_reserve() {
                 has_meta = true;
             }
         }
-        gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel && !has_meta &&
+        gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel &&
+                           (!has_meta || model.arch == LLM_ARCH_DFLASH) &&
                            total_compute_bytes <= (size_t) 96 * 1024 * 1024;
     }
 
@@ -1782,15 +1783,37 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
-    const bool can_offload =
+    bool can_offload =
         sampler &&
         sampler->iface->backend_init &&
         sampler->iface->backend_apply &&
         llama_sampler_chain_n(sampler) > 0;
 
+    llama_sampler_vocab_split vsplit = {};
+    const ggml_tensor * lm_head = model.output ? model.output : model.tok_embd;
+    ggml_backend_meta_split_state out_ss = {};
+    size_t n_devs = 0;
+    const bool is_vocab_split = ggml_backend_meta_tensor_split_state(lm_head, &out_ss, &n_devs) &&
+            out_ss.axis == GGML_BACKEND_SPLIT_AXIS_1 && out_ss.n_segments == 1 && out_ss.nr[0] == 1 && n_devs > 1;
+    if (can_offload && is_vocab_split) {
+        vsplit.n_devs = n_devs;
+        for (size_t j = 0; j < n_devs; ++j) {
+            vsplit.ne[j] = out_ss.ne[j];
+        }
+        if (!llama_sampler_chain_supports_vocab_split(sampler, vsplit)) {
+            LLAMA_LOG_WARN("%s: sampler chain for seq_id = %d requires full-vocab host fallback under vocab-sharded output\n",
+                    __func__, (int) seq_id);
+            can_offload = false;
+            vsplit.n_devs = 0;
+        }
+    }
+
     if (sampler && can_offload) {
         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
 
+        if (vsplit.n_devs > 1) {
+            llama_sampler_chain_set_vocab_split(sampler, vsplit);
+        }
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
 
         sampling.samplers[seq_id] = sampler;

@@ -1,5 +1,6 @@
 #include "models.h"
 
+#include "ggml-backend.h"
 #include "llama-impl.h"
 
 void llama_model_dflash::load_tensors_dflash2() {
@@ -117,6 +118,25 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
+namespace {
+class llm_graph_input_dflash_shard_off : public llm_graph_input_i {
+public:
+    llm_graph_input_dflash_shard_off(ggml_tensor * shard_off, std::vector<float> offsets) :
+        shard_off(shard_off), offsets(std::move(offsets)) {}
+
+    void set_input(const llama_ubatch * /*ubatch*/) override {
+        ggml_backend_tensor_set(shard_off, offsets.data(), 0, ggml_nbytes(shard_off));
+    }
+
+    bool can_reuse(const llm_graph_params & /*params*/) override {
+        return true;
+    }
+
+    ggml_tensor * shard_off;
+    std::vector<float> offsets;
+};
+}
+
 static void build_dflash2_selector(
         llm_graph_context & g,
         const llama_model & model,
@@ -156,10 +176,53 @@ static void build_dflash2_selector(
     GGML_ASSERT(cur_scored && cur_scored->ne[1] == n_rows_scored);
     GGML_ASSERT(logits_scored && logits_scored->ne[1] == n_rows_scored);
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, logits_scored, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_scored, 1, logits_scored->ne[0], n_rows_scored);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_rows_scored);
+    ggml_tensor * candidates = nullptr;
+    ggml_tensor * unary      = nullptr;
+
+    ggml_tensor * lm_head = llama_model_dflash::get_lm_head(g, model);
+    ggml_backend_meta_split_state out_ss = {};
+    size_t n_devs = 0;
+    const bool sharded_logits = ggml_backend_meta_tensor_split_state(lm_head, &out_ss, &n_devs) &&
+            out_ss.axis == GGML_BACKEND_SPLIT_AXIS_1 && out_ss.n_segments == 1 && out_ss.nr[0] == 1 && n_devs > 1;
+
+    if (sharded_logits) {
+        const int64_t n_cand = (int64_t) n_devs * top_k;
+        std::vector<float> offsets(n_devs, 0.0f);
+        for (size_t j = 1; j < n_devs; ++j) {
+            offsets[j] = offsets[j - 1] + (float) out_ss.ne[j - 1];
+        }
+
+        ggml_tensor * inp_off = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, (int64_t) n_devs);
+        ggml_set_name(inp_off, "meta_split0_dflash_off");
+        ggml_set_input(inp_off);
+        res->add_input(std::make_unique<llm_graph_input_dflash_shard_off>(inp_off, std::move(offsets)));
+
+        ggml_tensor * local_idx   = ggml_top_k(ctx0, logits_scored, (int) n_cand);
+        ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_scored, 1, logits_scored->ne[0], n_rows_scored);
+        ggml_tensor * local_val   = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, logits_rows, local_idx), n_cand, n_rows_scored);
+        ggml_tensor * local_gid   = ggml_add(ctx0, ggml_cast(ctx0, local_idx, GGML_TYPE_F32), inp_off);
+        ggml_tensor * packed      = ggml_concat(ctx0, local_val, local_gid, 2);
+        ggml_tensor * gathered    = ggml_backend_meta_allgather_axis0(ctx0, packed);
+        ggml_tensor * all_vals    = ggml_reshape_2d(ctx0,
+                ggml_view_2d(ctx0, gathered, n_cand, n_rows_scored, gathered->nb[1], 0), n_cand, n_rows_scored);
+        ggml_tensor * all_ids     = ggml_cast(ctx0,
+                ggml_reshape_2d(ctx0,
+                        ggml_view_2d(ctx0, gathered, n_cand, n_rows_scored, gathered->nb[1], gathered->nb[2]),
+                        n_cand, n_rows_scored),
+                GGML_TYPE_I32);
+        ggml_tensor * sel_k       = ggml_top_k(ctx0, all_vals, (int) top_k);
+        candidates = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, all_ids, 1, n_cand, n_rows_scored), sel_k),
+                top_k, n_rows_scored);
+        unary = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, all_vals, 1, n_cand, n_rows_scored), sel_k),
+                top_k, n_rows_scored);
+    } else {
+        candidates  = ggml_top_k(ctx0, logits_scored, top_k);
+        ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits_scored, 1, logits_scored->ne[0], n_rows_scored);
+        unary       = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_rows_scored);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, cur_scored);
 
     // Everything below indexes [.., n_scored, n_blocks] over slots [1 .. score_end - 1]:

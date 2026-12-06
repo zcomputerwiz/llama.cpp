@@ -731,6 +731,11 @@ static void llama_sampler_chain_free(struct llama_sampler * smpl) {
     delete chain;
 }
 
+static void llama_sampler_chain_backend_reset(struct llama_sampler * smpl);
+static bool llama_sampler_chain_is_top_k(const struct llama_sampler * smpl, int32_t * out_k);
+static bool llama_sampler_chain_is_greedy(const struct llama_sampler * smpl);
+static bool llama_sampler_chain_is_penalties(const struct llama_sampler * smpl);
+
 static bool llama_sampler_chain_backend_init(
         struct llama_sampler       * smpl,
         ggml_backend_buffer_type_t   buft,
@@ -767,6 +772,7 @@ static bool llama_sampler_chain_backend_init(
 
     auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, false);
     chain->n_nodes = llama_sampler_backend_probe_n_nodes(probe);
+    llama_sampler_chain_backend_reset(smpl);
 
     return res;
 }
@@ -798,19 +804,75 @@ static void llama_sampler_chain_backend_apply(
 
     GGML_ASSERT(chain->is_init && "llama_sampler_chain_backend_init() not called");
 
-    for (auto & smpl : chain->samplers) {
-        if (!smpl.is_backend) {
+    bool sharded = chain->vocab_split.n_devs > 1;
+    if (sharded && chain->inp_shard_off == nullptr) {
+        chain->inp_shard_off = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (int64_t) chain->vocab_split.n_devs);
+        ggml_set_name(chain->inp_shard_off, "meta_split0_shard_off");
+        ggml_set_input(chain->inp_shard_off);
+    }
+
+    for (auto & entry : chain->samplers) {
+        if (!entry.is_backend) {
             break;
         }
 
-        if (smpl.ptr->iface->backend_apply) {
-            smpl.ptr->iface->backend_apply(smpl.ptr, ctx, gf, data);
+        int32_t top_k_val = 0;
+        const bool is_top_k  = sharded && llama_sampler_chain_is_top_k(entry.ptr, &top_k_val);
+        const bool is_greedy = sharded && !is_top_k && llama_sampler_chain_is_greedy(entry.ptr);
+
+        if (is_top_k || is_greedy) {
+            const int64_t n_devs = (int64_t) chain->vocab_split.n_devs;
+            const int32_t k      = is_greedy ? 1 : top_k_val;
+            const int64_t n_cand = n_devs * (int64_t) k;
+
+            ggml_tensor * logits_1d = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
+            ggml_tensor * local_idx = ggml_top_k(ctx, logits_1d, (int) n_cand);
+            ggml_tensor * logits_2d = ggml_reshape_2d(ctx, logits_1d, 1, logits_1d->ne[0]);
+            ggml_tensor * local_val = ggml_reshape_1d(ctx, ggml_get_rows(ctx, logits_2d, local_idx), n_cand);
+            ggml_tensor * local_gid = ggml_add(ctx, ggml_cast(ctx, local_idx, GGML_TYPE_F32), chain->inp_shard_off);
+            ggml_tensor * packed    = ggml_concat(ctx,
+                    ggml_reshape_2d(ctx, local_val, n_cand, 1),
+                    ggml_reshape_2d(ctx, local_gid, n_cand, 1), 1);
+            ggml_tensor * gathered  = ggml_backend_meta_allgather_axis0(ctx, packed);
+            ggml_tensor * all_vals  = ggml_view_1d(ctx, gathered, n_cand, 0);
+            ggml_tensor * all_ids   = ggml_cast(ctx, ggml_view_1d(ctx, gathered, n_cand, gathered->nb[1]), GGML_TYPE_I32);
+
+            if (is_greedy) {
+                ggml_tensor * best = ggml_argmax(ctx, all_vals);
+                data->sampled = ggml_get_rows(ctx, ggml_reshape_2d(ctx, all_ids, 1, n_cand), best);
+                ggml_set_name(data->sampled, "greedy_sampled_token");
+            } else {
+                ggml_tensor * sel_k = ggml_top_k(ctx, all_vals, k);
+                data->logits     = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, all_vals, 1, n_cand), sel_k), k);
+                data->candidates = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, all_ids,  1, n_cand), sel_k), k);
+                ggml_set_name(data->logits,     "top_k_rows");
+                ggml_set_name(data->candidates, "top_k_candidates");
+            }
+
+            sharded = false;
+            continue;
+        }
+
+        if (sharded && llama_sampler_chain_is_penalties(entry.ptr)) {
+            continue;
+        }
+
+        if (entry.ptr->iface->backend_apply) {
+            entry.ptr->iface->backend_apply(entry.ptr, ctx, gf, data);
         }
     }
 }
 
 static void llama_sampler_chain_backend_set_input(struct llama_sampler * smpl) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
+
+    if (chain->inp_shard_off != nullptr && chain->vocab_split.n_devs > 1) {
+        float offs[GGML_BACKEND_META_MAX_DEVICES] = {};
+        for (size_t j = 1; j < chain->vocab_split.n_devs; ++j) {
+            offs[j] = offs[j - 1] + (float) chain->vocab_split.ne[j - 1];
+        }
+        ggml_backend_tensor_set(chain->inp_shard_off, offs, 0, ggml_nbytes(chain->inp_shard_off));
+    }
 
     for (auto & smpl : chain->samplers) {
         if (!smpl.is_backend) {
@@ -825,6 +887,8 @@ static void llama_sampler_chain_backend_set_input(struct llama_sampler * smpl) {
 
 static void llama_sampler_chain_backend_reset(struct llama_sampler * smpl) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
+
+    chain->inp_shard_off = nullptr;
 
     for (auto & entry : chain->samplers) {
         if (!entry.is_backend) {
@@ -851,6 +915,7 @@ static void llama_sampler_chain_copy_state(const struct llama_sampler * src, str
     dst_chain->cur         = src_chain->cur;
     dst_chain->t_sample_us = src_chain->t_sample_us;
     dst_chain->n_sample    = src_chain->n_sample;
+    dst_chain->vocab_split = src_chain->vocab_split;
 }
 
 static struct llama_sampler_i llama_sampler_chain_i = {
@@ -3888,6 +3953,8 @@ struct llama_sampler_logit_bias : public llama_sampler_backend {
 
     struct ggml_tensor * inp_logit_bias;
     struct ggml_tensor * inp_logit_idxs;
+
+    llama_sampler_vocab_split vocab_split = {};
 };
 
 static const char * llama_sampler_logit_bias_name(const struct llama_sampler * smpl) {
@@ -3951,16 +4018,17 @@ static void llama_sampler_logit_bias_backend_apply(
     }
 
     const size_t n = sctx->logit_bias.size();
+    const size_t n_devs = sctx->vocab_split.n_devs > 1 ? sctx->vocab_split.n_devs : 1;
 
     if (sctx->inp_logit_bias == nullptr) {
         GGML_ASSERT(sctx->inp_logit_idxs == nullptr);
 
-        sctx->inp_logit_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
-        ggml_set_name(sctx->inp_logit_bias, "logit_bias");
+        sctx->inp_logit_bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, (int64_t) (n * n_devs));
+        ggml_set_name(sctx->inp_logit_bias, n_devs > 1 ? "meta_split1_logit_bias" : "logit_bias");
         ggml_set_input(sctx->inp_logit_bias);
 
-        sctx->inp_logit_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
-        ggml_set_name(sctx->inp_logit_idxs, "logit_idxs");
+        sctx->inp_logit_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) (n * n_devs));
+        ggml_set_name(sctx->inp_logit_idxs, n_devs > 1 ? "meta_split0_logit_idxs" : "logit_idxs");
         ggml_set_input(sctx->inp_logit_idxs);
     }
 
@@ -3983,6 +4051,46 @@ static void llama_sampler_logit_bias_backend_set_input(struct llama_sampler * sm
     GGML_ASSERT(sctx->inp_logit_idxs != nullptr);
 
     const size_t n = sctx->logit_bias.size();
+
+    if (sctx->vocab_split.n_devs > 1) {
+        const size_t n_devs = sctx->vocab_split.n_devs;
+        std::vector<float>   data_logit_bias(n * n_devs, 0.0f);
+        std::vector<int32_t> data_logit_idxs(n * n_devs, 0);
+
+        int64_t lo = 0;
+        for (size_t j = 0; j < n_devs; ++j) {
+            const int64_t shard_ne = sctx->vocab_split.ne[j];
+            const int64_t hi = lo + shard_ne;
+
+            std::unordered_set<int32_t> active_local;
+            for (const auto & lb : sctx->logit_bias) {
+                if (lb.token >= lo && lb.token < hi) {
+                    active_local.insert(lb.token - (int32_t) lo);
+                }
+            }
+            int32_t dummy_idx = 0;
+            while (active_local.count(dummy_idx) > 0 && dummy_idx + 1 < (int32_t) shard_ne) {
+                ++dummy_idx;
+            }
+
+            for (size_t i = 0; i < n; ++i) {
+                const auto & lb = sctx->logit_bias[i];
+                GGML_ASSERT(lb.token >= 0 && lb.token < (int32_t) sctx->n_vocab);
+                if (lb.token >= lo && lb.token < hi) {
+                    data_logit_bias[j * n + i] = lb.bias;
+                    data_logit_idxs[j * n + i] = lb.token - (int32_t) lo;
+                } else {
+                    data_logit_bias[j * n + i] = 0.0f;
+                    data_logit_idxs[j * n + i] = dummy_idx;
+                }
+            }
+            lo = hi;
+        }
+
+        ggml_backend_tensor_set(sctx->inp_logit_bias, data_logit_bias.data(), 0, ggml_nbytes(sctx->inp_logit_bias));
+        ggml_backend_tensor_set(sctx->inp_logit_idxs, data_logit_idxs.data(), 0, ggml_nbytes(sctx->inp_logit_idxs));
+        return;
+    }
 
     std::vector<float>   data_logit_bias(n, 0.0f);
     std::vector<int32_t> data_logit_idxs(n, 0);
@@ -4057,6 +4165,105 @@ struct llama_sampler * llama_sampler_init_logit_bias(
             /* .inp_logit_idxs = */ nullptr,
         }
     );
+}
+
+static bool llama_sampler_chain_is_top_k(const struct llama_sampler * smpl, int32_t * out_k) {
+    if (smpl == nullptr || smpl->iface != &llama_sampler_top_k_i) {
+        return false;
+    }
+    if (out_k != nullptr) {
+        *out_k = ((const llama_sampler_top_k *) smpl->ctx)->k;
+    }
+    return true;
+}
+
+static bool llama_sampler_chain_is_greedy(const struct llama_sampler * smpl) {
+    return smpl != nullptr && smpl->iface == &llama_sampler_greedy_i;
+}
+
+static bool llama_sampler_chain_is_penalties(const struct llama_sampler * smpl) {
+    return smpl != nullptr && smpl->iface == &llama_sampler_penalties_i;
+}
+
+bool llama_sampler_chain_supports_vocab_split(
+        const llama_sampler * smpl,
+        const llama_sampler_vocab_split & split) {
+    if (smpl == nullptr || smpl->iface != &llama_sampler_chain_i || split.n_devs <= 1) {
+        return false;
+    }
+
+    int64_t min_shard = split.ne[0];
+    int64_t total_vocab = 0;
+    for (size_t j = 0; j < split.n_devs; ++j) {
+        if (split.ne[j] <= 0) {
+            return false;
+        }
+        min_shard = std::min(min_shard, split.ne[j]);
+        total_vocab += split.ne[j];
+    }
+    if (min_shard <= 0 || total_vocab > 16777216) {
+        return false;
+    }
+
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+    bool sharded = true;
+    for (const auto & entry : chain->samplers) {
+        if (!entry.ptr || !entry.ptr->iface->backend_init || !entry.ptr->iface->backend_apply) {
+            if (sharded) {
+                return false;
+            }
+            break;
+        }
+        if (!sharded) {
+            continue;
+        }
+        if (entry.ptr->iface == &llama_sampler_empty_i) {
+            continue;
+        }
+        if (entry.ptr->iface == &llama_sampler_logit_bias_i) {
+            continue;
+        }
+        if (entry.ptr->iface == &llama_sampler_penalties_i) {
+            if (((const llama_sampler_penalties *) entry.ptr->ctx)->is_disabled()) {
+                continue;
+            }
+            return false;
+        }
+        if (entry.ptr->iface == &llama_sampler_top_k_i) {
+            const int32_t k = ((const llama_sampler_top_k *) entry.ptr->ctx)->k;
+            if (k <= 0 || (int64_t) k > min_shard || (int64_t) k * (int64_t) split.n_devs > min_shard) {
+                return false;
+            }
+            sharded = false;
+            continue;
+        }
+        if (entry.ptr->iface == &llama_sampler_greedy_i) {
+            sharded = false;
+            continue;
+        }
+        return false;
+    }
+
+    return !sharded;
+}
+
+void llama_sampler_chain_set_vocab_split(
+        llama_sampler * smpl,
+        const llama_sampler_vocab_split & split) {
+    GGML_ASSERT(smpl != nullptr && smpl->iface == &llama_sampler_chain_i);
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    chain->vocab_split = split;
+
+    for (auto & entry : chain->samplers) {
+        if (!entry.ptr) {
+            break;
+        }
+        if (entry.ptr->iface == &llama_sampler_logit_bias_i) {
+            ((llama_sampler_logit_bias *) entry.ptr->ctx)->vocab_split = split;
+        } else if (entry.ptr->iface == &llama_sampler_top_k_i || entry.ptr->iface == &llama_sampler_greedy_i) {
+            break;
+        }
+    }
 }
 
 // infill

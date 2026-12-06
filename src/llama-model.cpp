@@ -461,6 +461,25 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
     }
 
+    if (tensor_name.find("meta_split0_") != std::string::npos) {
+        GGML_ASSERT(tensor->ne[0] % (int64_t) ud->n_devices == 0);
+        ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+        const int64_t ne_shard = tensor->ne[0] / (int64_t) ud->n_devices;
+        for (size_t j = 0; j < ud->n_devices; j++) {
+            ss.ne[j] = ne_shard;
+        }
+        return ss;
+    }
+    if (tensor_name.find("meta_split1_") != std::string::npos) {
+        GGML_ASSERT(tensor->ne[1] % (int64_t) ud->n_devices == 0);
+        ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
+        const int64_t ne_shard = tensor->ne[1] / (int64_t) ud->n_devices;
+        for (size_t j = 0; j < ud->n_devices; j++) {
+            ss.ne[j] = ne_shard;
+        }
+        return ss;
+    }
+
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
     static const std::regex pattern_kv_weight       ("blk\\.\\d*\\.attn_(k|v).weight");
     static const std::regex pattern_v_exps_weight   ("blk\\.\\d*\\.attn_v_exps.weight"); // K2 Horizon MoVA
@@ -746,12 +765,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (is_dsv4 || hparams.n_vocab_unpadded > 0) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_NONE);
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
         }
         if (std::regex_match(tensor_name, pattern_output_bias)) {
             const ggml_tensor * output_weight = ud->model->get_tensor("output.weight");
             GGML_ASSERT(output_weight != nullptr);
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_NONE);
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
         }
 
         // everything else
