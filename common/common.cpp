@@ -1276,6 +1276,15 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    if (params.qwen4_hc_mmq || params.qwen4_hc_fuse) {
+        if (ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA")) {
+            using set_qwen4_hc_fn = void (*)(bool, bool);
+            if (auto fn = (set_qwen4_hc_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_qwen4_hc_options")) {
+                fn(params.qwen4_hc_mmq, params.qwen4_hc_fuse);
+            }
+        }
+    }
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
@@ -1809,6 +1818,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.meta_mtp_cache    = params.meta_mtp_cache;
+    cparams.batch_candidates  = params.batch_candidates;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

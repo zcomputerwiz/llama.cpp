@@ -58,6 +58,8 @@ struct llama_cparams {
     bool no_perf;
     bool op_offload;
     bool kv_unified;
+    bool meta_mtp_cache;     // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts
+    bool batch_candidates;   // batch multi-row vocabulary-sharded backend sampling candidates
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()

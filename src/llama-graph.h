@@ -858,6 +858,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    std::map<llama_seq_id, ggml_tensor *> shard_inputs;
 };
 
 //

@@ -46,12 +46,20 @@ struct llama_sampler_chain {
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
+bool llama_sampler_backend_can_cache_graph(const llama_sampler * sampler);
+ggml_tensor * llama_sampler_backend_get_shard_input(llama_sampler * sampler);
+void llama_sampler_backend_set_graph_input(llama_sampler * sampler, ggml_tensor * shard_input);
 bool llama_sampler_chain_supports_vocab_split(
         const llama_sampler * smpl,
         const llama_sampler_vocab_split & split);
 void llama_sampler_chain_set_vocab_split(
         llama_sampler * smpl,
         const llama_sampler_vocab_split & split);
+
+ggml_tensor * llama_sampler_chain_gather_batch(llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * logits);
+void llama_sampler_chain_apply_gathered(
+        llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, llama_sampler_data * data,
+        ggml_tensor * gathered, int64_t row);
 
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,

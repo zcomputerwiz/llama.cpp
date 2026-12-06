@@ -1590,11 +1590,7 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
             continue;
         }
 
-        auto & sampler = samplers[seq_id];
-
-        if (sampler->iface->backend_set_input) {
-            sampler->iface->backend_set_input(sampler);
-        }
+        llama_sampler_backend_set_graph_input(samplers.at(seq_id), shard_inputs.at(seq_id));
     }
 }
 
@@ -4787,7 +4783,6 @@ void llm_graph_context::build_sampling() const {
     outs[0] = res->t_logits;
 
     auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
-    res->add_input(std::move(inp_sampling));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
     uint32_t n_rows = 0;
@@ -4815,12 +4810,20 @@ void llm_graph_context::build_sampling() const {
     }
 
     static const std::vector<uint32_t> no_rows;
+    const bool batch_candidates = cparams.batch_candidates || getenv("LLAMA_TEST_BATCH_CANDIDATES") != nullptr;
 
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
     for (const auto & [seq_id, sampler] : samplers) {
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
+
+        ggml_tensor * gathered = nullptr;
+        if (batch_candidates && rows.size() > 1 && rows.back() - rows.front() == rows.size() - 1) {
+            ggml_tensor * logits_batch = ggml_view_2d(ctx0, logits_t, logits_t->ne[0], rows.size(),
+                    logits_t->nb[1], rows.front() * logits_t->nb[1]);
+            gathered = llama_sampler_chain_gather_batch(sampler, ctx0, gf, logits_batch);
+        }
 
         for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
             const bool     active = i < rows.size();
@@ -4838,7 +4841,11 @@ void llm_graph_context::build_sampling() const {
             };
 
             assert(sampler->iface->backend_apply);
-            sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+            if (gathered) {
+                llama_sampler_chain_apply_gathered(sampler, ctx0, gf, &data, gathered, active ? i : 0);
+            } else {
+                sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+            }
 
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }
@@ -4877,7 +4884,9 @@ void llm_graph_context::build_sampling() const {
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
             }
         }
+        inp_sampling->shard_inputs.emplace(seq_id, llama_sampler_backend_get_shard_input(sampler));
     }
+    res->add_input(std::move(inp_sampling));
 
     // TODO: Call backend_accept after all samplers have been applied.
     /*

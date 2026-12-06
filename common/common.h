@@ -601,6 +601,10 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    bool meta_mtp_cache    = false; // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts
+    bool batch_candidates  = false; // batch multi-row vocabulary-sharded backend sampling candidates
+    bool qwen4_hc_mmq      = false; // use MMQ dispatch for Q8_0 Qwen4 hyper-connection up-projections on GA10x CUDA
+    bool qwen4_hc_fuse     = false; // fuse Q8_0 Qwen4 gated hyper-connection projections on GA10x CUDA
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation

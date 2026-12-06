@@ -7,6 +7,7 @@
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
+#include "ggml-backend-meta-graph.h"
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
@@ -474,6 +475,8 @@ private:
     struct graph_cache_slot {
         llm_graph_result_ptr   res;
         ggml_backend_sched_ptr sched; // null for slot 0, which reuses primary sched
+        std::unique_ptr<ggml_backend_meta_graph_storage, decltype(&ggml_backend_meta_graph_storage_free)> meta_storage{
+            nullptr, ggml_backend_meta_graph_storage_free};
         uint64_t               last_use        = 0;
         bool                   valid           = false;
         bool                   had_first_alloc = false;
@@ -482,6 +485,7 @@ private:
     ggml_backend_sched_t          sched_active     = nullptr;
     uint64_t                      gf_cache_tick    = 0;
     bool                          gf_cache_enabled = false;
+    bool                          gf_cache_meta_mtp = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

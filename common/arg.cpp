@@ -2960,6 +2960,38 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--meta-mtp-cache"},
+        {"--no-meta-mtp-cache"},
+        string_format("cache allocated Meta graphs for single-sequence Qwen4 MTP contexts (default: %s)", params.meta_mtp_cache ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.meta_mtp_cache = value;
+        }
+    ).set_env("LLAMA_ARG_META_MTP_CACHE"));
+    add_opt(common_arg(
+        {"--batch-candidates"},
+        {"--no-batch-candidates"},
+        string_format("batch multi-row vocabulary-sharded backend sampling candidates (default: %s)", params.batch_candidates ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.batch_candidates = value;
+        }
+    ).set_env("LLAMA_ARG_BATCH_CANDIDATES"));
+    add_opt(common_arg(
+        {"--qwen4-hc-mmq"},
+        {"--no-qwen4-hc-mmq"},
+        string_format("use MMQ dispatch for Q8_0 Qwen4 hyper-connection up-projections on GA10x CUDA (default: %s)", params.qwen4_hc_mmq ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.qwen4_hc_mmq = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_HC_MMQ"));
+    add_opt(common_arg(
+        {"--qwen4-hc-fuse"},
+        {"--no-qwen4-hc-fuse"},
+        string_format("fuse Q8_0 Qwen4 gated hyper-connection projections on GA10x CUDA (default: %s)", params.qwen4_hc_fuse ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.qwen4_hc_fuse = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_HC_FUSE"));
+    add_opt(common_arg(
         {"--lora"}, "FNAME",
         "path to LoRA adapter (use comma-separated values to load multiple adapters)",
         [](common_params & params, const std::string & value) {

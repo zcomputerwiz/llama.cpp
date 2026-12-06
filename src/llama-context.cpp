@@ -346,6 +346,8 @@ llama_context::llama_context(
 
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
+    cparams.meta_mtp_cache = params.meta_mtp_cache;
+    cparams.batch_candidates = params.batch_candidates;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
     // the Hy4 flash pools gather their members from a single KV stream
@@ -621,6 +623,14 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    if (gf_cache_meta_mtp && !gf_cache.empty()) {
+        size_t compute_bytes = 0;
+        for (const auto & entry : memory_breakdown()) {
+            compute_bytes += entry.second.compute;
+        }
+        LLAMA_LOG_INFO("%s: Meta MTP cache: slots = %zu, graph reuses = %d, compute buffers = %.2f MiB\n",
+                __func__, gf_cache.size(), n_reused, compute_bytes / (1024.0 * 1024.0));
+    }
     gf_cache.clear();
     sched_active = nullptr;
 
@@ -941,8 +951,14 @@ void llama_context::sched_reserve() {
                 has_meta = true;
             }
         }
+        gf_cache_meta_mtp = has_meta && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.n_seq_max == 1 &&
+                            model.arch == LLM_ARCH_QWEN4EXP &&
+                            (cparams.meta_mtp_cache || getenv("LLAMA_TEST_META_MTP_CACHE") != nullptr) &&
+                            std::all_of(sampling.samplers.begin(), sampling.samplers.end(), [](const auto & entry) {
+                                return llama_sampler_backend_can_cache_graph(entry.second);
+                            });
         gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel &&
-                           (!has_meta || model.arch == LLM_ARCH_DFLASH) &&
+                           (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp) &&
                            total_compute_bytes <= (size_t) 96 * 1024 * 1024;
     }
 
@@ -1926,7 +1942,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             res           = hit->res.get();
             n_reused++;
         } else {
-            constexpr size_t max_cache_slots = 6;
+            const size_t max_cache_slots = gf_cache_meta_mtp ? 12 : 6;
             graph_cache_slot * target = nullptr;
             if (gf_cache.size() < max_cache_slots) {
                 const bool need_own_sched = !gf_cache.empty();
@@ -1971,7 +1987,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 return nullptr;
             }
 
-            if (!ggml_backend_sched_alloc_graph(target_sched, gf)) {
+            target->meta_storage.reset(gf_cache_meta_mtp ? ggml_backend_meta_graph_storage_new() : nullptr);
+            const bool alloc_ok = target->meta_storage ? ggml_backend_meta_sched_alloc_graph(target_sched, gf, target->meta_storage.get()) :
+                                                        ggml_backend_sched_alloc_graph(target_sched, gf);
+            if (!alloc_ok) {
                 LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
                 ret = GGML_STATUS_ALLOC_FAILED;
                 return nullptr;
@@ -4691,6 +4710,8 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.meta_mtp_cache              =*/ false,
+        /*.batch_candidates            =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
