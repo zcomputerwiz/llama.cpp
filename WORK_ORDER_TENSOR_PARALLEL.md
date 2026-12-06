@@ -42,13 +42,92 @@ Nsight Systems 2026.6.1 with `--trace=cuda,nvtx --cuda-graph-trace=node` capture
 The Windows backend scheduler passed 448/448 tests, the CUDA backend sampler suite passed, and the build was restored to the `2dd84fe3e` code after the experiments. Host-local artifacts are in `%TEMP%` under `dmtp-peer-pp-*.log`, `dmtp-peer-pp-*.cpu.json`, `dmtp-2dd-n7-nodes.nsys-rep`, and `dmtp-pack-n7-nodes.nsys-rep`.
 
 ### Reverted / Tested-and-Rejected Experiments
-- **DFlash2 verifier candidate batching**: The first prototype bypassed the batch with `--ignore-eos` because that option adds a logit bias. The revised prototype applied the shared bias and kept per-row top-k kernels. It reduced captured FP32 AllReduce launches from 5732 to 1462 at depth 7. At depth 4 it reached 119.83 and 125.30 tok/s vs 110.37 for the control, with 38.5-52.9% mean host CPU. It changed generated text and shifted draft acceptance from 695/1310 to 727/1182. Treat these as different decode workloads. The experiment is saved in `%TEMP%\llama-dflash2-batched-candidates.patch`. Resolve the output divergence before retrying it.
+- **DFlash2 verifier candidate batching**: The first prototype bypassed the batch with `--ignore-eos` because that option adds a logit bias. The revised prototype applied the shared bias and kept per-row top-k kernels. It reduced captured FP32 AllReduce launches from 5732 to 1462 at depth 7. At depth 4 it reached 119.83 and 125.30 tok/s vs 110.37 for the control, with 38.5-52.9% mean host CPU. It changed generated text and shifted draft acceptance from 695/1310 to 727/1182. Treat these as different decode workloads. The experiment is saved in `%TEMP%\llama-dflash2-batched-candidates.patch`. Small text differences are acceptable if quality holds. Check quality separately from throughput when draft acceptance changes.
 - **WO-1 (`ggml_backend_meta_graph_optimize` + `qwen4exp` shared-expert split)**: Qwen4 `blk.0..39` uses `Q4_K` routed experts vs `Q8_0` shared experts, blocking `ggml_cuda_match_shared_expert` on 40/41 layers. `gopt_shexp` regressed (`nd 88.4-88.6 t/s`, `n4 114.6-115.6 t/s`), and `gopt_only` regressed per-step latency (`nd +4.2%`, `n4 +5.7%` ms/step) despite shifting greedy `acc` (`2.92 -> 3.15`). Reverted.
 - **Target 2 (`Meta` `plan_cache` + multi-slot `stc_compute` + CUDA `unified_by_uid`)**: tested on `72c959763`; did not beat `72c959763` on `n4_greedy` (`dur(g) 970..1010 ms` vs `968.8 ms`) and still logged `15` `ctx_mtp` reallocs on `n7`. Reverted.
 
+### Stage-1 MTP cache and candidate batching retest
+
+The retest used the same Windows binary for all four configurations, at depth 7 with 2,048 generated tokens and per-second host CPU samples. The experimental patch reused the existing small-graph cache for a single-sequence Qwen4 MTP context. `LLAMA_TEST_META_MTP_CACHE` and `LLAMA_TEST_BATCH_CANDIDATES` enabled the two changes independently.
+
+| Coding workload | Decode tok/s | Host CPU mean | Draft rounds | Decode ms per draft round |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline run 1 | 129.68 | 32.5% | 519 | 30.42 |
+| Baseline run 2 | 138.85 | 23.9% | 519 | 28.41 |
+| Batching run 1 | 139.08 | 25.6% | 499 | 29.50 |
+| Batching run 2 | 144.42 | 18.8% | 499 | 28.40 |
+
+Both MTP-cache-only runs and both combined runs stopped at `GGML_ASSERT(bcj.nodes[i])` in `ggml_backend_meta_graph_compute`. The combined quality run stopped at the same assertion. Meta rotates two sets of external-view mappings per buffer. A graph retained by the context cache can outlive the active mapping for its views. Backend sampler input tensors also need graph-specific ownership before making this cache reusable across shapes. The CUDA unified graph cache already retains up to 32 entries by shape, so a second CUDA cache alone would leave the Meta lifetime issue unresolved.
+
+The two coding outputs were repeatable within each configuration. Batching generated different code and reduced the number of draft rounds, with no consistent gain in time per round. A separate interval-merge task produced identical C++20 in both configurations, and that code passed six independent assertions. Both 4,096-token ring-buffer outputs were incomplete and their extracted classes failed to compile.
+
+A numeric-sequence prompt produced identical text in all four 2,048-token runs and draft acceptance was at least 99.8%. The baseline reached 215.25 and 222.90 tok/s at about 100% mean host CPU. Batching reached 242.49 and 241.50 tok/s at 47.2% and 44.1% mean host CPU. The CPU imbalance prevents attributing the difference to batching. Both experimental changes were removed from the working source after testing.
+
+Host-local artifacts are in `%TEMP%` under `dmtp-combo-*` and `llama-mtp-cache-and-dflash-batching.patch`.
+
+### Meta graph lifetime repair
+
+The cache now allocates per-device tensor metadata with each cached graph. Shared weight and KV buffers still own their device allocations, and the cache slot owns the views that refer to those allocations. Each sampling graph restores its own shard-offset tensor. The experimental cache only accepts a single-sequence Qwen4 MTP context and sampler chains with no mutable sampler-specific graph inputs. Cache eviction synchronizes before releasing the slot's graph storage.
+
+The acceptance test switches among three allocated graphs with external views into one shared Meta buffer and checks their outputs after reuse. Live testing uses the same depth-7 workload and independent opt-in environment switches as the first retest. Compare each cache configuration to its corresponding control, with candidate batching either enabled or disabled in both runs.
+
+The six-slot repaired cache completed all runs. Without batching it reached 115.91-119.83 tok/s versus 126.54-128.81 for the baseline. With batching it reached 119.93-121.05 versus 133.39-134.10 for batching alone. The smaller Stage-1 graph logged 76-77 reallocations with caching versus 20-31 in the controls.
+
+| Twelve-slot retest configuration | Decode tok/s | Host CPU mean | Time per draft round |
+| --- | ---: | ---: | ---: |
+| Baseline | 126.22 | 49.9% | 31.25 ms |
+| MTP cache | 124.94 | 29.6% | 31.57 ms |
+| Candidate batching | 124.78 | 61.7% | 32.88 ms |
+| MTP cache and candidate batching | 124.52 | 50.2% | 32.94 ms |
+
+The twelve-slot variants reported 428-447 graph reuses, 59-60 reallocations, and 70.08-70.44 MiB of MTP compute buffers across backends. Enabling the cache preserved generated text and draft acceptance within each batching setting, for both limits. The larger cache reduced reallocations and brought throughput close to the controls. These runs show a lifetime repair and no isolated throughput gain. The runtime switches remain opt-in. The scheduler suite passed 449/449 cases, including the new external-view regression test.
+
+Retest logs and CPU samples are in `%TEMP%` under `dmtp-lifetime-*` and `dmtp-lifetime12-*`.
+
+### Target Q8_0 projection breakdown with both features enabled
+
+Matched the per-device target graph's Q8_0 tensor shapes and order to 400,464 launches across 486 paired depth-7 target graph executions. Every launch matched its expected grid. Times below sum GPU durations across both ranks in the kernel trace.
+
+| Projection | Sum of GPU time | Share of target Q8_0 kernel time |
+| --- | ---: | ---: |
+| Hyper-connection up projections in attention and FFN blocks | 1,343 ms | 29.1% |
+| Hyper-connection down and injection projections in the same blocks | 782 ms | 16.9% |
+| Linear-attention QKV and gate projection | 812 ms | 17.6% |
+| Shared-expert gate, up and down projections | 722 ms | 15.6% |
+| Linear-attention output projection | 368 ms | 8.0% |
+
+The hyper-connection and shared-expert projections already run on both GPUs. The linear-attention projection is head-sharded and its output reduction combines different contributions. Replicating just that projection's weights would still require the other rank's activations. The first local-compute trial selected generic MMQ for the GA10x Q8_0 hyper-connection up projection with K=256, M=8192, and 5-8 columns.
+
+The trial replaced all 81 matching kernels per rank in each full target graph. Median kernel time fell from 17.1-17.2 us to 6.7 us on both ranks, about 61%. End-to-end decode remained at 121.84-125.15 tok/s versus 121.79-125.79 for the default kernel. Mean host CPU was 43.4-52.6% for the trial and 36.9-57.0% for controls. The generated text changed and draft rounds rose from 499 to 512. The CUDA dispatch experiment was removed and the default rebuilt. Its patch is in `%TEMP%\llama-hc-mmq-experiment.patch` and the trial trace is in `%TEMP%\dmtp-hc-mmq-profile.nsys-rep`.
+
+The tensor inventory is in `%TEMP%\dmtp-q8-target-tensors.tsv` and the source trace is `%TEMP%\dmtp-both-next-bottleneck.nsys-rep`.
+
+### Opt-in Qwen4 hyper-connection kernels
+
+- `GGML_CUDA_QWEN4_HC_MMQ=1` retains the faster standalone MMQ dispatch for the Q8_0 hyper-connection up-projection shape on GA10x.
+- `GGML_CUDA_QWEN4_HC_FUSE=1` enables the tensor-core fusion for eligible gated hyper-connection graphs. Set both switches to use MMQ on projections that the fusion skips. The default paths remain available with the switches unset or set to `0`.
+
+The fusion replaces the projection, its view, and the gated stream mean with one tensor-core kernel after input quantization. The four streams accumulate on the same block and only the mixed output is written to global memory. The matcher checks the shape, precision, intermediate uses, and output aliasing before skipping any nodes. It applies to batches of 5-8 tokens on GA10x. In the depth-7 trace it fused 64-72 of 80 eligible block projections per rank, depending on the allocated graph.
+
+The first DP4A version took about 12.3 us per fused projection. The tensor-core version lowered the median to 6.53 us on CUDA0 and 8.48 us on CUDA1. The earlier standalone MMQ and gated reduction took 6.69 us and 2.34 us respectively. The direct F32 output comparison against the separate CUDA path had a maximum absolute error of 1.94e-7 over the supported 5-8 token window.
+
+All three configurations produced the same 2,048-token numeric sequence. With depth-7 DFlash2 candidate batching and the Stage-1 MTP cache enabled, default kernels reached 238.51 tok/s at 34.0% mean host CPU, MMQ reached 242.22-248.37 at 21.0-29.2%, and MMQ plus fusion reached 256.93-259.56 at 17.1-18.6%. The host CPU imbalance limits attribution of the wall-clock difference. The default, MMQ, and final tensor-core fusion runs also produced identical C++ for the interval-merge task, and that code passed six independent assertions.
+
+The reverse-order run with the final switches reached 254.24 tok/s with fusion at 30.5% mean host CPU, versus 239.51 tok/s with MMQ alone at 26.3%. The output and 1790/1792 draft acceptance matched exactly. The focused projection tests passed all six shapes on both GPUs. The scheduler suite passed 449/449 tests.
+
+Profiles and host CPU samples are in `%TEMP%` under `dmtp-hc-next-*`, `dmtp-hc-mma-*`, and `dmtp-hc-final-*`.
+
+### Runtime CLI Flags (wired for opt-in features)
+
+All four opt-in features are exposed as runtime CLI flags (and `llama_context_params` / `common_params` fields), while keeping the legacy environment variables as fallbacks:
+- `--batch-candidates` / `--no-batch-candidates` (`LLAMA_ARG_BATCH_CANDIDATES`, legacy `LLAMA_TEST_BATCH_CANDIDATES`): batch multi-row vocabulary-sharded backend sampling candidates.
+- `--meta-mtp-cache` / `--no-meta-mtp-cache` (`LLAMA_ARG_META_MTP_CACHE`, legacy `LLAMA_TEST_META_MTP_CACHE`): cache allocated Meta graphs (up to 12 slots, with graph-owned Meta views) for single-sequence Qwen4 MTP contexts.
+- `--qwen4-hc-mmq` / `--no-qwen4-hc-mmq` (`LLAMA_ARG_QWEN4_HC_MMQ`, legacy `GGML_CUDA_QWEN4_HC_MMQ`): use MMQ dispatch for Q8_0 Qwen4 hyper-connection up-projections on GA10x CUDA.
+- `--qwen4-hc-fuse` / `--no-qwen4-hc-fuse` (`LLAMA_ARG_QWEN4_HC_FUSE`, legacy `GGML_CUDA_QWEN4_HC_FUSE`): fuse Q8_0 Qwen4 gated hyper-connection projections on GA10x CUDA.
+
 ### Potential Next Optimizations
 1. **Profile captured BF16 AllReduce**: measure its cost per verifier step with fixed input and one-second host CPU samples. If revisiting candidate batching, compare per-row IDs and scores on identical logits before rerunning generation throughput.
-2. **Re-evaluate `ctx_mtp` multi-graph caching (Target 2 variant) on top of `2dd84fe3e`**: `ctx_mtp` (`nodes = 222`, `11 MiB`) still logs `7-10` small-context `sched_graph_realloc`s because `gf_cache_enabled` gates on `(!has_meta || model.arch == LLM_ARCH_DFLASH)`.
+2. **Verify the performance of the MTP cache with graph-owned Meta views**: track draft-round latency and scheduler reallocations independently of output and acceptance changes. The cache remains experimental.
 3. **Mixed-type routed+shared expert fusion**: investigate `Q4_K` routed + `Q8_0` shared expert fusion in `fusion.cu` only if profiling shows `ffn_shexp` is a top residual bottleneck.
 4. **Pre-PR cleanup**: remove `WORK_ORDER_TENSOR_PARALLEL.md` before opening any upstream PR.
 
