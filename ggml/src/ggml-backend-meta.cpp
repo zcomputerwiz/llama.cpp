@@ -1018,7 +1018,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (ggml_nelements(tensor) == 0) {
             return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
         }
-        if (ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE && tensor->view_src == nullptr) {
+        const bool is_static = ggml_backend_buffer_get_usage(tensor->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+        const bool is_meta_split_input = tensor->op == GGML_OP_NONE &&
+                (std::strstr(tensor->name, "meta_split0_") != nullptr ||
+                 std::strstr(tensor->name, "meta_split1_") != nullptr);
+        if ((is_static || is_meta_split_input) && tensor->view_src == nullptr) {
             ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
             const ggml_backend_meta_device_context * dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
             ggml_backend_meta_split_state ret = dev_ctx->get_split_state(tensor, dev_ctx->get_split_state_ud);
@@ -1062,6 +1066,18 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
 
         // unused sampling padding node on zero-output batches pads an empty logits tensor
         if (tensor->op == GGML_OP_PAD && ggml_nelements(tensor->src[0]) == 0) {
+            const ggml_tensor * cur = tensor->src[0];
+            for (int depth = 0; depth < 8 && cur != nullptr && cur->ne[0] == tensor->ne[0]; ++depth) {
+                if (cur->op == GGML_OP_MUL_MAT && cur->src[0] != nullptr && ggml_backend_buffer_is_meta(cur->src[0]->buffer)) {
+                    ggml_backend_meta_split_state w_ss = ggml_backend_meta_get_split_state(stc, cur->src[0], /*assume_sync =*/ true);
+                    if (w_ss.axis == GGML_BACKEND_SPLIT_AXIS_1 && w_ss.n_segments == 1 && w_ss.nr[0] == 1 && cur->src[0]->ne[1] == tensor->ne[0]) {
+                        w_ss.axis = GGML_BACKEND_SPLIT_AXIS_0;
+                        return w_ss;
+                    }
+                    break;
+                }
+                cur = cur->src[0];
+            }
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
         }
 
@@ -1473,6 +1489,53 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
 }
 
 bool ggml_backend_meta_copy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+    if (!ggml_backend_is_meta(backend_src) && ggml_backend_is_meta(backend_dst)) {
+        if (!dst->buffer || !ggml_backend_buffer_is_meta(dst->buffer) || !ggml_is_contiguous(src)) {
+            return false;
+        }
+
+        const ggml_backend_meta_split_state split = ggml_backend_meta_get_split_state(dst, false);
+        if (split.n_segments != 1 || split.nr[0] != 1) {
+            return false;
+        }
+
+        const size_t n_backends = ggml_backend_meta_n_backends(backend_dst);
+        if (split.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+            for (size_t i = 0; i < n_backends; ++i) {
+                ggml_backend_t simple_dst = ggml_backend_meta_simple_backend(backend_dst, i);
+                ggml_tensor * simple = ggml_backend_meta_buffer_simple_tensor(dst, i);
+                if (!simple_dst->iface.cpy_tensor_async || !simple || !ggml_is_contiguous(simple) || !ggml_are_same_layout(src, simple)) {
+                    return false;
+                }
+            }
+            for (size_t i = 0; i < n_backends; ++i) {
+                ggml_backend_t simple_dst = ggml_backend_meta_simple_backend(backend_dst, i);
+                ggml_tensor * simple = ggml_backend_meta_buffer_simple_tensor(dst, i);
+                if (!simple_dst->iface.cpy_tensor_async(backend_src, simple_dst, src, simple)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if (split.axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+            for (size_t i = 0; i < n_backends; ++i) {
+                if (split.ne[i] == 0) {
+                    continue;
+                }
+                ggml_backend_t simple_dst = ggml_backend_meta_simple_backend(backend_dst, i);
+                ggml_tensor * simple = ggml_backend_meta_buffer_simple_tensor(dst, i);
+                if (!simple_dst->iface.cpy_tensor_async || !simple || !ggml_is_contiguous(simple) || !ggml_are_same_layout(src, simple)) {
+                    return false;
+                }
+                return simple_dst->iface.cpy_tensor_async(backend_src, simple_dst, src, simple);
+            }
+            return false;
+        }
+
+        return false;
+    }
+
     if (!ggml_backend_is_meta(backend_src) || !src->buffer || !ggml_backend_buffer_is_meta(src->buffer) || !backend_dst->iface.cpy_tensor_async) {
         return false;
     }
