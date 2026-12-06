@@ -258,13 +258,26 @@ void llm_graph_input_batch_idxs::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(ggml_backend_buffer_is_host(idxs->buffer));
 
     int64_t * data = (int64_t *) idxs->data;
-    for (int64_t i = 0; i < n_tokens; ++i) {
-        data[i] = ubatch->data->batch_idxs[i];
+    if (!masked) {
+        GGML_ASSERT(idxs->ne[0] == n_tokens);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            data[i] = ubatch->data->batch_idxs[i];
+        }
+        return;
     }
+
+    int64_t k = 0;
+    for (int64_t i = 0; i < n_tokens; ++i) {
+        if (ubatch->output[i]) {
+            GGML_ASSERT(k < idxs->ne[0]);
+            data[k++] = ubatch->data->batch_idxs[i];
+        }
+    }
+    GGML_ASSERT(k == idxs->ne[0]);
 }
 
 bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
-    return idxs->ne[0] == params.ubatch.n_tokens;
+    return idxs->ne[0] == (masked ? params.n_outputs : params.ubatch.n_tokens);
 }
 
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
@@ -2998,13 +3011,17 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
 
 ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const {
     if (ubatch.data && !ubatch.data->embd_state_row.empty()) {
-        GGML_ASSERT(h_nextn_src != nullptr && h_nextn_src->ne[0] == n_embd_state);
+        GGML_ASSERT(h_nextn_src != nullptr && h_nextn_src->ne[0] >= n_embd_state);
 
         inp->h_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_input(inp->h_rows);
         ggml_set_name(inp->h_rows, "mtp_h_rows");
 
-        return ggml_get_rows(ctx0, h_nextn_src, inp->h_rows);
+        ggml_tensor * rows = ggml_get_rows(ctx0, h_nextn_src, inp->h_rows);
+        if (h_nextn_src->ne[0] == n_embd_state) {
+            return rows;
+        }
+        return ggml_cont(ctx0, ggml_view_2d(ctx0, rows, n_embd_state, n_tokens, rows->nb[1], 0));
     }
 
     ggml_tensor * h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_state, n_tokens);
@@ -4743,15 +4760,20 @@ void llm_graph_context::build_h_nextn_dev() const {
         return;
     }
 
-    // the device buffer is only enabled for the unmasked extraction, which has a row per batch token
-    GGML_ASSERT(src->ne[0] == h_nextn_dev->ne[0] && ggml_nrows(src) == n_tokens);
+    const bool masked = cparams.embeddings_nextn_masked;
+    const int64_t n_rows = masked ? n_outputs : n_tokens;
+    if (n_rows == 0) {
+        return;
+    }
 
-    auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+    GGML_ASSERT(src->ne[0] == h_nextn_dev->ne[0] && ggml_nrows(src) == n_rows);
 
-    inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+    auto inp = std::make_unique<llm_graph_input_batch_idxs>(masked);
+
+    inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_rows);
     ggml_set_input(inp->idxs);
 
-    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_rows), inp->idxs));
 
     res->add_input(std::move(inp));
 }

@@ -175,14 +175,15 @@ public:
 // original batch index of each ubatch token, used as set_rows destination rows
 class llm_graph_input_batch_idxs : public llm_graph_input_i {
 public:
-    llm_graph_input_batch_idxs() = default;
+    explicit llm_graph_input_batch_idxs(bool masked = false) : masked(masked) {}
     virtual ~llm_graph_input_batch_idxs() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * idxs = nullptr; // I64 [n_batch]
+    ggml_tensor * idxs = nullptr; // I64 [n_rows]
+    const bool masked = false;
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
