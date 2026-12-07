@@ -1087,6 +1087,7 @@ struct llama_model {
 
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
+    virtual bool shares_layer_weights() const { return false; }
 
 protected:
     llama_model_params params;
