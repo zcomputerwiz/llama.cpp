@@ -19,6 +19,7 @@
 #include "topk-moe.cuh"
 #include "unary.cuh"
 
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 
@@ -266,6 +267,35 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 
     // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
     return turing_mma_available(ggml_cuda_info().devices[device].cc);
+}
+
+static bool ggml_cuda_grouped_expert_glu_requested(const ggml_tensor * up, int device) {
+    if (up->op != GGML_OP_MUL_MAT_ID || ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_AMPERE_GA10X) {
+        return false;
+    }
+    const ggml_tensor * weights = up->src[0];
+    if ((weights->type != GGML_TYPE_Q4_K && weights->type != GGML_TYPE_Q5_K) || weights->ne[0] < 8*QK_K) {
+        return false;
+    }
+    static const int minimum = [] {
+        const char * value = std::getenv("GGML_CUDA_MOE_GROUPED_GLU_MIN");
+        return value && value[0] >= '2' && value[0] <= '8' && value[1] == '\0' ? value[0] - '0' : 0;
+    }();
+    const int64_t n_tokens = up->src[2]->ne[1];
+    return minimum > 0 && n_tokens >= minimum && n_tokens <= MMVQ_MAX_BATCH_SIZE;
+}
+
+static bool ggml_cuda_should_fuse_grouped_expert_glu(const ggml_tensor * up, const ggml_tensor * gate,
+                                                     const ggml_tensor * glu, int device) {
+    if (!ggml_cuda_grouped_expert_glu_requested(up, device) ||
+            !ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device) ||
+            ggml_get_src_scale(up, 0) || ggml_get_src_scale(gate, 0) ||
+            ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return ggml_cuda_should_use_mmq_few(up->src[0], up->src[1], up->src[2], up, cc, true) &&
+           ggml_cuda_should_use_mmq_few(gate->src[0], gate->src[1], gate->src[2], gate, cc, true);
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
@@ -2524,7 +2554,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
+            const bool grouped_glu = ggml_cuda_should_fuse_grouped_expert_glu(up, gate, glu, cuda_ctx->device);
+            if (!grouped_glu && ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
@@ -2538,7 +2569,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
+            if (grouped_glu || ggml_cuda_should_fuse_mul_mat_q(up, gate, glu)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);
@@ -2547,7 +2578,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
-                ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                if (grouped_glu) {
+                    ggml_cuda_mul_mat_q_few(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                } else {
+                    ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                }
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;

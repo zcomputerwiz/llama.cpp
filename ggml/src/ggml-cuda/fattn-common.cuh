@@ -8,6 +8,8 @@
 
 #include <cstdint>
 
+bool ggml_cuda_fa_stream_k_shared_enabled();
+
 #define FATTN_KQ_STRIDE       256
 #define HALF_MAX_HALF         __float2half(65504.0f/2) // Use neg. of this instead of -INFINITY to initialize KQ max vals to avoid NaN upon subtraction.
 #define SOFTMAX_FTZ_THRESHOLD -20.0f                   // Softmax exp. of values smaller than this are flushed to zero to avoid NaNs.
@@ -1054,7 +1056,7 @@ static __global__ void flash_attn_mask_to_KV_max(
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
-template<int D, int ncols1, int ncols2> // D == head size
+template<int D, int ncols1, int ncols2, bool shared_scales = false> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
         float * dst_ptr,
@@ -1112,24 +1114,71 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         rowsum  = tmp.y;
     }
 
-    // Combine with all previous blocks in this tile.
-    for (int bidx = b_last - 1; bidx >= b_first; --bidx) {
-        const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
+    if constexpr (shared_scales) {
+        // Scan split maxima in parallel, then apply the original ordered sums.
+        constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+        __shared__ float warp_max[D / warp_size];
+        extern __shared__ float4 merge[];
+        const int n_merge = blocks_per_tile - 1;
+        const int lane = tid % warp_size;
+        const int warp = tid / warp_size;
+        const float2 tmp = tid < n_merge ? dst_fixup[(nblocks_stream_k + b_last - 1 - tid)*ncols + jc] :
+                                          make_float2(-INFINITY, 0.0f);
+        float prefix = tmp.x;
+        #pragma unroll
+        for (int offset = 1; offset < warp_size; offset *= 2) {
+            const float left = ggml_cuda_shfl_up(prefix, offset);
+            if (lane >= offset) {
+                prefix = fmaxf(left, prefix);
+            }
+        }
+        if (lane == warp_size - 1) {
+            warp_max[warp] = prefix;
+        }
+        const float preceding_lane = ggml_cuda_shfl_up(prefix, 1);
+        __syncthreads();
+        if (tid < n_merge) {
+            for (int i = 0; i < warp; ++i) {
+                max_val = fmaxf(max_val, warp_max[i]);
+            }
+            if (lane > 0) {
+                max_val = fmaxf(max_val, preceding_lane);
+            }
+            const float max_val_new = fmaxf(max_val, tmp.x);
+            const float diff_val = max_val - max_val_new;
+            const float diff_add = tmp.x   - max_val_new;
+            const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
+            const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
+            merge[tid] = make_float4(scale_val, scale_add, tmp.y, 0.0f);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            for (int i = 0; i < n_merge; ++i) {
+                rowsum = merge[i].x*rowsum + merge[i].y*merge[i].z;
+            }
+            merge[n_merge].x = rowsum;
+        }
+        for (int i = 0; i < n_merge; ++i) {
+            const float dst_add = dst_fixup_data[(b_last - 1 - i)*ncols*D + jc*D + tid];
+            dst_val = merge[i].x*dst_val + merge[i].y*dst_add;
+        }
+        __syncthreads();
+        rowsum = merge[n_merge].x;
+    } else {
+        // Combine with all previous blocks in this tile.
+        for (int bidx = b_last - 1; bidx >= b_first; --bidx) {
+            const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
+            const float2 tmp = dst_fixup[(nblocks_stream_k + bidx)*ncols + jc];
+            const float max_val_new = fmaxf(max_val, tmp.x);
+            const float diff_val = max_val - max_val_new;
+            const float diff_add = tmp.x   - max_val_new;
+            const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
+            const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
 
-        const float2 tmp = dst_fixup[(nblocks_stream_k + bidx)*ncols + jc];
-
-        const float max_val_new = fmaxf(max_val, tmp.x);
-
-        const float diff_val = max_val - max_val_new;
-        const float diff_add = tmp.x   - max_val_new;
-
-        const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
-        const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
-
-        dst_val = scale_val*dst_val + scale_add*dst_add;
-        rowsum  = scale_val*rowsum  + scale_add*tmp.y;
-
-        max_val = max_val_new;
+            dst_val = scale_val*dst_val + scale_add*dst_add;
+            rowsum  = scale_val*rowsum  + scale_add*tmp.y;
+            max_val = max_val_new;
+        }
     }
 
     // Write back final result:
@@ -1657,8 +1706,17 @@ void launch_fattn(
             const dim3 block_dim_combine(DV, 1, 1);
             const dim3 blocks_num_combine = {(unsigned)ntiles_dst, ncols1, ncols2};
 
-            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, 0, main_stream);
-            ggml_cuda_kernel_launch(flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2>, launch_params,
+            auto fixup = flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2>;
+            size_t fixup_smem = 0;
+            if constexpr (DV == 256) {
+                if (cc == GGML_CUDA_CC_AMPERE_GA10X && bpt <= DV && ggml_cuda_fa_stream_k_shared_enabled()) {
+                    fixup = flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, true>;
+                    fixup_smem = bpt * sizeof(float4);
+                }
+            }
+            const ggml_cuda_kernel_launch_params launch_params =
+                ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, fixup_smem, main_stream);
+            ggml_cuda_kernel_launch(fixup, launch_params,
                 (float *) KQV->data, dst_tmp_meta.ptr,
                  Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
                  gqa_ratio, bpt, fd0, fd1, fd2);

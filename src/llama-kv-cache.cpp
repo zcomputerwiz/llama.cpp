@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1337,17 +1338,42 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+uint32_t llama_kv_cache::get_kv_bucket_size() const {
+    if (other) {
+        return other->get_kv_bucket_size();
+    }
+    static const bool use_legacy_bucket = [] {
+        const char * value = std::getenv("LLAMA_QWEN4_KV_BUCKET");
+        return value && std::strcmp(value, "256") == 0;
+    }();
+    const bool wide_bucket = model.arch == LLM_ARCH_QWEN4EXP &&
+                             model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !use_legacy_bucket;
+    return wide_bucket ? 512 : 256;
+}
+
+uint32_t llama_kv_cache::pad_kv_extent(uint32_t used, uint32_t capacity) const {
+    static const bool lookahead = [] {
+        const char * value = std::getenv("LLAMA_QWEN4_KV_LOOKAHEAD");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const uint32_t bucket = get_kv_bucket_size();
+    used = std::min(used, capacity);
+    if (bucket == 512 && lookahead && used >= bucket) {
+        // Select the next extent early. The attention mask still excludes inactive cells.
+        used += std::min<uint32_t>(16, capacity - used);
+    }
+    return std::min(capacity, std::max(bucket, GGML_PAD(used, bucket)));
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+        result = std::max(pad_kv_extent(cells.used_max_p1(), cells.size()), result);
     }
 
     return result;
@@ -1425,7 +1451,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
 
     uint32_t n_max = 0;
 
@@ -1443,7 +1468,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
-    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+    return pad_kv_extent(n_max, get_size());
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {

@@ -5,6 +5,7 @@
 #include "speculative.h"
 
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -181,6 +182,30 @@ static void test(void) {
     };
 
     std::vector<std::string> argv;
+
+    {
+        common_params loop_params;
+        const auto defaults = llama_context_default_params();
+        assert(loop_params.meta_mtp_cache == defaults.meta_mtp_cache);
+        assert(loop_params.batch_candidates == defaults.batch_candidates);
+
+        argv = {"binary_name", "-m", "model.gguf", "--loop", "1", "-p", "test prompt",
+                "--loop-file", "loop.gguf", "--loop", "2", "--loop-cd", "0.25", "--no-loop-pp",
+                "--no-meta-mtp-cache", "--no-batch-candidates",
+                "--no-cuda-fa-stream-k-shared", "--cuda-ar-fuse-add"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), loop_params, LLAMA_EXAMPLE_COMMON));
+        assert(loop_params.prompt == "test prompt");
+        assert(std::find(loop_params.model.shards.begin(), loop_params.model.shards.end(), "loop.gguf") != loop_params.model.shards.end());
+        const auto & kv = loop_params.kv_overrides;
+        const auto count = std::find_if(kv.begin(), kv.end(), [](const auto & item) {
+            return std::strcmp(item.key, "qwen4exp.loop.count") == 0;
+        });
+        assert(count != kv.end() && count->val_i64 == 2);
+        const auto cparams = common_context_params_to_llama(loop_params);
+        assert(!cparams.meta_mtp_cache && !cparams.batch_candidates);
+        assert(loop_params.cuda_fa_stream_k_shared == false);
+        assert(loop_params.cuda_ar_fuse_add == true);
+    }
 
     printf("test-arg-parser: test invalid usage\n\n");
 

@@ -953,7 +953,7 @@ void llama_context::sched_reserve() {
         }
         gf_cache_meta_mtp = has_meta && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.n_seq_max == 1 &&
                             model.arch == LLM_ARCH_QWEN4EXP &&
-                            (cparams.meta_mtp_cache || getenv("LLAMA_TEST_META_MTP_CACHE") != nullptr) &&
+                            cparams.meta_mtp_cache &&
                             std::all_of(sampling.samplers.begin(), sampling.samplers.end(), [](const auto & entry) {
                                 return llama_sampler_backend_can_cache_graph(entry.second);
                             });
@@ -974,6 +974,7 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    sampling_pending = false;
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1000,6 +1001,12 @@ void llama_context::synchronize() {
 
     n_queued_tokens = 0;
     t_compute_start_us = 0;
+}
+
+void llama_context::synchronize_sampling() {
+    if (sampling_pending) {
+        synchronize();
+    }
 }
 
 const llama_model & llama_context::get_model() const {
@@ -1917,7 +1924,7 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, bool skip_loop_pp) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1927,7 +1934,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     llm_graph_result * res = nullptr;
 
     if (gf_cache_enabled && !graph_reuse_disable) {
-        const auto gparams_key = graph_params(nullptr, ubatch, mctx, gtype);
+        const auto gparams_key = graph_params(nullptr, ubatch, mctx, gtype, skip_loop_pp);
         graph_cache_slot * hit = nullptr;
         for (auto & slot : gf_cache) {
             if (slot.valid && slot.res->can_reuse(gparams_key)) {
@@ -1979,7 +1986,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_reset(target_sched);
             ggml_backend_sched_set_eval_callback(target_sched, cparams.cb_eval, cparams.cb_eval_user_data);
 
-            const auto gparams = graph_params(target->res.get(), ubatch, mctx, gtype);
+            const auto gparams = graph_params(target->res.get(), ubatch, mctx, gtype, skip_loop_pp);
             ggml_cgraph * gf = model.build_graph(gparams);
             if (!gf) {
                 LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -2014,7 +2021,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         // the new graph parameters
         // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-        const auto gparams = graph_params(res, ubatch, mctx, gtype);
+        const auto gparams = graph_params(res, ubatch, mctx, gtype, skip_loop_pp);
 
         if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
             //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -2064,16 +2071,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
-    }
-
-    if (ubatch.n_tokens > 1 && memory) {
-        uint32_t n_out = 0;
-        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-            n_out += ubatch.output[i] != 0 ? 1 : 0;
-        }
-        if (n_out > 0 && n_out < ubatch.n_tokens) {
-            model.copy_loop_pp_state(memory.get());
-        }
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -2193,6 +2190,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         GGML_ASSERT(logits.data != nullptr);
 
         ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+        sampling_pending = true;
     }
 
     // extract embeddings
@@ -2477,6 +2475,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // handle any pending shifts/copies
     memory_update(false);
 
+    // The handoff copies whole recurrent buffers, so only use it for a fresh, single-sequence batch.
+    bool allow_loop_pp_skip = model.supports_loop_pp_skip() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                              cparams.causal_attn && n_outputs_all < n_tokens_all;
+    if (allow_loop_pp_skip) {
+        const auto & batch = balloc->get_batch();
+        for (uint32_t i = 0; i < n_tokens_all && allow_loop_pp_skip; ++i) {
+            allow_loop_pp_skip = batch.n_seq_id[i] == 1 && batch.seq_id[i][0] == batch.seq_id[0][0];
+        }
+        for (uint32_t seq_id = 0; seq_id < n_seq_max && allow_loop_pp_skip; ++seq_id) {
+            allow_loop_pp_skip = memory->seq_pos_max(seq_id) < 0;
+        }
+    }
+
     llama_memory_context_ptr mctx;
 
     while (true) {
@@ -2586,6 +2597,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    bool loop_pp_state_pending = false;
+    auto finish_loop_pp = [&]() {
+        if (loop_pp_state_pending) {
+            ggml_backend_sched_synchronize(active_sched());
+            model.copy_loop_pp_state(memory.get());
+            loop_pp_state_pending = false;
+        }
+    };
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -2605,9 +2625,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
-        ggml_status status;
+        const bool skip_loop_pp = allow_loop_pp_skip && ubatch.n_tokens > 1 && n_outputs < (int32_t) ubatch.n_tokens;
+        if (!skip_loop_pp) {
+            finish_loop_pp();
+            allow_loop_pp_skip = false;
+        }
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        ggml_status status;
+        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, skip_loop_pp);
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2632,6 +2657,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 memory->seq_rm(s, pos_min[s], -1);
             }
 
+            finish_loop_pp();
             switch (status) {
                 case GGML_STATUS_ABORTED:      return  2;
                 case GGML_STATUS_ALLOC_FAILED: return -2;
@@ -2639,6 +2665,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
             }
         }
+
+        loop_pp_state_pending = skip_loop_pp;
 
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
@@ -2772,10 +2800,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, active_sched(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, active_sched(), &sampling.candidates_count);
         }
+        // All sampled data and the fallback logits are queued for this output batch.
+        sampling_pending |= n_outputs > 0;
 
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
+
+    finish_loop_pp();
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -3330,11 +3362,13 @@ llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const {
+                          llm_graph_type   gtype,
+                                    bool   skip_loop_pp) const {
     return {
         /*.model       =*/ &model,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
+        /*.skip_loop_pp=*/ skip_loop_pp,
         /*.gtype       =*/ gtype,
         /*.sched       =*/ active_sched(),
         /*.backend_cpu =*/ backend_cpu,
@@ -4720,8 +4754,8 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
-        /*.meta_mtp_cache              =*/ false,
-        /*.batch_candidates            =*/ false,
+        /*.meta_mtp_cache              =*/ getenv("LLAMA_TEST_META_MTP_CACHE") != nullptr,
+        /*.batch_candidates            =*/ getenv("LLAMA_TEST_BATCH_CANDIDATES") != nullptr,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
@@ -4962,7 +4996,7 @@ float * llama_get_logits(llama_context * ctx) {
 }
 
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     float * res = nullptr;
 
@@ -5081,43 +5115,43 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return ctx->get_sampled_token_ith(i);
 }
 
 float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return ctx->get_sampled_probs_ith(i);
 }
 
 float * llama_get_sampled_logits_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return ctx->get_sampled_logits_ith(i);
 }
 
 llama_token * llama_get_sampled_candidates_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return const_cast<llama_token *>(ctx->get_sampled_candidates_ith(i));
 }
 
 uint32_t llama_get_sampled_candidates_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return static_cast<uint32_t>(ctx->get_sampled_candidates_count(i));
 }
 
 uint32_t llama_get_sampled_logits_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return static_cast<uint32_t>(ctx->get_sampled_logits_count(i));
 }
 
 uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
 }

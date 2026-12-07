@@ -194,6 +194,7 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+    uint32_t get_kv_bucket_size() const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each
@@ -275,6 +276,8 @@ public:
 private:
     const llama_model & model;
     const llama_hparams & hparams;
+
+    uint32_t pad_kv_extent(uint32_t used, uint32_t capacity) const;
 
     struct kv_layer {
         // layer index in the model

@@ -3272,6 +3272,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         }
         return (int) loop_start + (il - n_phys) % (int) (loop_end - loop_start);
     }
+    bool supports_loop_pp_skip() const override { return loop_no_pp && loop_passes > 1; }
     void copy_loop_pp_state(llama_memory_i * memory) const override;
 
     struct loop_mixer {

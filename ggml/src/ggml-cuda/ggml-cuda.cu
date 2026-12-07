@@ -84,6 +84,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cfloat>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -184,6 +185,23 @@ bool ggml_cuda_qwen4_hc_fuse_enabled() {
 static void ggml_backend_cuda_set_qwen4_hc_options(bool mmq, bool fuse) {
     g_qwen4_hc_mmq.store(mmq ? 1 : 0, std::memory_order_relaxed);
     g_qwen4_hc_fuse.store(fuse ? 1 : 0, std::memory_order_relaxed);
+}
+
+static std::atomic<int> g_cuda_fa_stream_k_shared{-1};
+static std::atomic<int> g_cuda_ar_fuse_add{-1};
+
+bool ggml_cuda_fa_stream_k_shared_enabled() {
+    const int value = g_cuda_fa_stream_k_shared.load(std::memory_order_relaxed);
+    if (value >= 0) {
+        return value != 0;
+    }
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_FA_STREAM_K_SHARED");
+    return enabled;
+}
+
+static void ggml_backend_cuda_set_ampere_options(int fa_stream_k_shared, int ar_fuse_add) {
+    g_cuda_fa_stream_k_shared.store(fa_stream_k_shared, std::memory_order_relaxed);
+    g_cuda_ar_fuse_add.store(ar_fuse_add, std::memory_order_relaxed);
 }
 
 static bool ggml_cuda_unified_memory_enabled() {
@@ -1445,7 +1463,10 @@ struct ggml_backend_cuda_comm_context {
         int64_t                      last_used_time = 0;
         size_t                       n_subgraphs = 0;
         bool                         warmup_complete = false;
+        bool                         prepared_during_warmup = false;
+        std::future<void>            preparation;
         std::vector<node_properties> node_props[GGML_CUDA_MAX_DEVICES];
+        std::vector<int>             fused_post_after;
     };
 
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_unified_graph>> unified_graphs;
@@ -1454,6 +1475,10 @@ struct ggml_backend_cuda_comm_context {
     int64_t                   last_unified_use_time = 0;
 
     void destroy_unified_graph_instances(ggml_cuda_unified_graph & ug) {
+        if (ug.preparation.valid()) {
+            ug.preparation.get();
+        }
+        ug.prepared_during_warmup = false;
         for (size_t j = 0; j < backends.size(); ++j) {
             if (ug.instances[j].handle != nullptr) {
                 ggml_cuda_set_device(dev_ids[j]);
@@ -3719,11 +3744,94 @@ static bool ggml_cuda_meta_graph_enabled() {
     return enabled;
 }
 
-static void ggml_cuda_eval_subgraph_nodes(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
+static void ggml_cuda_eval_subgraph_nodes(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int first = 0) {
     const bool integrated = ggml_cuda_info().devices[cuda_ctx->device].integrated;
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
+    for (int i = first; i < cgraph->n_nodes; ++i) {
         ggml_cuda_eval_node(cuda_ctx, cgraph, i, integrated);
     }
+}
+
+static bool ggml_cuda_ar_storage_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
+    const uintptr_t pa = reinterpret_cast<uintptr_t>(a->data);
+    const uintptr_t pb = reinterpret_cast<uintptr_t>(b->data);
+    return pa < pb ? pb - pa < ggml_nbytes(a) : pa - pb < ggml_nbytes(b);
+}
+
+static int ggml_cuda_ar_match_post(const ggml_cgraph * prev, const ggml_cgraph * next, bool last) {
+    const int i = prev->n_nodes - 1;
+    const ggml_tensor * partial = prev->nodes[i];
+    if (partial->type != GGML_TYPE_F32 || partial->op == GGML_OP_PAD || ggml_is_empty(partial) ||
+            !partial->buffer || !ggml_is_contiguous(partial) ||
+            (partial->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_OUTPUT)) != GGML_TENSOR_FLAG_COMPUTE ||
+            ggml_node_get_use_count(prev, i) != 1) {
+        return 0;
+    }
+
+    // Never skip the next AllReduce boundary.
+    const int limit = next->n_nodes - (last ? 0 : 1);
+    if (limit <= 0) {
+        return 0;
+    }
+    const auto compatible = [&](const ggml_tensor * t) {
+        return t && t->type == GGML_TYPE_F32 && t->data && t->buffer &&
+               ggml_backend_buffer_get_type(t->buffer) == ggml_backend_buffer_get_type(partial->buffer);
+    };
+    const auto inplace_or_separate = [](const ggml_tensor * a, const ggml_tensor * b) {
+        return a->data == b->data || !ggml_cuda_ar_storage_overlaps(a, b);
+    };
+
+    const ggml_tensor * post = next->nodes[0];
+    if (post->op == GGML_OP_ADD) {
+        const ggml_tensor * residual = post->src[0] == partial ? post->src[1] :
+                                       post->src[1] == partial ? post->src[0] : nullptr;
+        return (post->flags & GGML_TENSOR_FLAG_COMPUTE) && compatible(post) && compatible(residual) &&
+               ggml_are_same_shape(post, partial) && ggml_are_same_shape(residual, partial) &&
+               ggml_is_contiguous(post) && ggml_is_contiguous(residual) &&
+               !ggml_cuda_ar_storage_overlaps(partial, residual) &&
+               inplace_or_separate(post, partial) && inplace_or_separate(post, residual) ? 1 : 0;
+    }
+
+    // Qwen4's HC output uses 2*sigmoid(inject) for each stream.
+    int h = 0;
+    while (h < limit && next->nodes[h]->op == GGML_OP_VIEW) {
+        ++h;
+    }
+    const ggml_tensor * raw_gate = nullptr;
+    if (h + 2 < limit && next->nodes[h]->op == GGML_OP_UNARY &&
+            ggml_get_unary_op(next->nodes[h]) == GGML_UNARY_OP_SIGMOID) {
+        const ggml_tensor * sigmoid = next->nodes[h];
+        const ggml_tensor * scale = next->nodes[h + 1];
+        post = next->nodes[h + 2];
+        if (scale->op != GGML_OP_SCALE || scale->src[0] != sigmoid || post->src[2] != scale ||
+                ggml_get_op_params_f32(scale, 0) != 2.0f || ggml_get_op_params_f32(scale, 1) != 0.0f ||
+                !(sigmoid->flags & GGML_TENSOR_FLAG_COMPUTE) || !(scale->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                (sigmoid->flags & GGML_TENSOR_FLAG_OUTPUT) || (scale->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                ggml_node_get_use_count(next, h) != 1 || ggml_node_get_use_count(next, h + 1) != 1) {
+            return 0;
+        }
+        raw_gate = sigmoid->src[0];
+        h += 2;
+    } else if (h != 0) {
+        return 0;
+    }
+    if (post->op != GGML_OP_DSV4_HC_POST || post->src[0] != partial || post->src[3] ||
+            !(post->flags & GGML_TENSOR_FLAG_COMPUTE) || partial->ne[2] != 1 || partial->ne[3] != 1) {
+        return 0;
+    }
+    const ggml_tensor * residual = post->src[1];
+    const ggml_tensor * gate = raw_gate ? raw_gate : post->src[2];
+    if (!compatible(post) || !compatible(residual) || !compatible(gate) ||
+            !ggml_is_contiguous(post) || !ggml_is_contiguous(residual) || !ggml_are_same_shape(post, residual) ||
+            post->ne[0] != partial->ne[0] || post->ne[2] != partial->ne[1] || post->ne[3] != 1 ||
+            post->ne[1] * post->ne[2] > GGML_CUDA_AR_MAX_HC_GATES ||
+            gate->ne[0] != post->ne[1] || gate->ne[1] != post->ne[2] || gate->ne[2] != 1 || gate->ne[3] != 1 ||
+            gate->nb[0] != sizeof(float) || gate->nb[1] % sizeof(float) != 0 ||
+            ggml_cuda_ar_storage_overlaps(partial, residual) || ggml_cuda_ar_storage_overlaps(partial, gate) ||
+            ggml_cuda_ar_storage_overlaps(post, partial) || ggml_cuda_ar_storage_overlaps(post, gate) ||
+            !inplace_or_separate(post, residual)) {
+        return 0;
+    }
+    return h + 1;
 }
 
 static uint64_t ggml_cuda_hash_bytes(uint64_t h, const void * data, size_t size) {
@@ -3989,6 +4097,15 @@ static bool ggml_backend_cuda_comm_graph_compute(
 
     auto * entry = it->second.get();
     entry->last_used_time = time_now;
+    static const bool prep_stats = ggml_cuda_env_flag("GGML_CUDA_META_PREP_STATS");
+    if (entry->preparation.valid()) {
+        const int64_t started = prep_stats ? ggml_time_us() : 0;
+        entry->preparation.get();
+        if (started) {
+            GGML_LOG_INFO("CUDA unified graph preparation wait subgraphs %zu %" PRId64 " us\n",
+                n_subgraphs, ggml_time_us() - started);
+        }
+    }
 
     if (entry->pool_gen[0] != cuda_ctxs[0]->cuda_graph_invalidation_gen ||
         entry->pool_gen[1] != cuda_ctxs[1]->cuda_graph_invalidation_gen) {
@@ -3999,8 +4116,28 @@ static bool ggml_backend_cuda_comm_graph_compute(
         entry->uid = 0;
     }
 
+    std::vector<int> fused_post_after;
+    static const bool fuse_add_env = ggml_cuda_env_flag("GGML_CUDA_AR_FUSE_ADD");
+    const int fuse_option = g_cuda_ar_fuse_add.load(std::memory_order_relaxed);
+    const bool fuse_add = fuse_option >= 0 ? fuse_option != 0 : fuse_add_env;
+    if (fuse_add && ggml_cuda_ar_can_fuse_capture_add(comm_ctx->ar_pipeline)) {
+        fused_post_after.resize(n_subgraphs, 0);
+        for (size_t i = 0; i + 1 < n_subgraphs; ++i) {
+            const bool last = i + 2 == n_subgraphs;
+            const int post0 = ggml_cuda_ar_match_post(subgraphs[i], subgraphs[i + 1], last);
+            const int post1 = ggml_cuda_ar_match_post(subgraphs[n_subgraphs + i], subgraphs[n_subgraphs + i + 1], last);
+            if (post0 == post1) {
+                fused_post_after[i] = post0;
+            }
+        }
+    }
+
     const bool properties_changed = ggml_cuda_unified_graph_update_required(
-        comm_ctx, entry, subgraphs, n_subgraphs, graph_uid);
+        comm_ctx, entry, subgraphs, n_subgraphs, graph_uid) || entry->fused_post_after != fused_post_after;
+    entry->fused_post_after = std::move(fused_post_after);
+    if (properties_changed) {
+        entry->prepared_during_warmup = false;
+    }
 
     bool use_cuda_graph  = false;
     bool capture_required = false;
@@ -4013,7 +4150,8 @@ static bool ggml_backend_cuda_comm_graph_compute(
                                __func__, (unsigned long long) shape_key, n_subgraphs);
             }
             use_cuda_graph   = true;
-            capture_required = true;
+            capture_required = !entry->prepared_during_warmup;
+            entry->prepared_during_warmup = false;
         }
     } else {
         if (properties_changed) {
@@ -4028,6 +4166,9 @@ static bool ggml_backend_cuda_comm_graph_compute(
         }
     }
 
+    static const bool prepare_warmup = ggml_cuda_env_flag("GGML_CUDA_META_PREPARE_WARMUP");
+    const bool prepare_early = prepare_warmup && !entry->warmup_complete && !use_cuda_graph && n_subgraphs > 16 &&
+                               ggml_cuda_ar_ensure_capture_resources(comm_ctx->ar_pipeline);
     if (use_cuda_graph && capture_required) {
         // Allocate capture staging/token buffers before starting stream capture.
         if (!ggml_cuda_ar_ensure_capture_resources(comm_ctx->ar_pipeline)) {
@@ -4035,46 +4176,121 @@ static bool ggml_backend_cuda_comm_graph_compute(
         }
     }
 
+    const auto capture = [&](bool deferred) {
+        const int64_t started = prep_stats ? ggml_time_us() : 0;
+        const auto fused_at = [&](size_t i) {
+            return entry->fused_post_after.empty() ? 0 : entry->fused_post_after[i];
+        };
+        if (ggml_cuda_graph_debug_enabled() && !entry->fused_post_after.empty()) {
+            GGML_LOG_DEBUG("CUDA unified graph: %zu fused AllReduce post-ops\n",
+                static_cast<size_t>(std::count_if(entry->fused_post_after.begin(), entry->fused_post_after.end(),
+                                                 [](int n) { return n > 0; })));
+        }
+        std::array<cudaGraph_t, 2> graphs{};
+        std::array<int64_t, 2> capture_us{};
+        const auto record_rank = [&](int j) {
+            ggml_cuda_set_device(cuda_ctxs[j]->device);
+            const int64_t start = prep_stats ? ggml_time_us() : 0;
+            {
+                std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+                ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            CUDA_CHECK(cudaStreamBeginCapture(cuda_ctxs[j]->stream(), cudaStreamCaptureModeRelaxed));
+            for (size_t i = 0; i < n_subgraphs; ++i) {
+                ggml_cgraph * cg = subgraphs[(size_t) j * n_subgraphs + i];
+                ggml_cuda_eval_subgraph_nodes(cuda_ctxs[j], cg, i > 0 ? fused_at(i - 1) : 0);
+                if (i + 1 < n_subgraphs) {
+                    const int count = fused_at(i);
+                    ggml_tensor * post = count ? subgraphs[(size_t) j * n_subgraphs + i + 1]->nodes[count - 1] : nullptr;
+                    ggml_cuda_ar_launch_capture_rank(
+                        comm_ctx->ar_pipeline, comm_ctx->backends[j], j, cg->nodes[cg->n_nodes - 1], post, count > 1);
+                }
+            }
+
+            CUDA_CHECK(cudaStreamEndCapture(cuda_ctxs[j]->stream(), &graphs[j]));
+            capture_us[j] = start ? ggml_time_us() - start : 0;
+
+            {
+                std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+                if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+                    ggml_cuda_lock_cv.notify_all();
+                }
+            }
+
+            entry->pool_gen[j] = cuda_ctxs[j]->cuda_graph_invalidation_gen;
+        };
+        const std::array<int, 2> devices{cuda_ctxs[0]->device, cuda_ctxs[1]->device};
+        const auto instantiate_rank = [entry, devices, n_subgraphs](int j, cudaGraph_t graph, int64_t capture_time) {
+            ggml_cuda_set_device(devices[j]);
+            const int64_t start = capture_time ? ggml_time_us() : 0;
+            if (entry->instances[j].handle != nullptr) {
+                ggml_cuda_graph_update_executable(entry->instances[j], graph, devices[j]);
+            } else {
+                CUDA_CHECK(cudaGraphInstantiate(&entry->instances[j].handle, graph, nullptr, nullptr, 0));
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+                entry->instances[j].clusters = ggml_cuda_graph_get_clusters(graph, devices[j]);
+#endif
+            }
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            if (start) {
+                GGML_LOG_INFO("CUDA unified graph preparation rank %d subgraphs %zu capture %" PRId64 " us instantiate %" PRId64 " us\n",
+                    j, n_subgraphs, capture_time, ggml_time_us() - start);
+            }
+        };
+        static const bool parallel_capture_enabled = ggml_cuda_env_flag("GGML_CUDA_META_PARALLEL_CAPTURE");
+        const bool parallel_capture = parallel_capture_enabled && n_subgraphs > 16;
+        const auto prepare_rank = [&](int j) {
+            record_rank(j);
+            if (!deferred) {
+                instantiate_rank(j, graphs[j], capture_us[j]);
+            }
+        };
+        if (parallel_capture) {
+            auto peer = std::async(std::launch::async, prepare_rank, 1);
+            prepare_rank(0);
+            peer.get();
+        } else {
+            prepare_rank(0);
+            prepare_rank(1);
+        }
+        if (deferred) {
+            // Eager work is already queued. Only the recorded graph objects are used by the worker.
+            entry->preparation = std::async(std::launch::async, [graphs, capture_us, instantiate_rank, parallel_capture]() {
+                if (parallel_capture) {
+                    auto peer = std::async(std::launch::async, instantiate_rank, 1, graphs[1], capture_us[1]);
+                    instantiate_rank(0, graphs[0], capture_us[0]);
+                    peer.get();
+                } else {
+                    instantiate_rank(0, graphs[0], capture_us[0]);
+                    instantiate_rank(1, graphs[1], capture_us[1]);
+                }
+            });
+            entry->prepared_during_warmup = true;
+        }
+        if (started) {
+            const int64_t elapsed = ggml_time_us() - started;
+            int64_t kv = 0;
+            int64_t pools = 0;
+            for (size_t i = 0; i < n_subgraphs && (kv == 0 || pools == 0); ++i) {
+                const ggml_cgraph * cg = subgraphs[i];
+                for (int j = 0; j < cg->n_nodes; ++j) {
+                    const ggml_tensor * node = cg->nodes[j];
+                    if (node->op == GGML_OP_FLASH_ATTN_EXT && kv == 0) {
+                        kv = node->src[1]->ne[1];
+                    } else if (node->op == GGML_OP_LIGHTNING_INDEXER && pools == 0) {
+                        pools = node->ne[0];
+                    }
+                }
+            }
+            GGML_LOG_INFO("CUDA unified graph preparation elapsed subgraphs %zu deferred %d %" PRId64 " us kv %" PRId64
+                          " pools %" PRId64 "\n", n_subgraphs, deferred, elapsed, kv, pools);
+        }
+    };
+
     if (use_cuda_graph) {
         if (capture_required) {
-            for (int j = 0; j < 2; ++j) {
-                ggml_cuda_set_device(cuda_ctxs[j]->device);
-                {
-                    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
-                    ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
-                }
-
-                CUDA_CHECK(cudaStreamBeginCapture(cuda_ctxs[j]->stream(), cudaStreamCaptureModeRelaxed));
-                for (size_t i = 0; i < n_subgraphs; ++i) {
-                    ggml_cgraph * cg = subgraphs[(size_t) j * n_subgraphs + i];
-                    ggml_cuda_eval_subgraph_nodes(cuda_ctxs[j], cg);
-                    if (i + 1 < n_subgraphs) {
-                        ggml_cuda_ar_launch_capture_rank(
-                            comm_ctx->ar_pipeline, comm_ctx->backends[j], j, cg->nodes[cg->n_nodes - 1]);
-                    }
-                }
-
-                cudaGraph_t cuda_graph = nullptr;
-                CUDA_CHECK(cudaStreamEndCapture(cuda_ctxs[j]->stream(), &cuda_graph));
-
-                {
-                    std::lock_guard<std::mutex> lock(ggml_cuda_lock);
-                    if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
-                        ggml_cuda_lock_cv.notify_all();
-                    }
-                }
-
-                if (entry->instances[j].handle != nullptr) {
-                    ggml_cuda_graph_update_executable(entry->instances[j], cuda_graph, cuda_ctxs[j]->device);
-                } else {
-                    CUDA_CHECK(cudaGraphInstantiate(&entry->instances[j].handle, cuda_graph, nullptr, nullptr, 0));
-#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
-                    entry->instances[j].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctxs[j]->device);
-#endif
-                }
-                CUDA_CHECK(cudaGraphDestroy(cuda_graph));
-                entry->pool_gen[j] = cuda_ctxs[j]->cuda_graph_invalidation_gen;
-            }
+            capture(false);
         }
 
         // Launch both GPUs only after both streams finish capture and instantiation.
@@ -4099,6 +4315,9 @@ static bool ggml_backend_cuda_comm_graph_compute(
             const bool ar_ok = ggml_backend_cuda_comm_allreduce_internal(comm_ctx, ar_nodes);
             GGML_ASSERT(ar_ok);
         }
+    }
+    if (prepare_early) {
+        capture(true);
     }
     comm_ctx->last_unified_graph = entry;
     return true;
@@ -5398,6 +5617,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_set_qwen4_hc_options") == 0) {
         return (void *)ggml_backend_cuda_set_qwen4_hc_options;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_ampere_options") == 0) {
+        return (void *)ggml_backend_cuda_set_ampere_options;
     }
     return nullptr;
 }

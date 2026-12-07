@@ -882,6 +882,7 @@ struct llm_graph_params {
     llama_cparams cparams;
 
     llama_ubatch ubatch; // note: intentionally make a copy
+    bool skip_loop_pp;
 
     llm_graph_type gtype;
 
@@ -960,7 +961,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (n_outputs != other.n_outputs) {
+        if (n_outputs != other.n_outputs || skip_loop_pp != other.skip_loop_pp) {
             return false;
         }
 

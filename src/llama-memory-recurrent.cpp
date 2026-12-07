@@ -306,11 +306,12 @@ void llama_memory_recurrent::copy_layer_state(int32_t src_il, int32_t dst_il) {
     if (src_il < 0 || dst_il < 0 || (size_t) src_il >= r_l.size() || (size_t) dst_il >= r_l.size()) {
         return;
     }
-    if (r_l[src_il] && r_l[dst_il]) {
-        ggml_backend_tensor_copy(r_l[src_il], r_l[dst_il]);
-    }
-    if (s_l[src_il] && s_l[dst_il]) {
-        ggml_backend_tensor_copy(s_l[src_il], s_l[dst_il]);
+    for (const auto * layers : { &r_l, &s_l, &p_l, &spk_l, &spv_l, &spgb_l }) {
+        ggml_tensor * src = (*layers)[src_il];
+        ggml_tensor * dst = (*layers)[dst_il];
+        if (src && dst) {
+            ggml_backend_tensor_copy(src, dst);
+        }
     }
 }
 

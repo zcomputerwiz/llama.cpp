@@ -2978,7 +2978,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_LOOP_CD"));
     add_opt(common_arg(
         {"--no-loop-pp"},
-        "Qwen4 loop: run only a single pass during prompt processing while keeping looped generation",
+        "Qwen4 loop: use a single pass for fresh single-sequence prompt batches in an empty context",
         [](common_params & params) {
             string_parse_kv_override("qwen4exp.loop.no_pp=bool:true", params.kv_overrides);
         }
@@ -3023,6 +3023,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.qwen4_hc_fuse = value;
         }
     ).set_env("LLAMA_ARG_QWEN4_HC_FUSE"));
+    add_opt(common_arg(
+        {"--cuda-fa-stream-k-shared"},
+        {"--no-cuda-fa-stream-k-shared"},
+        "share merge factors in the CUDA SM86 uniform Flash Attention Stream-K fixup",
+        [](common_params & params, bool value) {
+            params.cuda_fa_stream_k_shared = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_FA_STREAM_K_SHARED"));
+    add_opt(common_arg(
+        {"--cuda-ar-fuse-add"},
+        {"--no-cuda-ar-fuse-add"},
+        "fuse eligible residual and Qwen4 hyper-connection ops into captured CUDA P2P AllReduce",
+        [](common_params & params, bool value) {
+            params.cuda_ar_fuse_add = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_AR_FUSE_ADD"));
     add_opt(common_arg(
         {"--lora"}, "FNAME",
         "path to LoRA adapter (use comma-separated values to load multiple adapters)",

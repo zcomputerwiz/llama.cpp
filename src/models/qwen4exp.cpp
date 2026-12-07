@@ -1859,8 +1859,7 @@ llama_model_qwen4exp::graph_loop::graph_loop(const llm_graph_params & params) : 
         res_hc = block(res_hc, il, il);
     }
 
-    const bool skip_loop = m.loop_no_pp && n_tokens > 1 && n_outputs < n_tokens;
-    if (!skip_loop) {
+    if (!params.skip_loop_pp) {
         ggml_tensor * s0     = res_hc;
         ggml_tensor * s_prev = res_hc;
 

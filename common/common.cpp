@@ -252,8 +252,8 @@ int32_t common_cpu_get_num_math() {
 
 #if defined(_WIN32)
 
-bool set_process_priority(enum ggml_sched_priority prio) {
-    if (prio == GGML_SCHED_PRIO_NORMAL) {
+bool set_process_priority(enum ggml_sched_priority prio, bool apply_normal) {
+    if (prio == GGML_SCHED_PRIO_NORMAL && !apply_normal) {
         return true;
     }
 
@@ -278,8 +278,8 @@ bool set_process_priority(enum ggml_sched_priority prio) {
 #include <sys/types.h>
 #include <sys/resource.h>
 
-bool set_process_priority(enum ggml_sched_priority prio) {
-    if (prio == GGML_SCHED_PRIO_NORMAL) {
+bool set_process_priority(enum ggml_sched_priority prio, bool apply_normal) {
+    if (prio == GGML_SCHED_PRIO_NORMAL && !apply_normal) {
         return true;
     }
 
@@ -714,7 +714,14 @@ bool string_parse_kv_override(const char * data, std::vector<llama_model_kv_over
         COM_ERR("%s: invalid type for KV override '%s'\n", __func__, data);
         return false;
     }
-    overrides.emplace_back(std::move(kvo));
+    const auto existing = std::find_if(overrides.begin(), overrides.end(), [&](const auto & item) {
+        return std::strcmp(item.key, kvo.key) == 0;
+    });
+    if (existing != overrides.end()) {
+        *existing = std::move(kvo);
+    } else {
+        overrides.emplace_back(std::move(kvo));
+    }
     return true;
 }
 
@@ -1276,12 +1283,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
-    if (params.qwen4_hc_mmq || params.qwen4_hc_fuse) {
-        if (ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA")) {
+    if (ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA")) {
+        if (params.qwen4_hc_mmq || params.qwen4_hc_fuse) {
             using set_qwen4_hc_fn = void (*)(bool, bool);
             if (auto fn = (set_qwen4_hc_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_qwen4_hc_options")) {
                 fn(params.qwen4_hc_mmq, params.qwen4_hc_fuse);
             }
+        }
+        using set_ampere_options_fn = void (*)(int, int);
+        if (auto fn = (set_ampere_options_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_ampere_options")) {
+            const auto option_value = [](std::optional<bool> value) -> int {
+                return value.has_value() ? int(*value) : -1;
+            };
+            fn(option_value(params.cuda_fa_stream_k_shared), option_value(params.cuda_ar_fuse_add));
         }
     }
 

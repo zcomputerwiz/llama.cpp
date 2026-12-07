@@ -1068,8 +1068,10 @@ static ggml_backend_meta_split_state meta_mat_allreduce(const ggml_tensor * tens
     return split;
 }
 
+enum class meta_post { none, add, hc };
+
 static test_result test_meta_allreduce_replay(
-        ggml_backend_t gpu0, ggml_backend_t gpu1, ggml_backend_t cpu, int n_layers) {
+        ggml_backend_t gpu0, ggml_backend_t gpu1, ggml_backend_t cpu, int n_layers, meta_post post = meta_post::none) {
     ggml_backend_dev_t devices[] = { ggml_backend_get_device(gpu0), ggml_backend_get_device(gpu1) };
     ggml_backend_dev_t meta_device = ggml_backend_meta_device(devices, 2, meta_mat_allreduce, nullptr);
     ggml_backend_ptr meta(ggml_backend_dev_init(meta_device, nullptr));
@@ -1097,6 +1099,12 @@ static test_result test_meta_allreduce_replay(
     ggml_tensor * x = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, dim, n_cols);
     ggml_set_name(x, "x");
     ggml_set_input(x);
+    ggml_tensor * hc_state = nullptr;
+    ggml_tensor * hc_gate = nullptr;
+    if (post == meta_post::hc) {
+        hc_state = ggml_new_tensor_3d(ctx_w.get(), GGML_TYPE_F32, dim, 2, n_cols);
+        hc_gate = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, 3, n_cols);
+    }
 
     ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors_from_buft(ctx_w.get(), meta_buft));
     std::vector<float> w_up_data(dim * dim, 0.25f);
@@ -1105,14 +1113,28 @@ static test_result test_meta_allreduce_replay(
         ggml_backend_tensor_set(w_up[l], w_up_data.data(), 0, ggml_nbytes(w_up[l]));
         ggml_backend_tensor_set(w_down[l], w_down_data.data(), 0, ggml_nbytes(w_down[l]));
     }
+    if (post == meta_post::hc) {
+        const std::vector<float> states(ggml_nelements(hc_state), 0.5f);
+        const std::vector<float> gates = {8.0f, 0.0f, 0.0f, -8.0f, 0.0f, 0.0f};
+        ggml_backend_tensor_set(hc_state, states.data(), 0, ggml_nbytes(hc_state));
+        ggml_backend_tensor_set(hc_gate, gates.data(), 0, ggml_nbytes(hc_gate));
+    }
 
     ggml_init_params gparams = { graph_size * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true };
     ggml_context_ptr ctx_g(ggml_init(gparams));
     ggml_cgraph * gf = ggml_new_graph_custom(ctx_g.get(), graph_size, false);
     ggml_tensor * cur = x;
+    float scale = 1.0f;
     for (int l = 0; l < n_layers; ++l) {
         ggml_tensor * h = ggml_mul_mat(ctx_g.get(), w_up[l], cur);
-        cur = ggml_mul_mat(ctx_g.get(), w_down[l], h);
+        ggml_tensor * down = ggml_mul_mat(ctx_g.get(), w_down[l], h);
+        cur = post == meta_post::add ? ggml_add(ctx_g.get(), cur, down) : down;
+        scale *= post == meta_post::add ? 3.0f : 2.0f;
+    }
+    if (post == meta_post::hc) {
+        auto * view = ggml_view_2d(ctx_g.get(), hc_gate, 2, n_cols, hc_gate->nb[1], sizeof(float));
+        auto * gate = ggml_scale(ctx_g.get(), ggml_sigmoid(ctx_g.get(), view), 2.0f);
+        cur = ggml_dsv4_hc_post(ctx_g.get(), cur, hc_state, gate, nullptr);
     }
     cur = ggml_relu(ctx_g.get(), cur);
     ggml_set_output(cur);
@@ -1123,9 +1145,8 @@ static test_result test_meta_allreduce_replay(
         return fail("failed to allocate graph");
     }
 
-    const float scale = (float) (1 << n_layers);
     std::vector<float> in_data(dim * n_cols);
-    std::vector<float> out_data(dim * n_cols);
+    std::vector<float> out_data(ggml_nelements(cur));
     for (int step = 1; step <= 6; ++step) {
         const float v = (float) step;
         std::fill(in_data.begin(), in_data.end(), v);
@@ -1134,7 +1155,7 @@ static test_result test_meta_allreduce_replay(
             return fail("compute failed at step %d", step);
         }
         ggml_backend_tensor_get(cur, out_data.data(), 0, ggml_nbytes(cur));
-        const float expected = v * scale;
+        const float expected = v * scale + (post == meta_post::hc ? 0.5f : 0.0f);
         for (size_t k = 0; k < out_data.size(); ++k) {
             if (out_data[k] != expected) {
                 return fail("step %d out[%zu] = %f, expected %f", step, k, out_data[k], expected);
@@ -1669,12 +1690,16 @@ int main(int argc, char ** argv) {
                 }
             }
         }
-        for (int n_layers : { 1, 4 }) {
+        for (int n_layers : { 1, 4, 20 }) {
             case_begin("test_meta_allreduce_replay       n_layers = %d", n_layers);
             case_end(test_meta_allreduce_replay(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), n_layers));
         }
         case_begin("test_meta_allreduce_shape_switch");
         case_end(test_meta_allreduce_shape_switch(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
+        case_begin("test_meta_allreduce_residual_replay");
+        case_end(test_meta_allreduce_replay(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), 3, meta_post::add));
+        case_begin("test_meta_allreduce_hc_replay");
+        case_end(test_meta_allreduce_replay(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), 1, meta_post::hc));
         case_begin("test_meta_cached_graph_views");
         case_end(test_meta_cached_graph_views(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
         case_begin("test_meta_distributed_topk_and_split_state");

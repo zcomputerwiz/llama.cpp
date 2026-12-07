@@ -747,7 +747,14 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub);
+    uint32_t pools = kpool_cur().n_pool_ub;
+    const auto * idx = mem->get_mem_idx();
+    const uint32_t pool_size = mem->get_kpool();
+    if (pool_size > 0 && idx->get_n_seq_max() == 1 && idx->get_kv_bucket_size() == 512) {
+        // Keep the indexer's shape stable until the KV extent grows.
+        pools = std::max(pools, get_idx()->get_n_kv() / pool_size);
+    }
+    return kpool_pad(pools);
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -777,7 +784,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+    GGML_ASSERT(n_pool == get_n_kpool());
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);

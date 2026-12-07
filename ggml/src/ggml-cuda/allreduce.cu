@@ -119,7 +119,78 @@ static constexpr int GGML_CUDA_AR_KERNEL_BLOCKS = 8;
 // blocks.  Tail elements (the leftover < ELEMS_PER_VEC at the end) are
 // handled only by block 0 to avoid cross-block writes to the same slots.
 // ---------------------------------------------------------------------------
-template <typename T_dst, typename T_wire>
+struct ggml_cuda_ar_post {
+    const float * residual = nullptr;
+    const float * gate = nullptr;
+    int width = 0;
+    uint3 width_div = {};
+    int streams = 0;
+    int gate_count = 0;
+    int gate_stride = 0;
+    bool residual_first = false;
+    bool gate_chain = false;
+    bool vectorized = false;
+};
+
+template <typename T_dst, int post_mode>
+static __device__ __forceinline__ void ggml_cuda_ar_store(
+        T_dst * dst, const ggml_cuda_ar_post & post, const float * gates, int i, float sum) {
+    if constexpr (post_mode == 2) {
+        const uint2 coord = fast_div_modulo(i, post.width_div);
+        for (int s = 0; s < post.streams; ++s) {
+            const int slot = coord.x * post.streams + s;
+            const int j = slot * post.width + coord.y;
+            float value = sum * gates[slot];
+            value += post.residual[j];
+            dst[j] = value;
+        }
+    } else {
+        if constexpr (post_mode == 1) {
+            const float value = post.residual[i];
+            sum = post.residual_first ? value + sum : sum + value;
+        }
+        dst[i] = ggml_cuda_cast<T_dst>(sum);
+    }
+}
+
+template <typename T_dst, int post_mode, typename T_wire, int n>
+static __device__ __forceinline__ void ggml_cuda_ar_store_vector(
+        T_dst * dst, const ggml_cuda_ar_post & post, const float * gates, int off,
+        const T_wire (&low)[n], const T_wire (&peer)[n]) {
+    if constexpr (post_mode == 2 && n % 4 == 0) {
+        if (post.vectorized) {
+            float sums[n];
+            #pragma unroll
+            for (int k = 0; k < n; ++k) {
+                sums[k] = ggml_cuda_cast<float>(low[k]) + ggml_cuda_cast<float>(peer[k]);
+            }
+            const uint2 coord = fast_div_modulo(off, post.width_div);
+            for (int s = 0; s < post.streams; ++s) {
+                const int slot = coord.x * post.streams + s;
+                const int row = slot * post.width + coord.y;
+                const float gate = gates[slot];
+                #pragma unroll
+                for (int k = 0; k < n; k += 4) {
+                    float values[4];
+                    ggml_cuda_memcpy_1<sizeof(values)>(values, post.residual + row + k);
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        values[j] = sums[k + j] * gate + values[j];
+                    }
+                    ggml_cuda_memcpy_1<sizeof(values)>(dst + row + k, values);
+                }
+            }
+            return;
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < n; ++k) {
+        ggml_cuda_ar_store<T_dst, post_mode>(dst, post, gates, off + k,
+            ggml_cuda_cast<float>(low[k]) + ggml_cuda_cast<float>(peer[k]));
+    }
+}
+
+template <typename T_dst, typename T_wire, int post_mode = 0>
 static __device__ __forceinline__ void ggml_cuda_ar_kernel_body(
         const T_dst  *              sendbuf,
         T_dst        *              recvbuf,
@@ -128,7 +199,8 @@ static __device__ __forceinline__ void ggml_cuda_ar_kernel_body(
         int                         count,
         int *                       arrival_mine,
         int *                       arrival_other,
-        int                         token) {
+        int                         token,
+        ggml_cuda_ar_post           post = {}) {
 
     // Vector unit for the wire type, sized to the arch's widest single-instruction
     // copy (16 B on Volta+).  Each phase-1 iter writes one vector to host memory;
@@ -146,6 +218,14 @@ static __device__ __forceinline__ void ggml_cuda_ar_kernel_body(
     T_wire wire_low[ELEMS_PER_VEC];
     T_wire tail_low = T_wire();
     const bool cache_low = count_vec <= gnt;
+
+    __shared__ float gates[post_mode == 2 ? GGML_CUDA_AR_MAX_HC_GATES : 1];
+    if constexpr (post_mode == 2) {
+        if (tid < post.gate_count) {
+            const float g = post.gate[(tid / post.streams)*post.gate_stride + tid % post.streams];
+            gates[tid] = post.gate_chain ? 2.0f * (1.0f / (1.0f + expf(-g))) : g;
+        }
+    }
 
     // Phase 1: cast sendbuf (T_dst) -> host_mine (T_wire) and store as vectors.
     {
@@ -219,27 +299,23 @@ static __device__ __forceinline__ void ggml_cuda_ar_kernel_body(
                 const int off = gtid * ELEMS_PER_VEC;
                 T_wire wire[ELEMS_PER_VEC];
                 ggml_cuda_memcpy_1<sizeof(wire)>(wire, &host_other[off]);
-                #pragma unroll
-                for (int k = 0; k < ELEMS_PER_VEC; ++k) {
-                    recvbuf[off + k] = ggml_cuda_cast<T_dst>(
-                        ggml_cuda_cast<float>(wire_low[k]) + ggml_cuda_cast<float>(wire[k]));
-                }
+                ggml_cuda_ar_store_vector<T_dst, post_mode>(recvbuf, post, gates, off, wire_low, wire);
             }
         } else {
             for (int i = gtid; i < count_vec; i += gnt) {
                 const int off = i * ELEMS_PER_VEC;
                 T_wire wire[ELEMS_PER_VEC];
+                T_wire low[ELEMS_PER_VEC];
                 ggml_cuda_memcpy_1<sizeof(wire)>(wire, &host_other[off]);
                 #pragma unroll
                 for (int k = 0; k < ELEMS_PER_VEC; ++k) {
-                    const T_wire d_low = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
-                    recvbuf[off + k] = ggml_cuda_cast<T_dst>(
-                        ggml_cuda_cast<float>(d_low) + ggml_cuda_cast<float>(wire[k]));
+                    low[k] = ggml_cuda_cast<T_wire>(sendbuf[off + k]);
                 }
+                ggml_cuda_ar_store_vector<T_dst, post_mode>(recvbuf, post, gates, off, low, wire);
             }
         }
         if (bid == 0 && tid < count - tail) {
-            recvbuf[tail + tid] = ggml_cuda_cast<T_dst>(
+            ggml_cuda_ar_store<T_dst, post_mode>(recvbuf, post, gates, tail + tid,
                 ggml_cuda_cast<float>(tail_low) +
                 ggml_cuda_cast<float>(host_other[tail + tid]));
         }
@@ -261,7 +337,7 @@ static __global__ void ggml_cuda_ar_kernel(
 }
 
 // Capture-safe variant: advances per-block token on device so CUDA graph captures stay static.
-template <typename T_dst, typename T_wire>
+template <typename T_dst, typename T_wire, int post_mode = 0>
 static __global__ void ggml_cuda_ar_capture_kernel(
         const T_dst  *              sendbuf,
         T_dst        *              recvbuf,
@@ -271,7 +347,8 @@ static __global__ void ggml_cuda_ar_capture_kernel(
         int                         count,
         int *                       arrival_mine_base,
         int *                       arrival_other_base,
-        int *                       token_mine_base) {
+        int *                       token_mine_base,
+        ggml_cuda_ar_post           post) {
     constexpr int ARRIVAL_INTS = (int) (GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
     constexpr int BLOCK_ARRIVAL_INTS = GGML_CUDA_AR_KERNEL_BLOCKS * ARRIVAL_INTS;
 
@@ -287,7 +364,7 @@ static __global__ void ggml_cuda_ar_capture_kernel(
     const int token = s_token;
     const int slot  = token & 1;
 
-    ggml_cuda_ar_kernel_body<T_dst, T_wire>(
+    ggml_cuda_ar_kernel_body<T_dst, T_wire, post_mode>(
         sendbuf,
         recvbuf,
         stage_mine_base + (size_t) slot * slot_stride_elems,
@@ -295,7 +372,7 @@ static __global__ void ggml_cuda_ar_capture_kernel(
         count,
         arrival_mine_base + (size_t) slot * BLOCK_ARRIVAL_INTS,
         arrival_other_base + (size_t) slot * BLOCK_ARRIVAL_INTS,
-        token);
+        token, post);
 }
 
 // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
@@ -1406,11 +1483,17 @@ bool ggml_cuda_ar_ensure_capture_resources(ggml_cuda_ar_pipeline * p) {
     return true;
 }
 
+bool ggml_cuda_ar_can_fuse_capture_add(const ggml_cuda_ar_pipeline * p) {
+    return p->peer_ok;
+}
+
 void ggml_cuda_ar_launch_capture_rank(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t          backend,
         int                     rank,
-        ggml_tensor           * tensor) {
+        ggml_tensor           * tensor,
+        ggml_tensor           * post_op,
+        bool                    post_has_gate_chain) {
     GGML_ASSERT(p != nullptr && p->capture_ready && p->n_devices == 2);
     GGML_ASSERT(rank == 0 || rank == 1);
 
@@ -1440,26 +1523,64 @@ void ggml_cuda_ar_launch_capture_rank(
     int * arrival_other_base  = p->peer_ok ? p->capture_peer_arrival[rank] : ggml_cuda_ar_capture_arrival_ptr(p, peer);
     int * token_mine_base     = p->capture_token_dev[rank];
 
-#define LAUNCH_AR_CAPTURE_KERNEL(T_dst, T_wire) \
-    ggml_cuda_ar_capture_kernel<T_dst, T_wire><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
+    ggml_cuda_ar_post post;
+    const bool hc_post = post_op && post_op->op == GGML_OP_DSV4_HC_POST;
+    if (hc_post) {
+        const ggml_tensor * gate = post_op->src[2];
+        if (post_has_gate_chain) {
+            gate = gate->src[0]->src[0];
+        }
+        post.residual = static_cast<const float *>(post_op->src[1]->data);
+        post.gate = static_cast<const float *>(gate->data);
+        post.width = tensor->ne[0];
+        post.width_div = init_fastdiv_values(post.width);
+        post.streams = post_op->ne[1];
+        post.gate_count = post_op->ne[1] * post_op->ne[2];
+        post.gate_stride = gate->nb[1] / sizeof(float);
+        post.gate_chain = post_has_gate_chain;
+        const int elements_per_vector = use_bf16 ? 8 : 4;
+        post.vectorized = post.width % elements_per_vector == 0 &&
+                          ((reinterpret_cast<uintptr_t>(post_op->data) | reinterpret_cast<uintptr_t>(post.residual)) & 15) == 0;
+    } else if (post_op) {
+        post.residual_first = post_op->src[1] == tensor;
+        post.residual = static_cast<const float *>(post_op->src[post.residual_first ? 0 : 1]->data);
+    }
+    void * dst = post_op ? post_op->data : tensor->data;
+
+#define LAUNCH_AR_CAPTURE_KERNEL(T_dst, T_wire, fuse) \
+    ggml_cuda_ar_capture_kernel<T_dst, T_wire, fuse><<<dim3(GGML_CUDA_AR_KERNEL_BLOCKS), dim3(256), 0, stream>>>( \
         reinterpret_cast<const T_dst *>(tensor->data), \
-        reinterpret_cast<T_dst *>(tensor->data), \
+        reinterpret_cast<T_dst *>(dst), \
         reinterpret_cast<T_wire *>(stage_mine_raw), \
         reinterpret_cast<const T_wire *>(stage_other_raw), \
         p->buf_bytes / sizeof(T_wire), \
         static_cast<int>(ne), \
         arrival_mine_base, \
         arrival_other_base, \
-        token_mine_base)
+        token_mine_base, post)
 
-    if (use_bf16) {
+    if (hc_post) {
         GGML_ASSERT(input_type == GGML_TYPE_F32);
-        LAUNCH_AR_CAPTURE_KERNEL(float, nv_bfloat16);
+        if (use_bf16) {
+            LAUNCH_AR_CAPTURE_KERNEL(float, nv_bfloat16, 2);
+        } else {
+            LAUNCH_AR_CAPTURE_KERNEL(float, float, 2);
+        }
+    } else if (post_op) {
+        GGML_ASSERT(input_type == GGML_TYPE_F32);
+        if (use_bf16) {
+            LAUNCH_AR_CAPTURE_KERNEL(float, nv_bfloat16, 1);
+        } else {
+            LAUNCH_AR_CAPTURE_KERNEL(float, float, 1);
+        }
+    } else if (use_bf16) {
+        GGML_ASSERT(input_type == GGML_TYPE_F32);
+        LAUNCH_AR_CAPTURE_KERNEL(float, nv_bfloat16, false);
     } else {
         switch (input_type) {
-            case GGML_TYPE_F32:  LAUNCH_AR_CAPTURE_KERNEL(float,       float);       break;
-            case GGML_TYPE_F16:  LAUNCH_AR_CAPTURE_KERNEL(half,        half);        break;
-            case GGML_TYPE_BF16: LAUNCH_AR_CAPTURE_KERNEL(nv_bfloat16, nv_bfloat16); break;
+            case GGML_TYPE_F32:  LAUNCH_AR_CAPTURE_KERNEL(float,       float,       false); break;
+            case GGML_TYPE_F16:  LAUNCH_AR_CAPTURE_KERNEL(half,        half,        false); break;
+            case GGML_TYPE_BF16: LAUNCH_AR_CAPTURE_KERNEL(nv_bfloat16, nv_bfloat16, false); break;
             default: GGML_ASSERT(false);
         }
     }
@@ -1490,7 +1611,10 @@ bool ggml_cuda_ar_can_capture(const ggml_cuda_ar_pipeline *, ggml_tensor * const
 bool ggml_cuda_ar_ensure_capture_resources(ggml_cuda_ar_pipeline *) {
     return false;
 }
-void ggml_cuda_ar_launch_capture_rank(ggml_cuda_ar_pipeline *, ggml_backend_t, int, ggml_tensor *) {
+bool ggml_cuda_ar_can_fuse_capture_add(const ggml_cuda_ar_pipeline *) {
+    return false;
+}
+void ggml_cuda_ar_launch_capture_rank(ggml_cuda_ar_pipeline *, ggml_backend_t, int, ggml_tensor *, ggml_tensor *, bool) {
     GGML_ASSERT(false);
 }
 

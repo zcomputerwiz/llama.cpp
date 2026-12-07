@@ -20,6 +20,8 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <cstdlib>
+#include <optional>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -601,10 +603,12 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
-    bool meta_mtp_cache    = false; // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts
-    bool batch_candidates  = false; // batch multi-row vocabulary-sharded backend sampling candidates
+    bool meta_mtp_cache    = std::getenv("LLAMA_TEST_META_MTP_CACHE") != nullptr; // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts
+    bool batch_candidates  = std::getenv("LLAMA_TEST_BATCH_CANDIDATES") != nullptr; // batch multi-row vocabulary-sharded backend sampling candidates
     bool qwen4_hc_mmq      = false; // use MMQ dispatch for Q8_0 Qwen4 hyper-connection up-projections on GA10x CUDA
     bool qwen4_hc_fuse     = false; // fuse Q8_0 Qwen4 gated hyper-connection projections on GA10x CUDA
+    std::optional<bool> cuda_fa_stream_k_shared;
+    std::optional<bool> cuda_ar_fuse_add;
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -819,7 +823,7 @@ std::string common_params_get_system_info(const common_params & params);
 bool parse_cpu_range(const std::string & range, bool(&boolmask)[GGML_MAX_N_THREADS]);
 bool parse_cpu_mask(const std::string & mask, bool(&boolmask)[GGML_MAX_N_THREADS]);
 void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_params * role_model = nullptr);
-bool set_process_priority(enum ggml_sched_priority prio);
+bool set_process_priority(enum ggml_sched_priority prio, bool apply_normal = false);
 
 //
 // String utils

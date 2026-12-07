@@ -124,6 +124,93 @@ All four opt-in features are exposed as runtime CLI flags (and `llama_context_pa
 - `--meta-mtp-cache` / `--no-meta-mtp-cache` (`LLAMA_ARG_META_MTP_CACHE`, legacy `LLAMA_TEST_META_MTP_CACHE`): cache allocated Meta graphs (up to 12 slots, with graph-owned Meta views) for single-sequence Qwen4 MTP contexts.
 - `--qwen4-hc-mmq` / `--no-qwen4-hc-mmq` (`LLAMA_ARG_QWEN4_HC_MMQ`, legacy `GGML_CUDA_QWEN4_HC_MMQ`): use MMQ dispatch for Q8_0 Qwen4 hyper-connection up-projections on GA10x CUDA.
 - `--qwen4-hc-fuse` / `--no-qwen4-hc-fuse` (`LLAMA_ARG_QWEN4_HC_FUSE`, legacy `GGML_CUDA_QWEN4_HC_FUSE`): fuse Q8_0 Qwen4 gated hyper-connection projections on GA10x CUDA.
+- `--cuda-fa-stream-k-shared` / `--no-cuda-fa-stream-k-shared` (`LLAMA_ARG_CUDA_FA_STREAM_K_SHARED`, legacy `GGML_CUDA_FA_STREAM_K_SHARED`) shares softmax merge factors across lanes in the uniform 256-dimension Stream-K fixup on SM86. It works with the existing Q4_0 keys and Q8_0 values. The normal fixup handles nonuniform splits and other head sizes.
+- `--cuda-ar-fuse-add` / `--no-cuda-ar-fuse-add` (`LLAMA_ARG_CUDA_AR_FUSE_ADD`, legacy `GGML_CUDA_AR_FUSE_ADD`) fuses a contiguous, single-consumer F32 reduction with a residual add or eligible Qwen4 hyper-connection output in captured two-GPU P2P graphs. The wire precision follows the existing AllReduce policy. Set `GGML_CUDA_GRAPH_DEBUG=1` to see the count during graph capture.
+- The [llamAmpere Flash Attention fixup](https://github.com/JakeATX/llamAmpere/blob/56cec26e1f/ggml/src/ggml-cuda/q4-fa-fixup-fast.cu) and [AllReduce fusion](https://github.com/JakeATX/llamAmpere/blob/56cec26e1f/ggml/src/ggml-cuda/allreduce-fuse.cuh) are the references for these opt-in paths.
+- Dual RTX 3090 synthetic Qwen4-style HC graph, 5 tokens and width 2048, with the default BF16 wire policy. Nsight measured a median of 30.94 us from AllReduce start through HC output before fusion and 28.38 us after fusion, over 2,014 captured rank executions per arm. The output bytes matched. Host CPU utilization was 94-96% before these captures.
+- RTX 3090 synthetic attention A/B/B/A with one tensor shard's 8 query heads and 1 KV head, head size 256, Q4_0/Q8_0 cache, 32,768 cached positions and 5 queries. The parallel scan cut median fixup time from 23.42-23.46 us to 12.90 us and median GPU attention time including dequantization from 164.54-166.08 us to 149.22-149.38 us. Output bytes matched. Host CPU utilization was 24-86% before the captures. The live server occupied both cards, so no full-model A/B ran.
+
+### Full-model Ampere A/B on Windows
+
+Two RTX 3090s with NVLink, Unsloth Qwen4-35B-A3B UD-Q4_K_XL, Q4_0/Q8_0 KV, context 32,768 and tensor split. Used two loop passes with `--no-loop-pp`, DFlash2 depth 4, greedy backend sampling, seed 42 and 1,024 generated tokens per request. Held the HC and sampling optimizations fixed. Ran baseline, FA, AllReduce, both, then the reverse order. Each cell shows the two runs in execution order, in tok/s.
+
+| Setting | Short decode, 69 input tokens | Long decode, 9,427 input tokens | Long prefill |
+|---|---:|---:|---:|
+| Baseline | 100.56 / 99.06 | 89.10 / 95.40 | 2,063 / 2,074 |
+| Shared FA fixup | 103.00 / 99.96 | 101.53 / 101.19 | 2,170 / 1,893 |
+| AllReduce fusion | 98.51 / 97.98 | 96.31 / 96.31 | 2,110 / 1,934 |
+| Both | 97.49 / 96.67 | 97.72 / 99.08 | 2,132 / 2,037 |
+
+Each prompt produced identical output bytes and token IDs across all eight requests. Draft acceptance was 704/1,275 on the short prompt and 716/1,225 on the long prompt. Mean host CPU during individual decode runs was 21.1-41.8%. FA alone led on the long decode workload. The short decode and long prefill differences were small or inconsistent, and the AllReduce fusion did not improve on FA alone. Both switches remain opt-in.
+
+The separate 128-token Nsight traces confirmed that the common 256-dimension Stream-K fixup ran 1,667 times in each arm and averaged 21.47 us with the stock implementation and 14.07 us with shared factors. CUDA graph replay selected the fused Qwen4 hyper-connection path 4,318 times across GPU ranks. NVLink data TX advanced by about 4.19 GiB on each GPU in each capture. During the last active second of each trace, CUDA recorded about 4,500-5,000 stream waits and 171-192 graph launches. API duration includes waiting on GPU work. Ranked GPU time still put small quantized matmuls, routed expert matvecs and AllReduce first during that interval.
+
+Server logs, CPU samples, the benchmark recipe and both Nsight traces are in `%TEMP%\llama-ampere-model-20261207-093547`.
+
+### Sampling synchronization and grouped experts
+
+- Sampling getters wait once for the batch's pending readbacks. An explicit `llama_synchronize()` still waits for the backend. In matching full-model traces with both Ampere switches enabled, the last active second went from 5,037 to 3,925 CUDA stream synchronizations, with 192 CUDA graph launches in each capture.
+- The full model exercised both positive CLI flags with the legacy variables set to zero. With `--no-cuda-ar-fuse-add` and `GGML_CUDA_AR_FUSE_ADD=1`, fused AllReduce launches fell from 4,318 to zero. The shared attention fixup remained at 1,810 launches.
+- `GGML_CUDA_MOE_GROUPED_MIN` is an experimental minimum verifier batch size from 2 to 8 on SM86. It selects grouped few-row MMQ for eligible narrow Q5_K and Q6_K down projections. The Q5_K down projection uses a single 256-value block per row under this tensor split. The specialized launch handles that width without repacking the model. Unset or zero uses the normal dispatch.
+- The routed gate/up tensors in the Unsloth GGUF are Q4_K or Q5_K with shape [2048, 512, 256]. Routed down tensors are Q5_K or Q6_K with shape [512, 2048, 256]. CUDA correctness cases exercised gate/up [2048, 256] and down [256, 2048] per-rank shapes with five tokens.
+- The broad trial grouped both gate/up and down projections for verifier batches of four or more tokens. It replaced the fused gate/up path, changed generated token IDs and reduced short-prompt decode from 101.35-102.73 tok/s to 92.22-93.81 tok/s. The experiment was narrowed to down projections to retain the fused gate/up path.
+- `GGML_CUDA_MOE_GROUPED_GLU_MIN` optionally selects fused few-row MMQ for matching Q4_K or Q5_K routed gate/up weights on SM86. Set it to a minimum verifier batch size from 2 to 8. The kernel builds one expert routing list, packs the activations once, and applies SwiGLU to the paired MMA accumulators before writeback. Both projection types passed the CUDA fusion comparison at the model's per-rank shape. Router weighting already runs in the fused weighted expert reduction downstream of the down projection.
+- In the 128-token full-model capture, the fused few-row gate/up kernel ran 2,376 times for Q4_K (32.15 us mean) and 1,362 times for Q5_K (35.65 us mean). The existing fused MMVQ averaged 29.15 and 35.53 us respectively in the down-grouping-only capture. The large-batch MMQ prototype was slower for the short verifier batches. Nsight artifacts and CPU samples are under `%TEMP%\llama-ampere-few-glu-20261207`.
+- The paired two-GPU DFlash2 runs used 1,024 generated tokens, two model loops, both Ampere switches, and `GGML_CUDA_MOE_GROUPED_MIN=4` in every arm. The table changes only `GGML_CUDA_MOE_GROUPED_GLU_MIN`. Overall host CPU averaged 11.9-14.7% during decode. Short-prefill CPU ranged from 11.6% to 37.9%, so its throughput is sensitive to concurrent load.
+
+| Prompt tokens | GLU grouping | Decode tok/s | Prompt tok/s | Accepted drafts | Mean host CPU during decode |
+|---:|---|---:|---:|---:|---:|
+| 69 | Off | 100.97-101.75 | 79.5-86.5 | 693/1318 | 13.0-14.7% |
+| 69 | Min 4 | 98.06-98.42 | 76.5-80.9 | 677/1382 | 12.9-14.4% |
+| 9427 | Off | 100.78-101.22 | 2262.7-2275.7 | 699/1292 | 11.9-12.7% |
+| 9427 | Min 4 | 105.00-105.40 | 2235.3-2260.7 | 715/1231 | 11.9-12.1% |
+
+The 3.1% short decode regression and 4.2% long decode gain track changes in the number of accepted drafts. Token IDs are stable within each setting and differ between settings. Grouped GLU stays opt-in.
+
+Use the 9,427-prompt-token, 8,192-generated-token comparison for the sustained throughput result. Four runs in grouped / existing / existing / grouped order used the same DFlash2 settings and grouped down projections in both arms.
+
+| Routed gate/up | Decode tok/s | Prompt tok/s | Accepted drafts | Mean host CPU during decode |
+|---|---:|---:|---:|---:|
+| Existing fused MMVQ | 107.57-108.10 | 1909.7-1956.7 | 5758/9729 (59.2%) | 13.4-13.7% |
+| Grouped fused MMQ at min 4 | 115.34 in both runs | 1893.9-1943.0 | 5937/9015 (65.9%) | 13.0-13.6% |
+
+The grouped path generated 7.0% more tokens per second on this workload. It accepted more drafts while taking about 31.5 ms per verification step versus 31.1-31.3 ms for the existing path, estimated from output tokens minus accepted drafts. The outputs diverged at token 6 and repeated within each setting. The existing path returned a complete C++ block that passed MSVC's C++20 syntax check. The grouped path was still writing tests at the output limit. The output check does not establish a general quality difference. Keep the grouped path opt-in. Raw runs and half-second CPU samples are under `%TEMP%\llama-ampere-few-glu-long-20261207`.
+
+In the last active second of the grouped GLU capture, few-row quantized matmuls accounted for 300.8 ms of summed GPU kernel time and captured AllReduce for 195.2 ms across both ranks. These times include concurrent device work. They point to the broader small-matmul and collective paths as the main remaining GPU costs in this configuration.
+
+### Late-decode AllReduce trace
+
+Nsight capture was triggered at output token 4,800 of the same 9,427-prompt-token, 8,192-output-token workload and collected about 3.5 seconds of device activity. The runs used loop 2 with prefill looping skipped, DFlash2, both expert grouping thresholds at 4, and the shared attention fixup. Only the AllReduce writeback path varied. The token IDs and draft acceptance (5,937/9,015) matched across all three paths.
+
+| Captured BF16 path at the hyper-connection site | Median from collective start to next RMS norm | 90th percentile |
+|---|---:|---:|
+| Unfused collective, sigmoid, scale and HC post | 18.18 us | 19.58 us |
+| Original fused HC post | 18.98 us | 20.64 us |
+| Vectorized fused HC post | 13.02 us | 14.78 us |
+
+The vectorized epilogue handles aligned residual and output rows in four-float operations, sharing the lane's row calculation and gate broadcasts across each wire vector. It preserves the existing BF16 rounding and peer signaling. Unaligned rows use the scalar epilogue. CUDA scheduler and replay tests passed. The reports and comparison scripts are under `%TEMP%\llama-ampere-live-profile-20261207`.
+
+The unprofiled long-decode comparison used vector / scalar / scalar / vector order with AllReduce fusion on in all four runs. Decode averaged 116.69 vs. 115.09 tok/s (+1.39%) with identical tokens and acceptance. Mean host CPU during decode was 12.4-12.9% for vector and 12.9-13.5% for scalar. Prefill was 1,890-1,916 tok/s for vector and 1,923-1,972 tok/s for scalar amid variable CPU load.
+
+CUDA API correlation links the long waits in the node-level trace to the sequential host graph launches. In the lower-overhead graph-level capture, the median GPU start skew was 0.81 ms among 100 paired graphs that ran at least 5 ms per rank, and only three exceeded 1 ms. This capture still decoded at 105.46 tok/s against 116.69 tok/s unprofiled, so production launch latency remains unmeasured. Dispatch is kept as-is.
+
+### Host graph dispatch without Nsight
+
+Temporary CPU timers measured the same 9,427-token prompt and 8,192-token generation with the vectorized writeback and the same two-GPU loop and DFlash2 settings. Across three timing runs, decode was 116.71-116.96 tok/s, mean host CPU during decode was 12.1-12.9%, and every output token and acceptance count matched the prior unprofiled runs.
+
+In the run that recorded the KV dimension, 6,400 sampled graph pairs took 248 ms total for both host submissions and both stream queries. A warm verifier graph submitted in 23 us at the median and 54 us at p99. These timings measure CPU calls and do not measure inter-device execution skew. The timings do not justify a worker thread for parallel submission on this workload.
+
+The verifier graph was captured 32 times, once at every padded KV length from 9,472 to 17,408 in steps of 256. Prepare and capture took 33.58 ms at the median and 1.10 s in total. First submissions after capture took another 80 ms in total and accounted for the multi-millisecond submission outliers. A larger KV bucket for long-context CUDA graph decode could reduce recapture frequency at the cost of more masked attention work. Benchmark that trade-off with the same long workload before changing the bucket. Timings and scripts are under `%TEMP%\llama-ampere-dispatch-20261207`. The temporary probes were removed.
+
+### KV bucket and CUDA graph preparation
+
+- Qwen4 tensor split defaults to 512-token KV buckets. Set `LLAMA_QWEN4_KV_BUCKET=256` to restore the previous extent. In single-sequence runs, the indexer's pooled extent follows the KV bucket while retaining its sentinel slot. Shared draft KV views follow the source cache.
+- `GGML_CUDA_META_PARALLEL_CAPTURE=1` prepares the two ranks concurrently for large unified graphs. Both ranks must finish preparation before replay. `GGML_CUDA_META_PREP_STATS=1` with `--log-verbosity 4` reports capture, instantiation, and the caller's wait for deferred preparation.
+- `GGML_CUDA_META_PREPARE_WARMUP=1` records the new shape after its first eager pass is queued and prepares those graph executables on the host in the background. The next compatible replay consumes the prepared pair. The cache joins pending preparation before destroying an entry or checking its captured buffer generations for reuse.
+- `LLAMA_QWEN4_KV_LOOKAHEAD=1` selects the next 512-token extent up to 16 occupied cells early so the same warmup path can prepare it before the nominal boundary. This uses the larger masked extent during those steps. It does not build a separate future llama scheduler graph while replaying the smaller extent.
+- Standalone Windows `llama-server` now requests Above Normal at startup. `--prio 0` explicitly requests Normal.
+
+Before the pooled indexer was aligned to the KV bucket, the 512-token trial decoded at 126.20-126.48 tok/s versus 116.24 tok/s at 256, with different tokens and speculative acceptance. That intermediate trial still captured 33 large verifier graphs because the indexer changed shape independently. Parallel rank preparation reduced median wall time per large capture from 64.95 ms to 46.38 ms under approximately 68% host CPU load. The final aligned build and long comparison are under `%TEMP%\llama-ampere-buckets-20261207\final`. Full-model measurements of the aligned build and live priority verification were pending at this checkpoint.
 
 ### Potential Next Optimizations
 1. **Profile captured BF16 AllReduce**: measure its cost per verifier step with fixed input and one-second host CPU samples. If revisiting candidate batching, compare per-row IDs and scores on identical logits before rerunning generation throughput.

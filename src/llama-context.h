@@ -60,6 +60,7 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    void synchronize_sampling();
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -162,7 +163,8 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                              bool   skip_loop_pp = false);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -304,7 +306,8 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                                    bool   skip_loop_pp = false) const;
 
     llm_graph_cb graph_get_cb() const;
 
@@ -536,6 +539,7 @@ private:
 
     mutable int64_t t_compute_start_us = 0;
     mutable int64_t n_queued_tokens    = 0;
+    bool sampling_pending = false;
 
     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)
     mutable int32_t n_eval   = 0; // number of eval calls

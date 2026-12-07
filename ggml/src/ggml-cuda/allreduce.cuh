@@ -36,10 +36,16 @@ bool ggml_cuda_ar_can_capture(
 bool ggml_cuda_ar_ensure_capture_resources(
     ggml_cuda_ar_pipeline * pipeline);
 
+bool ggml_cuda_ar_can_fuse_capture_add(const ggml_cuda_ar_pipeline * pipeline);
+
+static constexpr int GGML_CUDA_AR_MAX_HC_GATES = 64;
+
 // Enqueue one rank's capture-safe AllReduce kernel on backend's active stream.
 void ggml_cuda_ar_launch_capture_rank(
     ggml_cuda_ar_pipeline * pipeline,
     ggml_backend_t          backend,
     int                     rank,
-    ggml_tensor           * tensor);
+    ggml_tensor           * tensor,
+    ggml_tensor           * post = nullptr,
+    bool                    post_has_gate_chain = false);
 

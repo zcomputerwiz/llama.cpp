@@ -4810,7 +4810,7 @@ void llm_graph_context::build_sampling() const {
     }
 
     static const std::vector<uint32_t> no_rows;
-    const bool batch_candidates = cparams.batch_candidates || getenv("LLAMA_TEST_BATCH_CANDIDATES") != nullptr;
+    const bool batch_candidates = cparams.batch_candidates;
 
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
