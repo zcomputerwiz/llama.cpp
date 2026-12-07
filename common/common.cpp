@@ -1297,6 +1297,19 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             };
             fn(option_value(params.cuda_fa_stream_k_shared), option_value(params.cuda_ar_fuse_add));
         }
+        using set_meta_graph_options_fn = void (*)(int, int, int);
+        if (auto fn = (set_meta_graph_options_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_meta_graph_options")) {
+            const auto option_value = [](std::optional<bool> value) -> int {
+                return value.has_value() ? int(*value) : -1;
+            };
+            fn(option_value(params.cuda_meta_parallel_capture),
+               option_value(params.cuda_meta_prepare_warmup),
+               option_value(params.cuda_meta_prep_stats));
+        }
+        using set_moe_grouped_options_fn = void (*)(int, int);
+        if (auto fn = (set_moe_grouped_options_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_moe_grouped_options")) {
+            fn(params.cuda_moe_grouped_min, params.cuda_moe_grouped_glu_min);
+        }
     }
 
     auto mparams = common_model_params_to_llama(params);
@@ -1834,6 +1847,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_unified        = params.kv_unified;
     cparams.meta_mtp_cache    = params.meta_mtp_cache;
     cparams.batch_candidates  = params.batch_candidates;
+    cparams.qwen4_kv_bucket   = params.qwen4_kv_bucket;
+    cparams.qwen4_kv_lookahead = params.qwen4_kv_lookahead.has_value() ? (int8_t) int(*params.qwen4_kv_lookahead) : (int8_t) -1;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

@@ -3040,6 +3040,68 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CUDA_AR_FUSE_ADD"));
     add_opt(common_arg(
+        {"--cuda-meta-parallel-capture"},
+        {"--no-cuda-meta-parallel-capture"},
+        "prepare multi-GPU CUDA unified graphs across ranks in parallel",
+        [](common_params & params, bool value) {
+            params.cuda_meta_parallel_capture = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_META_PARALLEL_CAPTURE"));
+    add_opt(common_arg(
+        {"--cuda-meta-prepare-warmup"},
+        {"--no-cuda-meta-prepare-warmup"},
+        "warm up CUDA unified graph executables on the host in the background after the first eager pass",
+        [](common_params & params, bool value) {
+            params.cuda_meta_prepare_warmup = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_META_PREPARE_WARMUP"));
+    add_opt(common_arg(
+        {"--cuda-meta-prep-stats"},
+        {"--no-cuda-meta-prep-stats"},
+        "log CUDA unified graph capture, instantiation, and deferred-preparation wait timings",
+        [](common_params & params, bool value) {
+            params.cuda_meta_prep_stats = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_META_PREP_STATS"));
+    add_opt(common_arg(
+        {"--cuda-moe-grouped-min"}, "N",
+        "min tokens (0 = off, 2..8) for grouped SM86 MoE down-projection MMQ",
+        [](common_params & params, int value) {
+            if (value != 0 && (value < 2 || value > 8)) {
+                throw std::invalid_argument("--cuda-moe-grouped-min must be 0 or between 2 and 8");
+            }
+            params.cuda_moe_grouped_min = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_MOE_GROUPED_MIN"));
+    add_opt(common_arg(
+        {"--cuda-moe-grouped-glu-min"}, "N",
+        "min tokens (0 = off, 2..8) for grouped SM86 MoE gate/up/GLU fusion",
+        [](common_params & params, int value) {
+            if (value != 0 && (value < 2 || value > 8)) {
+                throw std::invalid_argument("--cuda-moe-grouped-glu-min must be 0 or between 2 and 8");
+            }
+            params.cuda_moe_grouped_glu_min = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_MOE_GROUPED_GLU_MIN"));
+    add_opt(common_arg(
+        {"--qwen4-kv-bucket"}, "N",
+        "Qwen4 tensor-split KV extent bucket size (256 or 512, default: 512)",
+        [](common_params & params, int value) {
+            if (value != 256 && value != 512) {
+                throw std::invalid_argument("--qwen4-kv-bucket must be 256 or 512");
+            }
+            params.qwen4_kv_bucket = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_KV_BUCKET"));
+    add_opt(common_arg(
+        {"--qwen4-kv-lookahead"},
+        {"--no-qwen4-kv-lookahead"},
+        "select the next 512-token Qwen4 KV bucket up to 16 cells early for background graph warmup",
+        [](common_params & params, bool value) {
+            params.qwen4_kv_lookahead = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_KV_LOOKAHEAD"));
+    add_opt(common_arg(
         {"--lora"}, "FNAME",
         "path to LoRA adapter (use comma-separated values to load multiple adapters)",
         [](common_params & params, const std::string & value) {

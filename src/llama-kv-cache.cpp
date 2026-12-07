@@ -1338,9 +1338,17 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+void llama_kv_cache::set_qwen4_kv_options(uint32_t bucket_size, int8_t lookahead) {
+    qwen4_kv_bucket    = bucket_size;
+    qwen4_kv_lookahead = lookahead;
+}
+
 uint32_t llama_kv_cache::get_kv_bucket_size() const {
     if (other) {
         return other->get_kv_bucket_size();
+    }
+    if (qwen4_kv_bucket == 256 || qwen4_kv_bucket == 512) {
+        return model.arch == LLM_ARCH_QWEN4EXP && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? qwen4_kv_bucket : 256;
     }
     static const bool use_legacy_bucket = [] {
         const char * value = std::getenv("LLAMA_QWEN4_KV_BUCKET");
@@ -1352,10 +1360,11 @@ uint32_t llama_kv_cache::get_kv_bucket_size() const {
 }
 
 uint32_t llama_kv_cache::pad_kv_extent(uint32_t used, uint32_t capacity) const {
-    static const bool lookahead = [] {
+    static const bool lookahead_env = [] {
         const char * value = std::getenv("LLAMA_QWEN4_KV_LOOKAHEAD");
         return value && std::strcmp(value, "1") == 0;
     }();
+    const bool lookahead = qwen4_kv_lookahead >= 0 ? (qwen4_kv_lookahead != 0) : lookahead_env;
     const uint32_t bucket = get_kv_bucket_size();
     used = std::min(used, capacity);
     if (bucket == 512 && lookahead && used >= bucket) {

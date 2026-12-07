@@ -216,6 +216,13 @@ void llama_memory_hybrid_idx::copy_layer_state(int32_t src_il, int32_t dst_il) {
     }
 }
 
+void llama_memory_hybrid_idx::set_qwen4_kv_options(uint32_t bucket_size, int8_t lookahead) {
+    llama_memory_hybrid::set_qwen4_kv_options(bucket_size, lookahead);
+    if (mem_idx) {
+        mem_idx->set_qwen4_kv_options(bucket_size, lookahead);
+    }
+}
+
 void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
     llama_memory_hybrid::seq_keep(seq_id);
 

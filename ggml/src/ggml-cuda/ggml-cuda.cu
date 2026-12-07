@@ -204,6 +204,73 @@ static void ggml_backend_cuda_set_ampere_options(int fa_stream_k_shared, int ar_
     g_cuda_ar_fuse_add.store(ar_fuse_add, std::memory_order_relaxed);
 }
 
+static std::atomic<int> g_cuda_meta_parallel_capture{-1};
+static std::atomic<int> g_cuda_meta_prepare_warmup{-1};
+static std::atomic<int> g_cuda_meta_prep_stats{-1};
+static std::atomic<int> g_cuda_moe_grouped_min{-1};
+static std::atomic<int> g_cuda_moe_grouped_glu_min{-1};
+
+static bool ggml_cuda_meta_parallel_capture_enabled() {
+    const int value = g_cuda_meta_parallel_capture.load(std::memory_order_relaxed);
+    if (value >= 0) {
+        return value != 0;
+    }
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_META_PARALLEL_CAPTURE");
+    return enabled;
+}
+
+static bool ggml_cuda_meta_prepare_warmup_enabled() {
+    const int value = g_cuda_meta_prepare_warmup.load(std::memory_order_relaxed);
+    if (value >= 0) {
+        return value != 0;
+    }
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_META_PREPARE_WARMUP");
+    return enabled;
+}
+
+static bool ggml_cuda_meta_prep_stats_enabled() {
+    const int value = g_cuda_meta_prep_stats.load(std::memory_order_relaxed);
+    if (value >= 0) {
+        return value != 0;
+    }
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_META_PREP_STATS");
+    return enabled;
+}
+
+static int ggml_cuda_parse_grouped_min_env(const char * name) {
+    const char * value = std::getenv(name);
+    return value && value[0] >= '2' && value[0] <= '8' && value[1] == '\0' ? value[0] - '0' : 0;
+}
+
+int ggml_cuda_moe_grouped_min() {
+    const int value = g_cuda_moe_grouped_min.load(std::memory_order_relaxed);
+    if (value >= 0) {
+        return value;
+    }
+    static const int minimum = ggml_cuda_parse_grouped_min_env("GGML_CUDA_MOE_GROUPED_MIN");
+    return minimum;
+}
+
+int ggml_cuda_moe_grouped_glu_min() {
+    const int value = g_cuda_moe_grouped_glu_min.load(std::memory_order_relaxed);
+    if (value >= 0) {
+        return value;
+    }
+    static const int minimum = ggml_cuda_parse_grouped_min_env("GGML_CUDA_MOE_GROUPED_GLU_MIN");
+    return minimum;
+}
+
+static void ggml_backend_cuda_set_meta_graph_options(int parallel_capture, int prepare_warmup, int prep_stats) {
+    g_cuda_meta_parallel_capture.store(parallel_capture, std::memory_order_relaxed);
+    g_cuda_meta_prepare_warmup.store(prepare_warmup, std::memory_order_relaxed);
+    g_cuda_meta_prep_stats.store(prep_stats, std::memory_order_relaxed);
+}
+
+static void ggml_backend_cuda_set_moe_grouped_options(int grouped_min, int grouped_glu_min) {
+    g_cuda_moe_grouped_min.store(grouped_min, std::memory_order_relaxed);
+    g_cuda_moe_grouped_glu_min.store(grouped_glu_min, std::memory_order_relaxed);
+}
+
 static bool ggml_cuda_unified_memory_enabled() {
     static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_ENABLE_UNIFIED_MEMORY");
     return enabled;
@@ -4097,7 +4164,7 @@ static bool ggml_backend_cuda_comm_graph_compute(
 
     auto * entry = it->second.get();
     entry->last_used_time = time_now;
-    static const bool prep_stats = ggml_cuda_env_flag("GGML_CUDA_META_PREP_STATS");
+    const bool prep_stats = ggml_cuda_meta_prep_stats_enabled();
     if (entry->preparation.valid()) {
         const int64_t started = prep_stats ? ggml_time_us() : 0;
         entry->preparation.get();
@@ -4166,7 +4233,7 @@ static bool ggml_backend_cuda_comm_graph_compute(
         }
     }
 
-    static const bool prepare_warmup = ggml_cuda_env_flag("GGML_CUDA_META_PREPARE_WARMUP");
+    const bool prepare_warmup = ggml_cuda_meta_prepare_warmup_enabled();
     const bool prepare_early = prepare_warmup && !entry->warmup_complete && !use_cuda_graph && n_subgraphs > 16 &&
                                ggml_cuda_ar_ensure_capture_resources(comm_ctx->ar_pipeline);
     if (use_cuda_graph && capture_required) {
@@ -4238,7 +4305,7 @@ static bool ggml_backend_cuda_comm_graph_compute(
                     j, n_subgraphs, capture_time, ggml_time_us() - start);
             }
         };
-        static const bool parallel_capture_enabled = ggml_cuda_env_flag("GGML_CUDA_META_PARALLEL_CAPTURE");
+        const bool parallel_capture_enabled = ggml_cuda_meta_parallel_capture_enabled();
         const bool parallel_capture = parallel_capture_enabled && n_subgraphs > 16;
         const auto prepare_rank = [&](int j) {
             record_rank(j);
@@ -5620,6 +5687,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_set_ampere_options") == 0) {
         return (void *)ggml_backend_cuda_set_ampere_options;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_meta_graph_options") == 0) {
+        return (void *)ggml_backend_cuda_set_meta_graph_options;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_moe_grouped_options") == 0) {
+        return (void *)ggml_backend_cuda_set_moe_grouped_options;
     }
     return nullptr;
 }

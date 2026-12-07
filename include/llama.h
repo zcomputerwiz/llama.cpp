@@ -428,6 +428,8 @@ extern "C" {
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool meta_mtp_cache;   // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts [EXPERIMENTAL]
         bool batch_candidates; // batch multi-row vocabulary-sharded backend sampling candidates [EXPERIMENTAL]
+        uint32_t qwen4_kv_bucket;    // Qwen4 tensor-split KV bucket size (0 = default/512, 256 or 512) [EXPERIMENTAL]
+        int8_t   qwen4_kv_lookahead; // Qwen4 KV bucket lookahead (-1 = env/default, 0 = off, 1 = on) [EXPERIMENTAL]
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)

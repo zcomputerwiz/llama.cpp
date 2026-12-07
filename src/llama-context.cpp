@@ -530,6 +530,9 @@ llama_context::llama_context(
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
+        if (memory) {
+            memory->set_qwen4_kv_options(params.qwen4_kv_bucket, params.qwen4_kv_lookahead);
+        }
     }
 
     // init backends
@@ -4756,6 +4759,8 @@ llama_context_params llama_context_default_params() {
         /*.kv_unified                  =*/ false,
         /*.meta_mtp_cache              =*/ getenv("LLAMA_TEST_META_MTP_CACHE") != nullptr,
         /*.batch_candidates            =*/ getenv("LLAMA_TEST_BATCH_CANDIDATES") != nullptr,
+        /*.qwen4_kv_bucket             =*/ 0,
+        /*.qwen4_kv_lookahead          =*/ -1,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,

@@ -1635,11 +1635,7 @@ static int mmq_few_grouped_min(const ggml_type type, const int cc, const int64_t
             (type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q6_K)) {
         return 0;
     }
-    static const int minimum = [] {
-        const char * value = std::getenv("GGML_CUDA_MOE_GROUPED_MIN");
-        return value && value[0] >= '2' && value[0] <= '8' && value[1] == '\0' ? value[0] - '0' : 0;
-    }();
-    return minimum;
+    return ggml_cuda_moe_grouped_min();
 }
 
 static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_t ne00, const bool has_ids, const bool fp4) {

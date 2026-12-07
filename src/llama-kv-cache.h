@@ -140,6 +140,7 @@ public:
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void copy_layer_state(int32_t src_il, int32_t dst_il) override;
+    void set_qwen4_kv_options(uint32_t bucket_size, int8_t lookahead) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
@@ -339,6 +340,8 @@ private:
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
+    uint32_t qwen4_kv_bucket    = 0;
+    int8_t   qwen4_kv_lookahead = -1;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 

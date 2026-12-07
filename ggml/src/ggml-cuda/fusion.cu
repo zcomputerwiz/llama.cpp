@@ -277,10 +277,7 @@ static bool ggml_cuda_grouped_expert_glu_requested(const ggml_tensor * up, int d
     if ((weights->type != GGML_TYPE_Q4_K && weights->type != GGML_TYPE_Q5_K) || weights->ne[0] < 8*QK_K) {
         return false;
     }
-    static const int minimum = [] {
-        const char * value = std::getenv("GGML_CUDA_MOE_GROUPED_GLU_MIN");
-        return value && value[0] >= '2' && value[0] <= '8' && value[1] == '\0' ? value[0] - '0' : 0;
-    }();
+    const int minimum = ggml_cuda_moe_grouped_glu_min();
     const int64_t n_tokens = up->src[2]->ne[1];
     return minimum > 0 && n_tokens >= minimum && n_tokens <= MMVQ_MAX_BATCH_SIZE;
 }
