@@ -840,6 +840,29 @@ ggml_backend_dev_t ggml_backend_get_device(ggml_backend_t backend) {
 
 // backend copy
 
+void ggml_backend_tensor_copy_rows(const struct ggml_tensor * src, struct ggml_tensor * dst, int64_t n_rows) {
+    GGML_ASSERT(ggml_are_same_layout(src, dst) && "cannot copy tensors with different layouts");
+    if (src == dst || n_rows <= 0) {
+        return;
+    }
+    if (n_rows >= src->ne[1]) {
+        ggml_backend_tensor_copy(src, dst);
+        return;
+    }
+    if (ggml_backend_meta_copy_rows(src, dst, n_rows)) {
+        return;
+    }
+    if (src->ne[2] == 1 && src->ne[3] == 1) {
+        ggml_tensor tmp_src = *src;
+        ggml_tensor tmp_dst = *dst;
+        tmp_src.ne[1] = n_rows;
+        tmp_dst.ne[1] = n_rows;
+        ggml_backend_tensor_copy(&tmp_src, &tmp_dst);
+        return;
+    }
+    ggml_backend_tensor_copy(src, dst);
+}
+
 void ggml_backend_tensor_copy(const struct ggml_tensor * src, struct ggml_tensor * dst) {
     GGML_ASSERT(ggml_are_same_layout(src, dst) && "cannot copy tensors with different layouts");
 

@@ -1069,6 +1069,7 @@ struct llama_model {
 
     // physical layer of cache slot il
     virtual int layer_phys(int il) const { return il; }
+    virtual void copy_loop_pp_state(llama_memory_i * memory) const { GGML_UNUSED(memory); }
 
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }

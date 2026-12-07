@@ -2254,6 +2254,54 @@ static void ggml_backend_meta_buffer_reset(ggml_backend_buffer_t buffer) {
     }
 }
 
+static bool ggml_backend_meta_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
+    if (!src->buffer || !dst->buffer || !ggml_backend_buffer_is_meta(src->buffer) || !ggml_backend_buffer_is_meta(dst->buffer)) {
+        return false;
+    }
+    const size_t n_src = ((ggml_backend_meta_buffer_context *) src->buffer->context)->bufs.size();
+    const size_t n_dst = ((ggml_backend_meta_buffer_context *) dst->buffer->context)->bufs.size();
+    if (n_src != n_dst) {
+        return false;
+    }
+    for (size_t i = 0; i < n_src; ++i) {
+        ggml_tensor * simple_src = ggml_backend_meta_buffer_simple_tensor(src, i);
+        ggml_tensor * simple_dst = ggml_backend_meta_buffer_simple_tensor(dst, i);
+        if (!simple_src || !simple_dst || !ggml_are_same_layout(simple_src, simple_dst)) {
+            return false;
+        }
+        if (!ggml_backend_buffer_copy_tensor(simple_src, simple_dst)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ggml_backend_meta_copy_rows(const struct ggml_tensor * src, struct ggml_tensor * dst, int64_t n_rows) {
+    if (!src->buffer || !dst->buffer || !ggml_backend_buffer_is_meta(src->buffer) || !ggml_backend_buffer_is_meta(dst->buffer)) {
+        return false;
+    }
+    const size_t n_src = ((ggml_backend_meta_buffer_context *) src->buffer->context)->bufs.size();
+    const size_t n_dst = ((ggml_backend_meta_buffer_context *) dst->buffer->context)->bufs.size();
+    if (n_src != n_dst) {
+        return false;
+    }
+    for (size_t i = 0; i < n_src; ++i) {
+        ggml_tensor * simple_src = ggml_backend_meta_buffer_simple_tensor(src, i);
+        ggml_tensor * simple_dst = ggml_backend_meta_buffer_simple_tensor(dst, i);
+        if (!simple_src || !simple_dst || !ggml_are_same_layout(simple_src, simple_dst) ||
+                simple_src->ne[2] != 1 || simple_src->ne[3] != 1 || n_rows > simple_src->ne[1]) {
+            return false;
+        }
+        ggml_tensor tmp_src = *simple_src;
+        ggml_tensor tmp_dst = *simple_dst;
+        tmp_src.ne[1] = n_rows;
+        tmp_dst.ne[1] = n_rows;
+        ggml_backend_tensor_copy(&tmp_src, &tmp_dst);
+    }
+    return true;
+}
+
 static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
     /* .free_buffer     = */ ggml_backend_meta_buffer_free_buffer,
     /* .get_base        = */ ggml_backend_meta_buffer_get_base,
@@ -2263,7 +2311,7 @@ static const ggml_backend_buffer_i ggml_backend_meta_buffer_iface = {
     /* .get_tensor      = */ ggml_backend_meta_buffer_get_tensor,
     /* .set_tensor_2d   = */ nullptr,
     /* .get_tensor_2d   = */ nullptr,
-    /* .cpy_tensor      = */ nullptr,
+    /* .cpy_tensor      = */ ggml_backend_meta_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_meta_buffer_clear,
     /* .reset           = */ ggml_backend_meta_buffer_reset,
     /* .set_tensor_n    = */ NULL,

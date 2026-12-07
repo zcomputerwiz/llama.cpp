@@ -209,6 +209,13 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
     }
 }
 
+void llama_memory_hybrid_idx::copy_layer_state(int32_t src_il, int32_t dst_il) {
+    llama_memory_hybrid::copy_layer_state(src_il, dst_il);
+    if (mem_idx) {
+        mem_idx->copy_layer_state(src_il, dst_il);
+    }
+}
+
 void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
     llama_memory_hybrid::seq_keep(seq_id);
 

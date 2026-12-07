@@ -302,6 +302,18 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
     return true;
 }
 
+void llama_memory_recurrent::copy_layer_state(int32_t src_il, int32_t dst_il) {
+    if (src_il < 0 || dst_il < 0 || (size_t) src_il >= r_l.size() || (size_t) dst_il >= r_l.size()) {
+        return;
+    }
+    if (r_l[src_il] && r_l[dst_il]) {
+        ggml_backend_tensor_copy(r_l[src_il], r_l[dst_il]);
+    }
+    if (s_l[src_il] && s_l[dst_il]) {
+        ggml_backend_tensor_copy(s_l[src_il], s_l[dst_il]);
+    }
+}
+
 void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     if (seq_id_src == seq_id_dst) {
         return;

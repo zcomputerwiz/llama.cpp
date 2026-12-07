@@ -201,6 +201,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         loop_cd_omega = loop_info[3 + loop_passes - 2];
     }
     ml.get_key(LLM_KV_LOOP_CD_OMEGA, loop_cd_omega, false);
+    ml.get_key(LLM_KV_LOOP_NO_PP,    loop_no_pp,    false);
     if (loop_passes <= 1) {
         loop_passes = 1;
         return;
@@ -1857,53 +1858,56 @@ llama_model_qwen4exp::graph_loop::graph_loop(const llm_graph_params & params) : 
     for (int il = start; il < end; ++il) {
         res_hc = block(res_hc, il, il);
     }
-    ggml_tensor * s0     = res_hc;
-    ggml_tensor * s_prev = res_hc;
 
-    // workspace entry: anchor + gs*(s_hat - anchor) + gm*rms_match(delta, anchor)
-    ggml_tensor * na         = qwen4exp_loop_norm(ctx0, anchor, m.loop_norm_a);
-    ggml_tensor * rms_anchor = qwen4exp_loop_rms(ctx0, anchor);
-    for (int p = 1; p < (int) m.loop_passes; ++p) {
-        ggml_tensor * ns    = qwen4exp_loop_norm(ctx0, s_prev, m.loop_norm_s);
-        ggml_tensor * s_hat = qwen4exp_loop_rms_match_pre(ctx0, ns, rms_anchor);
-        ggml_tensor * cat   = ggml_concat(ctx0,
-                ggml_reshape_2d(ctx0, ns, n_embd*hc, n_tokens),
-                ggml_reshape_2d(ctx0, na, n_embd*hc, n_tokens), 0);
-        ggml_tensor * delta = qwen4exp_loop_lowrank(ctx0, m.loop_entry_a, m.loop_entry_b, cat, n_embd, hc, n_tokens);
-        delta = qwen4exp_loop_rms_match_pre(ctx0, delta, rms_anchor);
+    const bool skip_loop = m.loop_no_pp && n_tokens > 1 && n_outputs < n_tokens;
+    if (!skip_loop) {
+        ggml_tensor * s0     = res_hc;
+        ggml_tensor * s_prev = res_hc;
 
-        ggml_tensor * x = ggml_add(ctx0, anchor,
-                ggml_mul(ctx0, ggml_sub(ctx0, s_hat, anchor), qwen4exp_loop_pass(ctx0, m.loop_gs, p)));
-        x = ggml_add(ctx0, x, ggml_mul(ctx0, delta, qwen4exp_loop_pass(ctx0, m.loop_gm, p)));
-        cb(x, "loop_entry", p);
+        // workspace entry: anchor + gs*(s_hat - anchor) + gm*rms_match(delta, anchor)
+        ggml_tensor * na         = qwen4exp_loop_norm(ctx0, anchor, m.loop_norm_a);
+        ggml_tensor * rms_anchor = qwen4exp_loop_rms(ctx0, anchor);
+        for (int p = 1; p < (int) m.loop_passes; ++p) {
+            ggml_tensor * ns    = qwen4exp_loop_norm(ctx0, s_prev, m.loop_norm_s);
+            ggml_tensor * s_hat = qwen4exp_loop_rms_match_pre(ctx0, ns, rms_anchor);
+            ggml_tensor * cat   = ggml_concat(ctx0,
+                    ggml_reshape_2d(ctx0, ns, n_embd*hc, n_tokens),
+                    ggml_reshape_2d(ctx0, na, n_embd*hc, n_tokens), 0);
+            ggml_tensor * delta = qwen4exp_loop_lowrank(ctx0, m.loop_entry_a, m.loop_entry_b, cat, n_embd, hc, n_tokens);
+            delta = qwen4exp_loop_rms_match_pre(ctx0, delta, rms_anchor);
 
-        const int base = n_phys + (p - 1)*width;
-        const bool is_last_pass = (p == (int) m.loop_passes - 1);
-        for (int ip = start; ip < end; ++ip) {
-            for (const auto & mx : m.loop_mixers) {
-                if (mx.il != ip) {
-                    continue;
+            ggml_tensor * x = ggml_add(ctx0, anchor,
+                    ggml_mul(ctx0, ggml_sub(ctx0, s_hat, anchor), qwen4exp_loop_pass(ctx0, m.loop_gs, p)));
+            x = ggml_add(ctx0, x, ggml_mul(ctx0, delta, qwen4exp_loop_pass(ctx0, m.loop_gm, p)));
+            cb(x, "loop_entry", p);
+
+            const int base = n_phys + (p - 1)*width;
+            for (int ip = start; ip < end; ++ip) {
+                for (const auto & mx : m.loop_mixers) {
+                    if (mx.il != ip) {
+                        continue;
+                    }
+                    // cross-pass mixer: opd*x + gamma*rms_match(lowrank(norm(s_prev)), x)
+                    ggml_tensor * u = ggml_reshape_2d(ctx0, qwen4exp_loop_norm(ctx0, s_prev, mx.norm), n_embd*hc, n_tokens);
+                    ggml_tensor * d = qwen4exp_loop_lowrank(ctx0, mx.mix_a, mx.mix_b, u, n_embd, hc, n_tokens);
+                    d = qwen4exp_loop_rms_match(ctx0, d, x);
+                    x = ggml_add(ctx0,
+                            ggml_mul(ctx0, x, qwen4exp_loop_pass(ctx0, mx.opd, p)),
+                            ggml_mul(ctx0, d, qwen4exp_loop_pass(ctx0, mx.gamma, p)));
+                    cb(x, "loop_mix", ip);
                 }
-                // cross-pass mixer: opd*x + gamma*rms_match(lowrank(norm(s_prev)), x)
-                ggml_tensor * u = ggml_reshape_2d(ctx0, qwen4exp_loop_norm(ctx0, s_prev, mx.norm), n_embd*hc, n_tokens);
-                ggml_tensor * d = qwen4exp_loop_lowrank(ctx0, mx.mix_a, mx.mix_b, u, n_embd, hc, n_tokens);
-                d = qwen4exp_loop_rms_match(ctx0, d, x);
-                x = ggml_add(ctx0,
-                        ggml_mul(ctx0, x, qwen4exp_loop_pass(ctx0, mx.opd, p)),
-                        ggml_mul(ctx0, d, qwen4exp_loop_pass(ctx0, mx.gamma, p)));
-                cb(x, "loop_mix", ip);
+                x = block(x, base + (ip - start), -1);
             }
-            x = block(x, base + (ip - start), -1);
+            s_prev = x;
         }
-        s_prev = x;
-    }
-    res_hc = s_prev;
+        res_hc = s_prev;
 
-    // LoopCD-Hidden (per stream, from the first pass), off when omega is 0
-    if (m.loop_cd_omega != 0.0f) {
-        ggml_tensor * ext = ggml_add(ctx0, res_hc, ggml_scale(ctx0, ggml_sub(ctx0, res_hc, s0), m.loop_cd_omega));
-        res_hc = qwen4exp_loop_rms_match(ctx0, ext, res_hc);
-        cb(res_hc, "loop_cd", -1);
+        // LoopCD-Hidden (per stream, from the first pass), off when omega is 0
+        if (m.loop_cd_omega != 0.0f) {
+            ggml_tensor * ext = ggml_add(ctx0, res_hc, ggml_scale(ctx0, ggml_sub(ctx0, res_hc, s0), m.loop_cd_omega));
+            res_hc = qwen4exp_loop_rms_match(ctx0, ext, res_hc);
+            cb(res_hc, "loop_cd", -1);
+        }
     }
 
     // coda
@@ -1955,4 +1959,17 @@ llama_model_qwen4exp::graph_loop::graph_loop(const llm_graph_params & params) : 
     cur = build_lora_mm(model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+}
+
+void llama_model_qwen4exp::copy_loop_pp_state(llama_memory_i * memory) const {
+    if (!loop_no_pp || loop_passes <= 1 || !memory) {
+        return;
+    }
+    const uint32_t width = loop_end - loop_start;
+    for (uint32_t p = 1; p < loop_passes; ++p) {
+        const int32_t base = n_phys + (int32_t) (p - 1) * (int32_t) width;
+        for (uint32_t ip = loop_start; ip < loop_end; ++ip) {
+            memory->copy_layer_state((int32_t) ip, base + (int32_t) (ip - loop_start));
+        }
+    }
 }

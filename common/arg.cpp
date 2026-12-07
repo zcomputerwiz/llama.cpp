@@ -2977,6 +2977,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LOOP_CD"));
     add_opt(common_arg(
+        {"--no-loop-pp"},
+        "Qwen4 loop: run only a single pass during prompt processing while keeping looped generation",
+        [](common_params & params) {
+            string_parse_kv_override("qwen4exp.loop.no_pp=bool:true", params.kv_overrides);
+        }
+    ).set_env("LLAMA_ARG_NO_LOOP_PP"));
+    add_opt(common_arg(
         {"--op-offload"},
         {"--no-op-offload"},
         string_format("whether to offload host tensor operations to device (default: %s)", params.no_op_offload ? "false" : "true"),

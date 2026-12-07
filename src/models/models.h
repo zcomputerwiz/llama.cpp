@@ -3272,6 +3272,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         }
         return (int) loop_start + (il - n_phys) % (int) (loop_end - loop_start);
     }
+    void copy_loop_pp_state(llama_memory_i * memory) const override;
 
     struct loop_mixer {
         int il = -1;                  // physical layer the mixer runs before
@@ -3286,6 +3287,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     uint32_t loop_start    = 0;
     uint32_t loop_end      = 0;
     uint32_t loop_passes   = 1;
+    bool     loop_no_pp    = false;
     float    loop_cd_omega = 0.0f;
     ggml_tensor * loop_norm_s  = nullptr; // [n_embd, hc], already 1 + w
     ggml_tensor * loop_norm_a  = nullptr;

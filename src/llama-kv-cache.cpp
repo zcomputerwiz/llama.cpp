@@ -491,6 +491,30 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     return true;
 }
 
+void llama_kv_cache::copy_layer_state(int32_t src_il, int32_t dst_il) {
+    const auto it_src = map_layer_ids.find(src_il);
+    const auto it_dst = map_layer_ids.find(dst_il);
+    if (it_src == map_layer_ids.end() || it_dst == map_layer_ids.end()) {
+        return;
+    }
+    const auto & src_layer = layers[it_src->second];
+    const auto & dst_layer = layers[it_dst->second];
+    for (size_t s = 0; s < src_layer.k_stream.size(); ++s) {
+        const int64_t n_kv = std::min<int64_t>((int64_t) v_cells[s].used_max_p1(), (int64_t) get_size());
+        if (n_kv <= 0) {
+            continue;
+        }
+        ggml_backend_tensor_copy_rows(src_layer.k_stream[s], dst_layer.k_stream[s], n_kv);
+        if (src_layer.v_stream[s] && dst_layer.v_stream[s]) {
+            if (!v_trans) {
+                ggml_backend_tensor_copy_rows(src_layer.v_stream[s], dst_layer.v_stream[s], n_kv);
+            } else {
+                ggml_backend_tensor_copy(src_layer.v_stream[s], dst_layer.v_stream[s]);
+            }
+        }
+    }
+}
+
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {

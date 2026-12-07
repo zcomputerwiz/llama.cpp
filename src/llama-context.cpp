@@ -2066,6 +2066,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (ubatch.n_tokens > 1 && memory) {
+        uint32_t n_out = 0;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            n_out += ubatch.output[i] != 0 ? 1 : 0;
+        }
+        if (n_out > 0 && n_out < ubatch.n_tokens) {
+            model.copy_loop_pp_state(memory.get());
+        }
+    }
+
     ret = GGML_STATUS_SUCCESS;
 
     return res;
