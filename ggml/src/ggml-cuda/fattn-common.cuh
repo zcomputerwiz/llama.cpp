@@ -1053,8 +1053,10 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+size_t ggml_cuda_flash_attn_ext_compact_mask_scratch(int cc, int64_t n_kv, size_t n_lists);
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t * scratch,
+        int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
 template<int D, int ncols1, int ncols2, bool shared_scales = false> // D == head size
 __launch_bounds__(D, 1)
@@ -1426,8 +1428,12 @@ void launch_fattn(
 
         n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        const size_t n_indices = size_t(n_kv_max)*n_lists;
+        const size_t n_scratch = ggml_cuda_flash_attn_ext_compact_mask_scratch(ggml_cuda_info().devices[id].cc, mask->ne[0], n_lists);
+        KV_max.alloc(n_indices + n_lists + n_scratch);
+        int32_t * counts = KV_max.ptr + n_indices;
+        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, counts, n_scratch ? counts + n_lists : nullptr,
+            Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding

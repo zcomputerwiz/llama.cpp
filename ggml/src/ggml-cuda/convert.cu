@@ -322,9 +322,47 @@ static void dequantize_block_q4_0_f16_rows_cuda(const void * vx, half * y, const
     dequantize_block_q4_0_f16_rows<<<num_blocks, CUDA_DEQUANTIZE_BLOCK_SIZE, 0, stream>>>(vx, y, ne00, rows, n_rows);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void dequantize_q8_0_f16_selected_rows(const block_q8_0 * src, half2 * dst, int width,
+        const int32_t * rows, int64_t n_rows) {
+    const int64_t slot = int64_t(blockIdx.x)*8 + threadIdx.x/WARP_SIZE;
+    if (slot > n_rows) {
+        return;
+    }
+    const int64_t row = slot < n_rows ? rows[slot] : 0;
+    if (row < 0 || (row == 0 && slot < n_rows)) {
+        return;
+    }
+
+    const block_q8_0 * src_row = src + row*(width/QK8_0);
+    half2 * dst_row = dst + row*(width/2);
+    for (int pair = threadIdx.x % WARP_SIZE; pair < width/2; pair += WARP_SIZE) {
+        const block_q8_0 & block = src_row[pair/(QK8_0/2)];
+        const int q = 2*(pair % (QK8_0/2));
+        const half2 value = __hmul2(make_half2(block.qs[q], block.qs[q + 1]), __half2half2(block.d));
+        const uint32_t bits = uint32_t(__half_as_ushort(__low2half(value))) |
+                              (uint32_t(__half_as_ushort(__high2half(value))) << 16);
+        // Different lists can select the same cache row.
+        atomicExch(reinterpret_cast<uint32_t *>(dst_row + pair), bits);
+    }
+}
+#endif
+
 // for ne01 contiguous rows of ne00 elements, converts only the rows in rows[0..n_rows) and row 0
 static void dequantize_block_q8_0_f16_rows_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
         const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool selected_rows = [] {
+        const char * env = getenv("GGML_CUDA_FA_Q8_SELECTED_ROWS");
+        return env == nullptr || strcmp(env, "1") == 0;
+    }();
+    if (selected_rows && ne01 >= 32768 && n_rows < ne01/4 && ne00 <= 512 && ne00 % 64 == 0 &&
+            ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_AMPERE_GA10X) {
+        dequantize_q8_0_f16_selected_rows<<<(n_rows + 8)/8, 8*WARP_SIZE, 0, stream>>>(
+            static_cast<const block_q8_0 *>(vx), reinterpret_cast<half2 *>(y), ne00, rows, n_rows);
+        return;
+    }
+#endif
     const int64_t nparts     = (ne00 + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
     const int64_t nparts_all = (ne00*ne01 + CUDA_Q8_0_NE_ALIGN - 1) / CUDA_Q8_0_NE_ALIGN;
     // convert all of the data if that needs fewer blocks (not elements), so this never launches more blocks than the full conversion
