@@ -1347,16 +1347,22 @@ uint32_t llama_kv_cache::get_kv_bucket_size() const {
     if (other) {
         return other->get_kv_bucket_size();
     }
-    if (qwen4_kv_bucket == 256 || qwen4_kv_bucket == 512) {
-        return model.arch == LLM_ARCH_QWEN4EXP && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ? qwen4_kv_bucket : 256;
+    if (model.arch != LLM_ARCH_QWEN4EXP || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        return 256;
     }
-    static const bool use_legacy_bucket = [] {
+    if (qwen4_kv_bucket == 256 || qwen4_kv_bucket == 512 || qwen4_kv_bucket == 1024 || qwen4_kv_bucket == 2048) {
+        return qwen4_kv_bucket;
+    }
+    static const uint32_t default_bucket = []() -> uint32_t {
         const char * value = std::getenv("LLAMA_QWEN4_KV_BUCKET");
-        return value && std::strcmp(value, "256") == 0;
+        if (value) {
+            if (std::strcmp(value, "256") == 0)  { return 256; }
+            if (std::strcmp(value, "1024") == 0) { return 1024; }
+            if (std::strcmp(value, "2048") == 0) { return 2048; }
+        }
+        return 512;
     }();
-    const bool wide_bucket = model.arch == LLM_ARCH_QWEN4EXP &&
-                             model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && !use_legacy_bucket;
-    return wide_bucket ? 512 : 256;
+    return default_bucket;
 }
 
 uint32_t llama_kv_cache::pad_kv_extent(uint32_t used, uint32_t capacity) const {

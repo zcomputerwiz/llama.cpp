@@ -757,7 +757,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
     uint32_t pools = kpool_cur().n_pool_ub;
     const auto * idx = mem->get_mem_idx();
     const uint32_t pool_size = mem->get_kpool();
-    if (pool_size > 0 && idx->get_n_seq_max() == 1 && idx->get_kv_bucket_size() == 512) {
+    if (pool_size > 0 && idx->get_n_seq_max() == 1 && idx->get_kv_bucket_size() >= 512) {
         // Keep the indexer's shape stable until the KV extent grows.
         pools = std::max(pools, get_idx()->get_n_kv() / pool_size);
     }

@@ -28,6 +28,8 @@ class llama_io_write_i;
 struct llama_memory_i;
 struct llama_memory_context_i;
 
+enum class llama_loop_prefill_mode { legacy, full, prefix };
+
 // stores copy of the memory in device buffer. used for fast state save/load
 struct llama_memory_buffer {
     int n_tensors = 0;
@@ -167,7 +169,7 @@ struct llama_context {
                               bool   skip_loop_pp = false);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -340,6 +342,7 @@ private:
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
+    void finish_loop_pp_state();
     size_t state_read_data (llama_io_read_i  & io);
 
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
@@ -540,6 +543,7 @@ private:
     mutable int64_t t_compute_start_us = 0;
     mutable int64_t n_queued_tokens    = 0;
     bool sampling_pending = false;
+    int64_t loop_pp_pending_tokens = 0;
 
     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)
     mutable int32_t n_eval   = 0; // number of eval calls

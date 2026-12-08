@@ -2365,7 +2365,19 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp) {
+void llama_context::finish_loop_pp_state() {
+    if (loop_pp_pending_tokens == 0) {
+        return;
+    }
+    ggml_backend_sched_synchronize(active_sched());
+    const int64_t started = ggml_time_us();
+    model.copy_loop_pp_state(memory.get());
+    LLAMA_LOG_DEBUG("%s: seeded loop state from %" PRId64 " prompt tokens in %.2f ms\n", __func__,
+            loop_pp_pending_tokens, (ggml_time_us() - started)/1000.0);
+    loop_pp_pending_tokens = 0;
+}
+
+int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2499,17 +2511,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // handle any pending shifts/copies
     memory_update(false);
 
-    // The handoff copies whole recurrent buffers, so only use it for a fresh, single-sequence batch.
+    const bool prefix = loop_prefill == llama_loop_prefill_mode::prefix;
+    const bool legacy = loop_prefill == llama_loop_prefill_mode::legacy;
     bool allow_loop_pp_skip = model.supports_loop_pp_skip() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
-                              cparams.causal_attn && n_outputs_all < n_tokens_all;
+                              cparams.causal_attn && (legacy ? n_outputs_all < n_tokens_all : prefix && n_seq_max == 1 && n_outputs_all == 0);
     if (allow_loop_pp_skip) {
         const auto & batch = balloc->get_batch();
         for (uint32_t i = 0; i < n_tokens_all && allow_loop_pp_skip; ++i) {
             allow_loop_pp_skip = batch.n_seq_id[i] == 1 && batch.seq_id[i][0] == batch.seq_id[0][0];
         }
-        for (uint32_t seq_id = 0; seq_id < n_seq_max && allow_loop_pp_skip; ++seq_id) {
+        for (uint32_t seq_id = 0; legacy && seq_id < n_seq_max && allow_loop_pp_skip; ++seq_id) {
             allow_loop_pp_skip = memory->seq_pos_max(seq_id) < 0;
         }
+    }
+    if (!allow_loop_pp_skip) {
+        finish_loop_pp_state();
     }
 
     llama_memory_context_ptr mctx;
@@ -2615,15 +2631,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
-    bool loop_pp_state_pending = false;
-    auto finish_loop_pp = [&]() {
-        if (loop_pp_state_pending) {
-            ggml_backend_sched_synchronize(active_sched());
-            model.copy_loop_pp_state(memory.get());
-            loop_pp_state_pending = false;
-        }
-    };
-
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -2643,9 +2650,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
-        const bool skip_loop_pp = allow_loop_pp_skip && ubatch.n_tokens > 1 && n_outputs < (int32_t) ubatch.n_tokens;
+        const bool skip_loop_pp = allow_loop_pp_skip && (prefix || ubatch.n_tokens > 1) && n_outputs < (int32_t) ubatch.n_tokens;
         if (!skip_loop_pp) {
-            finish_loop_pp();
+            finish_loop_pp_state();
             allow_loop_pp_skip = false;
         }
 
@@ -2675,7 +2682,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 memory->seq_rm(s, pos_min[s], -1);
             }
 
-            finish_loop_pp();
+            finish_loop_pp_state();
             switch (status) {
                 case GGML_STATUS_ABORTED:      return  2;
                 case GGML_STATUS_ALLOC_FAILED: return -2;
@@ -2684,7 +2691,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
 
-        loop_pp_state_pending = skip_loop_pp;
+        if (skip_loop_pp) {
+            loop_pp_pending_tokens += ubatch.n_tokens;
+        }
 
         // plot the computation graph in dot format (for debugging purposes)
         //if (n_past%100 == 0) {
@@ -2825,7 +2834,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
 
-    finish_loop_pp();
+    if (!prefix) {
+        finish_loop_pp_state();
+    }
 
     if (layer_inp_dev && ev_layer_inp_written) {
         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
@@ -4140,6 +4151,7 @@ size_t llama_context::state_get_size() {
 }
 
 size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
+    finish_loop_pp_state();
     llama_io_write_host io(dst, size);
     try {
         return state_write_data(io);
@@ -4176,6 +4188,7 @@ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_fl
 }
 
 size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, size_t size, llama_state_seq_flags flags) {
+    finish_loop_pp_state();
     std::unique_ptr<llama_io_write_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         io = std::make_unique<llama_io_write_device>(dst, size, mem_storage[seq_id]);
@@ -4278,6 +4291,7 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
 }
 
 bool llama_context::state_save_file(const char * filepath, const llama_token * tokens, size_t n_token_count) {
+    finish_loop_pp_state();
     llama_file file(filepath, "wb");
 
     file.write_u32(LLAMA_SESSION_MAGIC);
@@ -4408,6 +4422,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
+        finish_loop_pp_state();
         memory->state_read(io);
     }
 
@@ -4424,6 +4439,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        finish_loop_pp_state();
         memory->state_read(io, seq_id, flags);
     }
 
@@ -5514,6 +5530,10 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
+}
+
+int32_t llama_decode_loop_prefill(llama_context * ctx, llama_batch_ext * batch, bool prefix) {
+    return ctx->decode(*batch, prefix ? llama_loop_prefill_mode::prefix : llama_loop_prefill_mode::full);
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {

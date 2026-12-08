@@ -603,6 +603,7 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    int32_t loop_prefill_tail = 0;
     bool meta_mtp_cache    = std::getenv("LLAMA_TEST_META_MTP_CACHE") != nullptr; // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts
     bool batch_candidates  = std::getenv("LLAMA_TEST_BATCH_CANDIDATES") != nullptr; // batch multi-row vocabulary-sharded backend sampling candidates
     bool qwen4_hc_mmq      = false; // use MMQ dispatch for Q8_0 Qwen4 hyper-connection up-projections on GA10x CUDA
@@ -614,7 +615,7 @@ struct common_params {
     std::optional<bool> cuda_meta_prep_stats;
     int32_t             cuda_moe_grouped_min     = -1; // -1 = env/default, 0 = off, 2..8
     int32_t             cuda_moe_grouped_glu_min = -1; // -1 = env/default, 0 = off, 2..8
-    uint32_t            qwen4_kv_bucket          = 0;  // 0 = env/default (512), 256 or 512
+    uint32_t            qwen4_kv_bucket          = 0;  // 0 = env/default (512), 256, 512, 1024 or 2048
     std::optional<bool> qwen4_kv_lookahead;
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix

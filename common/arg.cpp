@@ -2984,6 +2984,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_NO_LOOP_PP"));
     add_opt(common_arg(
+        {"--loop-prefill-tail"}, "N",
+        "Qwen4 loop: run one pass on the prefix of a fresh single-slot text prompt and all passes on its last N tokens",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--loop-prefill-tail must be positive");
+            }
+            params.loop_prefill_tail = value;
+            string_parse_kv_override("qwen4exp.loop.no_pp=bool:true", params.kv_overrides);
+        }
+    ).set_env("LLAMA_ARG_LOOP_PREFILL_TAIL").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
         {"--op-offload"},
         {"--no-op-offload"},
         string_format("whether to offload host tensor operations to device (default: %s)", params.no_op_offload ? "false" : "true"),
@@ -3085,10 +3096,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CUDA_MOE_GROUPED_GLU_MIN"));
     add_opt(common_arg(
         {"--qwen4-kv-bucket"}, "N",
-        "Qwen4 tensor-split KV extent bucket size (256 or 512, default: 512)",
+        "Qwen4 tensor-split KV extent bucket size (256, 512, 1024 or 2048, default 512)",
         [](common_params & params, int value) {
-            if (value != 256 && value != 512) {
-                throw std::invalid_argument("--qwen4-kv-bucket must be 256 or 512");
+            if (value != 256 && value != 512 && value != 1024 && value != 2048) {
+                throw std::invalid_argument("--qwen4-kv-bucket must be 256, 512, 1024 or 2048");
             }
             params.qwen4_kv_bucket = (uint32_t) value;
         }

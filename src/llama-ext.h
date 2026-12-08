@@ -12,6 +12,9 @@
 #include <string>
 #include <vector>
 
+// Decode one server prefill batch with an explicit Qwen4 loop depth.
+LLAMA_API int32_t llama_decode_loop_prefill(struct llama_context * ctx, struct llama_batch_ext * batch, bool prefix);
+
 //
 // llama architecture queries
 //

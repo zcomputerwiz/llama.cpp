@@ -167,6 +167,7 @@ struct server_batch {
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
     int32_t n_embd = 0;
+    bool loop_prefill_prefix = false;
 
     // track if given slot can be batched with slots already in the batch
     server_slot * slot_batched = nullptr;
@@ -212,6 +213,7 @@ struct server_batch {
         embd.clear();
         view.clear();
         slot_batched      = nullptr;
+        loop_prefill_prefix = false;
         alora_scale       = -1.0f;
         alora_disabled_id = 0;
     }
@@ -4381,7 +4383,14 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    const int32_t prompt_tokens = slot.task->n_tokens();
+                    const int32_t prefix_end = prompt_tokens - params_base.loop_prefill_tail;
+                    const bool loop_prefix = params_base.loop_prefill_tail > 0 && slots.size() == 1 &&
+                        batch.size() == 0 && slot.stats.n_prompt_cached == 0 && slot.prompt.n_tokens() < prefix_end &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->n_tokens_shared == 0 &&
+                        !input_tokens.has_mtmd && !slot.need_embd();
+                    const int32_t prompt_batch_end = loop_prefix ? prefix_end : prompt_tokens;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && !loop_prefix;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4454,7 +4463,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < prompt_batch_end && batch.size() < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4524,6 +4533,9 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+                    if (loop_prefix && n_tokens_cur > 0) {
+                        batch.loop_prefill_prefix = true;
+                    }
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
@@ -4684,7 +4696,11 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (params_base.loop_prefill_tail > 0) {
+                ret = llama_decode_loop_prefill(ctx_tgt, batch.view.get(), batch.loop_prefill_prefix);
+            } else {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }

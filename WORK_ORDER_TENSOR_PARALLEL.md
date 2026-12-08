@@ -1,8 +1,14 @@
 # Work Order: Tensor-Parallel (`-sm tensor`) Optimizations
 
-## 0. Current State & Handoff Summary (`2dd84fe3e` code baseline)
+## 0. Current State & Handoff Summary
 
-### Committed & Pushed Milestones (`origin/cuda-allreduce-p2p`)
+### Windows CUDA checkpoint on `origin/cuda-allreduce-p2p-loop`
+
+- Windows CUDA uses one event-ordered graph across both GPUs when peer capture is eligible. The segmented path covers bulk prefill and other ineligible graphs. CUDA draft handoffs wait on producer events on the consumer stream.
+- The long-context configuration uses tensor split and DFlash2 depth 7 with a 2,048-token full-depth prefill tail, a 2,048-token microbatch, and a 1,024-token KV bucket. The long-mask and selected Q8_0 V-row paths apply automatically on eligible GA10x workloads.
+- The latest checkpoint validated 122,083 prompt tokens and 8,192 generated tokens on two RTX 3090s. The per-segment Meta allocation change produced the same tokens and draft acceptance as the reference. See [Host dispatch at 122K context](#host-dispatch-at-122k-context) for the throughput, host CPU load, and the remaining graph cache finding.
+
+### Earlier Milestones on `origin/cuda-allreduce-p2p`
 - `01da0c16b`: WO-2 (`allreduce.cu` PTX `st.release.sys` / `ld.acquire.sys` + small-tensor register cache) + `topk_moe` bounds + DMTP draft `n_ubatch` cap.
 - `65a2c4b1f`: WO-3 (D2D `t1_hidden` handoff via `h_nextn_dev` + Meta `_simple` events).
 - `0c54ec626`: WO-5 (unified per-GPU CUDA graph capture across AllReduces).
@@ -12,7 +18,7 @@
 
 ### Calm-CPU Benchmarks (`CUDA_SCALE_LAUNCH_QUEUES=4x`, 2x RTX 3090)
 
-| Case | `8d56d7816` Initial | `72c959763` Pre-WO4 | `2dd84fe3e` Current (pushed) | Notes |
+| Case | `8d56d7816` Initial | `72c959763` Pre-WO4 | `2dd84fe3e` Baseline | Notes |
 | --- | --- | --- | --- | --- |
 | `nodraft` (`-sm tensor`, `-n 256`) | - | `91.14 t/s` (`2798.0 ms`) | **`92.91 / 94.77 t/s`** (`2744.6 / 2690.8 ms`) | `+2.0% to +4.0%`, `0/0` reallocs |
 | `tensor_n4_greedy` (`-n 512`, `acc=2.92`) | `100.24 t/s` | `122.13 t/s` (`dur(g)=968.8 ms`) | **`123.82 / 122.64 t/s`** (`dur(g)=954.4 / 967.1 ms`) | `acc=2.92`, `0/0` slot reallocs |
@@ -212,6 +218,136 @@ The verifier graph was captured 32 times, once at every padded KV length from 9,
 
 Before the pooled indexer was aligned to the KV bucket, the 512-token trial decoded at 126.20-126.48 tok/s versus 116.24 tok/s at 256, with different tokens and speculative acceptance. That intermediate trial still captured 33 large verifier graphs because the indexer changed shape independently. Parallel rank preparation reduced median wall time per large capture from 64.95 ms to 46.38 ms under approximately 68% host CPU load. The final aligned build and long comparison are under `%TEMP%\llama-ampere-buckets-20261207\final`. Full-model measurements of the aligned build and live priority verification were pending at this checkpoint.
 
+### Host dispatch at 122K context
+
+The late-decode trace used two RTX 3090s, 122,083 prompt tokens, 8,192 generated tokens, DFlash2 draft depth 7, 1,024-token KV buckets, a 2,048-token loop tail and microbatch, tiled sparse masks, and selected Q8 V rows. In 3.08 seconds of tracing, both GPUs had no recorded kernels or copies for 397 ms in gaps of at least 100 us. The next CUDA call had yet to start for 344 ms of that time. An annotated repeat placed the largest parts of that time in backend graph dispatch, context graph preparation, and graph input setup. The timings include any time the submitting thread spent blocked or descheduled.
+
+Each Meta subgraph now sizes its host graph and hash table for its own segment, rounded up in blocks of 32 nodes. It retains capacity when shapes alternate. The replay path continues to use the existing CUDA dependencies and tensor-view lifetimes. Check whether the frequent two- and four-segment captures come from alternating layouts sharing a cache entry before changing the CUDA graph cache.
+
+| Run order | Prefill tok/s | Decode tok/s | Prefill CPU | Decode CPU |
+|---|---:|---:|---:|---:|
+| Reference | 3078.51 | 111.76 | 38.5% | 34.7% |
+| Per-segment capacity | 3081.32 | 111.69 | 47.3% | 36.5% |
+| Reference | 3080.62 | 113.36 | 36.2% | 33.0% |
+| Per-segment capacity | 3133.17 | 112.78 | 32.7% | 30.8% |
+
+All four runs matched all 8,192 token IDs and accepted 6,582 of 11,258 drafts. The scheduler passed 456/456 tests in each of the event graph copy, event graph peer-read, segmented peer, and segmented host modes. The decode ranges overlap. Keep the metadata sizing change as an allocation improvement. Process-wide private memory varied across runs, so it does not isolate the change. Each run recorded 189 synchronous four-segment and 33 synchronous two-segment event graph captures. Raw results and CPU samples are under `%TEMP%\llama-event-graph-20261207\host-gap\meta-capacity`.
+
+A 2,048-output-token diagnostic with the same prompt, `GGML_CUDA_GRAPH_DEBUG=1` and verbosity 5 recorded 150 four-segment captures across nine shape keys. One key alone accounted for 120 captures and 119 warmup resets. The reset occurs when captured node properties change under the same shape key. Measure which properties change and whether the same sets recur before adding graph cache entries. The debug log is in `%TEMP%\llama-event-graph-20261207\host-gap\meta-debug`.
+
+### Windows prefill hang and scheduling plan
+
+On `bba8972f3`, a long Qwen4 prefill stopped logging progress at 73,426 tokens. Repeated non-invasive CPU stacks showed the server in `cuGraphLaunch` -> `cuGraphUpload` during the first rank's submission. GPU 0 stayed near 125 W and reported 100% core utilization with no VRAM activity. GPU 1 was idle. The captured peer-polling kernel is consistent with this failure. Its execution was not directly captured. The current workaround is `GGML_CUDA_META_GRAPH=0`.
+
+1. **Use CUDA dependencies for peer synchronization.** First verify that this Windows CUDA driver can capture compute on both devices, asynchronous peer copies and cross-device events in one host-launched graph. Model each collective as local preparation, peer transfer, and local reduction. Both outgoing transfers must finish before either rank overwrites an input that was sent. The next transfer must wait for the previous consumer of its scratch buffer. Capture and submit both ranks as one dependency graph if the probe works. Keep the existing segmented path as the fallback. Preserve wire precision and tensor placement.
+2. **Cover the segmented path.** Windows segmented prefill should use the existing event-ordered copy-engine path rather than launching small standalone peer-polling collectives. Keep graph segments for the local operations. Verify asynchronous staging reuse and measure the kernel and submission overhead before choosing it for small decode collectives. Use host staging if direct P2P is unavailable.
+3. **Measure the other host waits.** The target-to-draft hidden-state handoff currently synchronizes a producer event on the host. Test a CUDA stream wait at the copy consumer when the producer and consumer devices support it. Preserve other backends and the buffer reuse fence. Keep the server's output-ready wait until the host sampler and metrics can consume the correct completed batch. Compare fixed-input verifier time, CPU wait time and exact output before and after each change.
+4. **Use duplicate work where it removes a measured dependency.** Local rounding or small shared computations can be cheaper than an extra transfer or synchronization. Keep tensor-parallel partial sums on both ranks until the collective combines them. Use a timeline to select other candidates.
+5. **Validate on both 3090s.** Test repeated replay, a deliberately delayed rank, shape changes and mixed reduction sizes. Then run the looped DFlash2 setup with a prefill long enough to cross the observed stall points and capture a late-decode window. Record CPU load, output and acceptance, prompt and decode throughput, and peak VRAM. Build and test separately from the active Unsloth server.
+
+Candidate implementation and validation:
+
+- Windows NVIDIA CUDA captures both ranks in one host-launched graph. Each copy waits until the peer has consumed its previous staging data. Each in-place reduction waits for the incoming copy and follows the outgoing copy on its own stream. Boundary events carry work queued on either rank into and out of the graph. The runtime routes the device-to-device copy between peer-accessible pointers. The driver accepts this form during capture and rejected `cudaMemcpyPeerAsync` in the standalone probe.
+- The graph uses 8 MiB of dedicated scratch per GPU and supports up to 4 MiB per wire transfer. The existing copy threshold (1 MiB by default) selects segmented execution for bulk prefill. The first long trial captured bulk prefill shapes and lost prompt throughput, so keep unified capture for the smaller, repeatedly replayed graphs. Windows uses event-ordered segmented AllReduce when the graph is disabled or ineligible. Without direct P2P, the segmented path stages through host memory. Windows event capture uses one capture origin and supports deferred instantiation. The legacy parallel capture and fused AllReduce writeback apply to the previous graph path.
+- Test direct peer reads for small BF16 reductions with `GGML_CUDA_AR_GRAPH_PEER_READ_BYTES=65536`. The existing conversion writes a stable outbound buffer. The peer add reads it after the ready event and signals when its reads finish. For small tensors this can remove a copy-engine dispatch and the incoming staging write. Keep bulk transfers on the copy engine and compare the two forms on the same graph before choosing a default.
+- When peer reads are disabled, let BF16 conversion overlap the peer's previous local sum. The event only needs to guard the subsequent write to the peer's incoming buffer. With peer reads enabled, wait before writing the outbound buffer that the peer can still be reading.
+- For segmented two-rank Windows P2P, enqueue small and medium peer copies directly on the producer streams. The copy still uses the DMA engine. This removes the compute-to-copy stream handoff and the redundant wait for the local copy. Preserve the peer's staging-reuse and receive events. Keep the dedicated copy streams for large transfers and host staging.
+- The MTP hidden-state and DFlash layer-feature handoffs enqueue producer-event waits on the CUDA consumer backend. They retain the producer's buffer-reuse fence. The server still waits for the current output batch before host sampling and accounting. The remaining loop-state sync is followed by synchronous cache copies and is limited to the initial skipped loop prefill. Profile that boundary separately before moving the copies into the graph.
+- The standalone probe passed 64 dual-GPU graph replays with exact results, including a delayed rank. The initial backend run passed 456/456 tests, including deferred capture, shape changes, residual and hyperconnection cases. The full-model harness uses the same target, loop, and DFlash weights as the active configuration, 512-token microbatches, a 256,000-token context, a 122,020-token coding prompt and 8,192 generated tokens. It samples total host CPU every 0.5 seconds.
+- The first full-model trial compared the deployed `bba8972f3` executable with unified graphs disabled to the initial event graph, before the handoff and segmented-copy changes. Both completed and generated exactly the same 8,192 tokens, with 5,985 of 8,822 draft tokens accepted. Results are single runs under variable CPU load.
+
+| Full-model run | Prefill tok/s | Decode tok/s | Prefill CPU | Decode CPU |
+|---|---:|---:|---:|---:|
+| `bba8972f3`, segmented workaround | 1389.13 | 60.74 | 80.6% | 79.1% |
+| Initial event graph, including bulk prefill | 1197.72 | 68.04 | 77.7% | 68.7% |
+| Event graph for small reductions, improved segmented prefill and CUDA draft handoffs | 1557.83 | 70.71 | 29.0% | 74.7% |
+
+The final CUDA candidate repeated the exact baseline tokens and draft acceptance. Prefill ran under much lower CPU load, so the throughput difference does not isolate the backend changes. The scheduler suite passed 456/456 tests per mode with the graph copy, graph peer read, segmented P2P, and segmented pinned-host options. It also checked queued replays with distinct inputs and outputs.
+
+- The verbose 9,427-token probe confirmed capture on both ranks with up to 118 segments. Joining deferred preparation took 6–10 us in that probe and up to 44 ms in the long CUDA candidate. The long candidate spent 0.40 s in those joins. Replaying a segmented batch while instantiation finishes is a possible way to reduce the longest gaps. The BF16 microbenchmark checked exact results on both ranks for 16, 64 and 256 KiB reductions. Direct reads had mixed timing at 16 KiB and lost both 64 KiB trials during high CPU load. Leave the peer-read threshold at zero by default.
+- If graph-cache eviction appears in longer traces, consider tracking retired scheduler storage with completion events. Reusing the cache slot currently synchronizes the scheduler before resetting its graph and buffers.
+
+### Qwen4 looped prefill plan
+
+- The existing `--no-loop-pp` path requires all sequence caches to be empty at the start of a `llama_decode` call. It runs one pass on eligible microbatches within that call and then seeds the later loop slots. On a long server prompt, the next logical batch sees a populated cache and runs the full depth. A shorter first batch from a prompt checkpoint can reduce the skipped part further. A short prompt's final output can share a skipped microbatch under this legacy policy.
+- Test an explicit full-depth tail for fresh single-slot text prompts. Run pass zero on the prefix, seed the later loops once at the boundary, and run all passes on the tail and in generation. Keep the independent KV, sparse indexer, and recurrent state slots. Pass zero's prefix cache and recurrent state are approximations for the later loops. The tail updates the recurrent state and fills deeper KV rows for its own tokens. Exported checkpoints must have complete state.
+- Put the boundary at a real server batch split so the prompt output token always runs at full depth. Keep the experiment opt-in and preserve existing prompt behavior without the new option. Start with 512 and 2048 full-depth tail tokens. Compare against full depth and the existing first-batch mode with the same long coding prompt and generation, CPU sampling, and a retrieval check that needs information from the skipped prefix. Also try 1024- and 2048-token microbatches with full-depth prefill to see whether fewer launches can recover throughput while preserving the loop schedule.
+- LoopDuet supports separating prefill and decode depth, and LoopCache illustrates why loop-specific KV matters. Their schedules are architecture-specific. This Qwen4 model also has recurrent memory and sparse indexer state, so test the approximate prefix against its own full-depth output before changing its default. [LoopDuet](https://arxiv.org/abs/2611.07211) [LoopCache](https://arxiv.org/abs/2611.24301)
+
+`llama-server --loop-prefill-tail N` implements the experiment. It gives output-bearing batches and prompts of at most N tokens full depth. It uses the prefix mode only for fresh text completion in a single-slot server. The server uses full depth when it reuses a cached prompt, handles a shared prompt, or processes embeddings or multimodal input. Normal full-depth processing and state export settle any pending loop state before it can be consumed.
+
+Two-pass loop and DFlash2 runs with a 122,083-token prompt and 8,192 generated tokens used the same model, seed and CUDA candidate.
+
+| Prefill policy | Microbatch | Prefill tok/s | Decode tok/s | Prefill CPU | Decode CPU |
+|---|---:|---:|---:|---:|---:|
+| Full depth | 512 | 1536.8 | 79.6 | 30.7% | 21.6% |
+| Legacy first-batch skip | 512 | 1550.4 | 72.7 | 30.3% | 22.8% |
+| Full-depth 512-token tail | 512 | 2082.9 | 72.8 | 34.8% | 20.6% |
+| Full-depth 2048-token tail | 512 | 2105.9 | 86.8 | 28.9% | 22.0% |
+| Full depth | 1024 | 2026.1 | 73.6 | 23.5% | 19.5% |
+| Full depth | 2048 | 2412.9 | 74.1 | 23.7% | 26.7% |
+| Full depth, final build repeat | 2048 | 2354.9 | 74.7 | 43.5% | 18.9% |
+
+All seven runs recovered the three labels placed across the prompt. The two tail sizes and both larger microbatches returned all 128 short-prompt tokens identically to the full-depth 512-microbatch reference. The long output differed by policy and microbatch size, and both full-depth 2048-microbatch runs matched all 8,192 tokens and accepted 5,896 of 9,173 drafts. The 2048-token tail accepted 78.7% of drafts versus 70.0% at full depth with a 512-token microbatch. The ring-buffer answers had compile errors across configurations, so syntax checks on that task alone cannot establish coding quality. Dedicated GPU memory was about 18,714 MiB and 17,439 MiB in one sample with a 1024-token microbatch, and 19,402 MiB and 18,466 MiB in one sample with a 2048-token microbatch. Run logs and raw results are in `%TEMP%\llama-event-graph-20261207`.
+
+In a separate digest task, the prompt spread three algorithm rules across 24k tokens. Full depth and both tail sizes retrieved the rules and generated functions that passed all 12 compiled test vectors. A three-pass smoke test with a 512-token tail seeded both later loops once from 8,976 prompt tokens in 6.69 ms, then recovered all three labels and generated 256 tokens. A two-pass cache-reuse smoke test seeded those 8,976 tokens in 3.39 ms. The follow-up restored the checkpoint at position 8,975, reported 8,976 cached tokens, and evaluated the changed suffix at full depth. Seed timings measure the cache copy after the scheduler drained.
+
+For this two-3090 setup, full-depth prefill with `-b 2048 -ub 2048` gave the fastest prompt processing while evaluating every prompt position at the requested loop depth. The warm-tail option remains available for experiments at smaller microbatch sizes.
+
+### Long-context performance follow-up
+
+The fastest recorded whole request for the 122,083-token prompt and 8,192-token generation was 152.4 s with a 2,048-token full-depth tail, a 512-token microbatch and DFlash2 depth four. The full-depth 2,048 microbatch remained the faster exact-depth prefill. The one-pass layer-split control processed the prompt at 5,067 tok/s but took 310.8 s end to end without a drafter. Older 126 tok/s results used a 9,427-token prompt and are a separate context-length regime.
+
+Nsight Systems node traces of the long-request winner captured the same output tokens and acceptance count. In the prefill window, this process had CUDA work on either GPU for 64.9% of the measured span. With host CPU at 100% for prefill, the longest gaps (38–47 ms) had almost no recorded CUDA API activity. Use an unprofiled larger-microbatch comparison before assigning those gaps to any one CPU function. In the late-decode window, coverage across either GPU was 68.8%. The two largest common gaps were around graph rebuilds and preparation. Peer copies counted for 64 ms of aggregate transfer time in the 3.09 s window, while the single-block sparse-mask compaction took 541 ms across both GPUs.
+
+Test a parallel, ordered compaction for long masks and only a few query lists on GA10x. Count selected positions in each 4,096-position chunk, then scatter using the preceding chunk counts. Preserve ascending KV indices, the union across queries, truncation, and -1 padding. Keep the existing path for larger query grids and other devices. Compare against the original kernel on both 3090s and validate the full-model output before judging any end-to-end speedup.
+
+| Warm-tail configuration | Prefill tok/s | Decode tok/s | Wall time | CPU prefill / decode |
+|---|---:|---:|---:|---:|
+| Microbatch 512, DFlash2 depth 4 | 2105.9 | 86.8 | 152.4 s | 28.9% / 22.0% |
+| Microbatch 2048, DFlash2 depth 4 | 3114.0 | 74.0 | 149.9 s | 31.7% / 28.6% |
+| Microbatch 2048, DFlash2 depth 7 | 3062.2 | 98.0 | 123.5 s | 34.6% / 43.0% |
+
+The new configuration winner is a 2,048-token full-depth tail with `-b 2048 -ub 2048 --spec-draft-n-max 7` on this workload. All three runs recovered the three labels. Token streams and acceptance differed, so the 123.5 s measurement compares configurations on the same input rather than identical verifier work. The compaction code matched the original index arrays and counts on both GPUs with empty, sparse and dense masks, one- and eight-query groups, non-divisible lengths, and a truncated output capacity. At 127,488 positions and five queries sharing one group, it took 23 us compared with 322–363 us for the original in the replay probe.
+
+The depth-seven Nsight repeat produced the same 8,192 tokens and 6,584 accepted drafts as its unprofiled run. Its prefill trace had work on one or both GPUs for 75.9% of the measured span. In late decode, the combined timeline had traced CUDA kernels or copies for 53.6% at elevated CPU load while CUDA code was also compiling. Quantized matmul led summed kernel time (778 ms), followed by sparse-mask compaction (285 ms). Peer transfers accounted for 52 ms across both GPUs during that 3.13 s window. A 69 ms common gap overlapped graph instantiation and destruction. Several other large gaps had little CUDA API activity. Profile records are in `%TEMP%\llama-event-graph-20261207\profile-d7`. These trace percentages describe this process's recorded CUDA work.
+
+The tiled scan is enabled on GA10x when the sparse mask has at least 32,768 positions and the batch builds at most 16 sparse lists. Set `GGML_CUDA_FA_LONG_MASK_TILES=0` for the original scan. The same-build A/B/A held the depth-seven configuration and workload fixed.
+
+| Sparse-mask scan | Prefill tok/s | Decode tok/s | Wall time | CPU prefill / decode |
+|---|---:|---:|---:|---:|
+| Tiled | 3181.3 | 113.21 | 110.77 s | 21.3% / 18.5% |
+| Original | 3184.5 | 106.81 | 115.08 s | 20.2% / 16.1% |
+| Tiled repeat | 3175.1 | 113.20 | 110.84 s | 23.9% / 18.1% |
+
+All three runs matched the 8,192 generated tokens and 6,584 of 11,244 accepted drafts. The tiled path improved decode by 6.0% and shortened the request by about 4.3 s. The rebuilt server and scheduler suite passed, including 456/456 tests in each of the four graph and fallback modes. Raw A/B results are in `%TEMP%\llama-event-graph-20261207\mask-ab`.
+
+The post-change depth-seven Nsight trace confirmed the model used the tiled kernels. For the eight-query group, count and scatter had medians of 11.0 us and 12.5 us, versus 219.3 us for the original scan in the previous depth-seven trace. In the 3.06 s post-change decode window, quantized matmul was the largest aggregate kernel cost (1,072 ms across both ranks), followed by floating-point matmul (192 ms) and Q8_0-to-F16 conversion (181 ms). A 25 ms common gap overlapped graph instantiation and destruction. Additional common gaps of 21–41 ms included graph capture or little CUDA API activity. Next, identify which verifier graph shapes churn and test a larger KV bucket separately from any MoE kernel changes. The attention follow-up is to check why the V conversion takes its full-cache path and measure a strided selected-row conversion before considering fusion. Post-change traces are in `%TEMP%\llama-event-graph-20261207\profile-d7-tiled`. The model output and acceptance matched the unprofiled A/B.
+
+### Wider KV buckets and selected Q8_0 V rows
+
+Compare 512-, 1,024-, and 2,048-token buckets with the same depth-seven request and tiled sparse mask scan. Record decode time, graph preparation, label retrieval, token hashes, acceptance, and CPU load. Keep 512 as the default while testing.
+
+The Q8_0 selected-row dispatcher can choose the full-cache converter even for a contiguous cache. It compares one block per selected row against a dense kernel that packs several rows into one block. Test a converter that gives each warp one row and groups eight warps in a block. Use the existing dense path for short contexts and wide or dense row lists. Keep the half-precision multiplication and the row-zero padding value. Use atomic 32-bit stores so repeated row indices from overlapping lists are safe. Validate exact FP16 output, then benchmark separately from the bucket experiments.
+
+The first wider-bucket trial produced 37 large decode captures at both 1,024 and 2,048, compared with 19 at 512. The pooled indexer's shape padding explicitly checked for a 512-token bucket. Allow the same single-sequence padding for the wider buckets and rerun before evaluating the trade-off.
+
+After indexer alignment, the bucket comparison with selected V rows disabled was:
+
+| KV bucket | Decode tok/s | Total wall time | Large captures | Deferred prepare wait | Decode CPU |
+|---|---:|---:|---:|---:|---:|
+| 512 | 114.05 | 109.85 s | 19 | 219 ms | 15.6% |
+| 1024 | 115.27 | 108.90 s | 11 | 88 ms | 18.3% |
+| 2048 | 103.69 | 116.43 s | 7 | 46 ms | 17.7% |
+
+The 1,024-token bucket preserved the generated tokens with a small change in draft acceptance. The 2,048-token run changed the token stream and accepted fewer drafts. All three recovered every planted label. Larger buckets stay opt-in.
+
+The isolated Q8_0 converter matched dense conversion bit-for-bit on both GPUs, including widths 64, 256, and 512, empty and padded lists, duplicates, and row zero. With 127,488 cache rows of width 256, the dense kernel took about 106 us. The selected-row kernel took 6.1 us with 2,500 live list entries and 27–28 us with 16,000 live entries. At bucket 512, the same-build full-model test with selected rows on reached 117.86 decode tok/s versus 114.05 off, with identical 8,192 output tokens and matching 6,584 of 11,244 accepted drafts. The optimized path is enabled on GA10x for eligible long contiguous row lists and can be disabled with `GGML_CUDA_FA_Q8_SELECTED_ROWS=0`.
+
+The rebuild with selected rows enabled by default reached 115.75 tok/s with bucket 512 at 19.2% mean decode CPU. Combining the default selected-row path with `--qwen4-kv-bucket 1024` reached 3,197.3 prefill tok/s, 118.74 decode tok/s, and 107.22 s total at 25.2% prefill and 19.8% decode CPU. The combined run matched all 8,192 tokens and the 1,024-bucket acceptance count of 6,582 out of 11,258. It recorded 11 large decode captures and 86 ms total waiting for deferred preparation. The backend scheduler passed 456/456 in each of the four graph and fallback modes. Raw runs and the isolated converter probe are in `%TEMP%\llama-event-graph-20261207\bucket-v`.
+
+The combined Nsight repeat at 1,024 matched the tokens and acceptance. The prior 3.06 s decode trace contained 1,706 dense Q8_0-to-F16 launches at a 106.3 us median and 181.3 ms summed across GPUs. The new 3.08 s decode trace contained 1,732 selected-row launches at an 11.97 us median and 20.9 ms summed across GPUs. It recorded zero launches of the previous dense Q8_0 conversion kernel. Quantized matmul remained the leading GPU cost. A 23.7 ms common gap still overlapped graph instantiation and destruction. The new profile is in `%TEMP%\llama-event-graph-20261207\profile-bucket-v`.
+
 ### Potential Next Optimizations
 1. **Profile captured BF16 AllReduce**: measure its cost per verifier step with fixed input and one-second host CPU samples. If revisiting candidate batching, compare per-row IDs and scores on identical logits before rerunning generation throughput.
 2. **Verify the performance of the MTP cache with graph-owned Meta views**: track draft-round latency and scheduler reallocations independently of output and acceptance changes. The cache remains experimental.
@@ -223,9 +359,8 @@ Before the pooled indexer was aligned to the KV bucket, the 512-token trial deco
 ## 1. Repository, Branch, and Workspace Rules
 
 - **Workspace**: `d:\DeepThought\Projects\llama.cpp`
-- **Target Branch**: `cuda-allreduce-p2p` on the `zcomputerwiz/llama.cpp` fork.
-- **Base Commit (`2dd84fe3e`)**:
-  All validated DFlash / DMTP / Meta backend / WO-2 / WO-3 / WO-4 / WO-5 optimizations are committed at `2dd84fe3e` on `cuda-allreduce-p2p`. Branch from or work directly on top of `2dd84fe3e` and preserve those changes.
+- **Target branch** `cuda-allreduce-p2p-loop` on the `zcomputerwiz/llama.cpp` fork.
+- **Earlier baseline** `2dd84fe3e` on `cuda-allreduce-p2p` contains the original DFlash, DMTP, and Meta work orders.
 - **Repository Rules (`AGENTS.md`)**:
   - Ask the user for confirmation before `git commit`, `git push`, or PR/issue creation.
   - Keep code and comments strictly ASCII (no unicode dashes or arrows; use `-`, `->`, `...`).
