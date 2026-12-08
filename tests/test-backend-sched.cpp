@@ -1201,6 +1201,37 @@ static test_result test_meta_allreduce_replay(
         }
     }
 
+    // Queue input and output copies around several replays on both Meta streams.
+    if (auto * host_buft = ggml_backend_dev_host_buffer_type(devices[0])) {
+        constexpr int queued = 6;
+        const size_t in_count = in_data.size();
+        const size_t out_count = out_data.size();
+        ggml_backend_buffer_ptr host(ggml_backend_buft_alloc_buffer(host_buft, queued*(in_count + out_count)*sizeof(float)));
+        if (!host) {
+            return fail("failed to allocate replay transfer buffer");
+        }
+        auto * inputs = static_cast<float *>(ggml_backend_buffer_get_base(host.get()));
+        auto * outputs = inputs + queued*in_count;
+        for (int step = 0; step < queued; ++step) {
+            float * input = inputs + step*in_count;
+            std::fill_n(input, in_count, (float) (step + 1));
+            ggml_backend_tensor_set_async(meta.get(), x, input, 0, ggml_nbytes(x));
+            if (ggml_backend_sched_graph_compute_async(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+                ggml_backend_sched_synchronize(sched.get());
+                return fail("queued compute failed at step %d", step);
+            }
+            ggml_backend_tensor_get_async(meta.get(), cur, outputs + step*out_count, 0, ggml_nbytes(cur));
+        }
+        ggml_backend_sched_synchronize(sched.get());
+        for (int step = 0; step < queued; ++step) {
+            const float expected = (float) (step + 1)*scale + (post == meta_post::hc ? 0.5f : 0.0f);
+            for (size_t k = 0; k < out_count; ++k) {
+                if (outputs[step*out_count + k] != expected) {
+                    return fail("queued step %d out[%zu] = %f, expected %f", step, k, outputs[step*out_count + k], expected);
+                }
+            }
+        }
+    }
     return TEST_OK;
 }
 

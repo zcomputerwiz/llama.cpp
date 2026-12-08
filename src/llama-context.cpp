@@ -1557,6 +1557,27 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
     return nullptr;
 }
 
+static void wait_for_shared_tensor(ggml_backend_event_t event, ggml_backend_t consumer, bool meta_simple) {
+    if (consumer) {
+        const auto dev = ggml_backend_get_device(consumer);
+        const auto reg = ggml_backend_dev_backend_reg(dev);
+        if (reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
+            if (!meta_simple) {
+                ggml_backend_event_wait(consumer, event);
+                return;
+            }
+            if (ggml_backend_meta_event_wait_simple(event, consumer)) {
+                return;
+            }
+        }
+        // Long producer batches can exceed the Metal command buffer timeout with a queue wait.
+        if (meta_simple && ggml_backend_meta_event_synchronize_simple(event, dev)) {
+            return;
+        }
+    }
+    ggml_backend_event_synchronize(event);
+}
+
 void llama_context::layer_inp_dev_alloc() {
     synchronize();
 
@@ -2562,11 +2583,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         inject_meta_simple = resolved_dev != nullptr && resolved_dev != inject_src->layer_inp_dev_dev;
         inject_backend = inject_src->ev_layer_inp_written && resolved_dev ? backend_from_dev(resolved_dev) : nullptr;
         if (inject_backend) {
-            // wait on the host: a device-side wait would stall our queue for the whole target batch,
-            // which trips the Metal command buffer timeout on long prompts
-            if (!inject_meta_simple || !ggml_backend_meta_event_synchronize_simple(inject_src->ev_layer_inp_written.get(), resolved_dev)) {
-                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
-            }
+            wait_for_shared_tensor(inject_src->ev_layer_inp_written.get(), inject_backend, inject_meta_simple);
         } else {
             inject_src->synchronize();
         }
@@ -2588,9 +2605,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         state_meta_simple = resolved_dev != nullptr && resolved_dev != state_src->h_nextn_dev_dev;
         state_backend = resolved_dev ? backend_from_dev(resolved_dev) : nullptr;
         if (state_src->ev_h_nextn_written_recorded) {
-            if (!state_meta_simple || !ggml_backend_meta_event_synchronize_simple(state_src->ev_h_nextn_written.get(), resolved_dev)) {
-                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
-            }
+            wait_for_shared_tensor(state_src->ev_h_nextn_written.get(), state_backend, state_meta_simple);
         } else {
             state_src->synchronize();
         }

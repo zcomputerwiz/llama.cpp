@@ -473,6 +473,7 @@ extern "C" {
     // record or synchronize the sub-event of a meta event for a single simple backend/device
     GGML_API bool ggml_backend_meta_event_record_simple     (ggml_backend_event_t event, ggml_backend_t simple_backend);
     GGML_API bool ggml_backend_meta_event_synchronize_simple(ggml_backend_event_t event, ggml_backend_dev_t simple_dev);
+    GGML_API bool ggml_backend_meta_event_wait_simple(ggml_backend_event_t event, ggml_backend_t simple_backend);
 
     //
     // Utils

@@ -2449,8 +2449,8 @@ struct ggml_backend_meta_context {
     size_t                      n_reduce_steps;
     int                         max_nnodes    = 0;
     size_t                      max_tmp_size  = 0;
-    size_t                      max_subgraphs = 0;
     size_t                      n_subgraphs   = 0;
+    std::vector<size_t>         subgraph_capacities;
     uint64_t                    uid           = 0;
 
     void *                               comm_ctx           = nullptr;
@@ -2642,7 +2642,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
 
-    bool max_nnodes_raised = false;
     if (cgraph->n_nodes > backend_ctx->max_nnodes) {
         for (size_t j = 0; j < n_backends; j++) {
             auto & bcj = backend_ctx->backend_configs[j];
@@ -2650,7 +2649,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             bcj.cgraphs.resize(cgraph->n_nodes);
         }
         backend_ctx->max_nnodes = cgraph->n_nodes;
-        max_nnodes_raised = true;
         assert(needs_rebuild);
     }
 
@@ -2917,13 +2915,32 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             backend_ctx->max_tmp_size = max_tmp_size;
         }
 
-        if (max_nnodes_raised || n_subgraphs > backend_ctx->max_subgraphs) {
-            backend_ctx->max_subgraphs = std::max(backend_ctx->max_subgraphs, n_subgraphs);
+        auto & capacities = backend_ctx->subgraph_capacities;
+        bool grow_graphs = n_subgraphs > capacities.size();
+        if (grow_graphs) {
+            capacities.resize(n_subgraphs);
+        }
+        const auto & cgraphs = backend_ctx->backend_configs[0].cgraphs;
+        for (size_t i = 0; i < n_subgraphs; i++) {
+            const size_t stop = i + 1 < n_subgraphs ? cgraphs[i + 1].offset : cgraph->n_nodes;
+            const size_t count = stop - cgraphs[i].offset;
+            if (count > capacities[i]) {
+                capacities[i] = GGML_PAD(count, 32);
+                grow_graphs = true;
+            }
+        }
+
+        // Size each graph and its hash table for the nodes in that subgraph.
+        if (grow_graphs) {
+            const size_t max_subgraphs = capacities.size();
             const size_t n_nodes_per_device = 3 * backend_ctx->n_reduce_steps; // tmp + ADD (+zeroing) graph per step and device
             const size_t n_cgraphs_per_device = 2 * backend_ctx->n_reduce_steps; // ADD ( + zeroing) graph per step and device
-            const size_t mem_per_device_graphs_main = backend_ctx->max_subgraphs*ggml_graph_overhead_custom(backend_ctx->max_nnodes, cgraph->grads);
-            const size_t mem_per_device_graphs_aux = n_cgraphs_per_device*backend_ctx->max_subgraphs*ggml_graph_overhead_custom(1, cgraph->grads);
-            const size_t mem_per_device_nodes_aux = n_nodes_per_device*backend_ctx->max_subgraphs*ggml_tensor_overhead();
+            size_t mem_per_device_graphs_main = 0;
+            for (size_t capacity : capacities) {
+                mem_per_device_graphs_main += ggml_graph_overhead_custom(capacity, /*grads =*/ false);
+            }
+            const size_t mem_per_device_graphs_aux = n_cgraphs_per_device*max_subgraphs*ggml_graph_overhead_custom(1, /*grads =*/ false);
+            const size_t mem_per_device_nodes_aux = n_nodes_per_device*max_subgraphs*ggml_tensor_overhead();
             const ggml_init_params params = {
                 /*.mem_size   =*/ n_backends * (mem_per_device_graphs_main + mem_per_device_graphs_aux + mem_per_device_nodes_aux),
                 /*.mem_buffer =*/ nullptr,
@@ -2932,15 +2949,15 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             backend_ctx->ctx.reset(ggml_init(params));
             for (size_t j = 0; j < n_backends; j++) {
                 auto & bcj = backend_ctx->backend_configs[j];
-                for (size_t i = 0; i < backend_ctx->max_subgraphs; i++) {
-                    bcj.cgraphs[i].cgraph_main = ggml_new_graph_custom(backend_ctx->ctx.get(), backend_ctx->max_nnodes, /*grads =*/ false);
+                for (size_t i = 0; i < max_subgraphs; i++) {
+                    bcj.cgraphs[i].cgraph_main = ggml_new_graph_custom(backend_ctx->ctx.get(), capacities[i], /*grads =*/ false);
                 }
             }
-            backend_ctx->cgraphs_aux.resize(n_backends*n_cgraphs_per_device*backend_ctx->max_subgraphs);
+            backend_ctx->cgraphs_aux.resize(n_backends*n_cgraphs_per_device*max_subgraphs);
             for (size_t k = 0; k < backend_ctx->cgraphs_aux.size(); k++) {
                 backend_ctx->cgraphs_aux[k] = ggml_new_graph_custom(backend_ctx->ctx.get(), 1, cgraph->grads);
             }
-            backend_ctx->nodes_aux.resize(n_backends*n_nodes_per_device*backend_ctx->max_subgraphs);
+            backend_ctx->nodes_aux.resize(n_backends*n_nodes_per_device*max_subgraphs);
             for (size_t k = 0; k < backend_ctx->nodes_aux.size(); k++) {
                 backend_ctx->nodes_aux[k] = ggml_new_tensor_1d(backend_ctx->ctx.get(), GGML_TYPE_F32, 1);
             }
@@ -3327,6 +3344,23 @@ bool ggml_backend_meta_event_synchronize_simple(ggml_backend_event_t event, ggml
         if (ev_ctx->simple_devs[i] == simple_dev) {
             if (ev_ctx->recorded[i]) {
                 ggml_backend_event_synchronize(ev_ctx->simple_events[i]);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ggml_backend_meta_event_wait_simple(ggml_backend_event_t event, ggml_backend_t simple_backend) {
+    if (!event || !simple_backend || !ggml_backend_dev_is_meta(event->device)) {
+        return false;
+    }
+    const auto * ev_ctx = static_cast<const ggml_backend_meta_event_context *>(event->context);
+    const auto dev = ggml_backend_get_device(simple_backend);
+    for (size_t i = 0; i < ev_ctx->simple_devs.size(); ++i) {
+        if (ev_ctx->simple_devs[i] == dev) {
+            if (ev_ctx->recorded[i]) {
+                ggml_backend_event_wait(simple_backend, ev_ctx->simple_events[i]);
             }
             return true;
         }

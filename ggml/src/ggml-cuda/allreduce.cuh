@@ -30,13 +30,19 @@ bool ggml_cuda_ar_allreduce(
 // Return true if tensors[0..1] can use single-stream capture-safe AllReduce.
 bool ggml_cuda_ar_can_capture(
     const ggml_cuda_ar_pipeline * pipeline,
-    ggml_tensor * const         * tensors);
+    ggml_tensor * const         * tensors,
+    bool                          event_graph = false);
 
 // Allocate capture-dedicated staging, arrival, and device token counters before stream capture.
 bool ggml_cuda_ar_ensure_capture_resources(
     ggml_cuda_ar_pipeline * pipeline);
 
 bool ggml_cuda_ar_can_fuse_capture_add(const ggml_cuda_ar_pipeline * pipeline);
+
+bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * pipeline);
+void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2], int from, bool boundary);
+void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2]);
+cudaError_t ggml_cuda_ar_graph_reduce(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2], ggml_tensor * const * tensors);
 
 static constexpr int GGML_CUDA_AR_MAX_HC_GATES = 64;
 

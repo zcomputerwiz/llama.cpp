@@ -1537,6 +1537,7 @@ struct ggml_backend_cuda_comm_context {
         size_t                       n_subgraphs = 0;
         bool                         warmup_complete = false;
         bool                         prepared_during_warmup = false;
+        cudaError_t                  event_prepare_status = cudaSuccess;
         std::future<void>            preparation;
         std::vector<node_properties> node_props[GGML_CUDA_MAX_DEVICES];
         std::vector<int>             fused_post_after;
@@ -1544,6 +1545,7 @@ struct ggml_backend_cuda_comm_context {
 
     std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_unified_graph>> unified_graphs;
     ggml_cuda_unified_graph * last_unified_graph = nullptr;
+    bool                       event_graph_failed = false;
     int64_t                   next_unified_eviction_time = 0;
     int64_t                   last_unified_use_time = 0;
 
@@ -4064,6 +4066,14 @@ static bool ggml_backend_cuda_comm_graph_compute(
     if (comm_ctx->ar_pipeline == nullptr || comm_ctx->backends.size() != 2) {
         return false;
     }
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    constexpr bool event_graph = true;
+#else
+    constexpr bool event_graph = false;
+#endif
+    if (event_graph && comm_ctx->event_graph_failed) {
+        return false;
+    }
 
     ggml_backend_cuda_context * cuda_ctxs[2] = {
         static_cast<ggml_backend_cuda_context *>(comm_ctx->backends[0]->context),
@@ -4077,16 +4087,24 @@ static bool ggml_backend_cuda_comm_graph_compute(
     }
 
     auto launch_unified = [&](ggml_backend_cuda_comm_context::ggml_cuda_unified_graph * ug) {
-        for (int j = 0; j < 2; ++j) {
-            ggml_cuda_set_device(cuda_ctxs[j]->device);
-            CUDA_CHECK(cudaGraphLaunch(ug->instances[j], cuda_ctxs[j]->stream()));
-        }
-        // Flush both WDDM user-mode queues so peer spin-wait kernels start together.
-        for (int j = 0; j < 2; ++j) {
-            ggml_cuda_set_device(cuda_ctxs[j]->device);
-            const cudaError_t qrc = cudaStreamQuery(cuda_ctxs[j]->stream());
-            if (qrc != cudaSuccess && qrc != cudaErrorNotReady) {
-                CUDA_CHECK(qrc);
+        if (event_graph) {
+            const cudaStream_t streams[2] = {cuda_ctxs[0]->stream(), cuda_ctxs[1]->stream()};
+            // Carry the caller's stream dependencies across the single two-device launch.
+            ggml_cuda_ar_graph_link(comm_ctx->ar_pipeline, streams, 1, true);
+            CUDA_CHECK(cudaGraphLaunch(ug->instances[0], streams[0]));
+            ggml_cuda_ar_graph_link(comm_ctx->ar_pipeline, streams, 0, true);
+        } else {
+            for (int j = 0; j < 2; ++j) {
+                ggml_cuda_set_device(cuda_ctxs[j]->device);
+                CUDA_CHECK(cudaGraphLaunch(ug->instances[j], cuda_ctxs[j]->stream()));
+            }
+            // Flush both queues so peer spin-wait kernels start together.
+            for (int j = 0; j < 2; ++j) {
+                ggml_cuda_set_device(cuda_ctxs[j]->device);
+                const cudaError_t qrc = cudaStreamQuery(cuda_ctxs[j]->stream());
+                if (qrc != cudaSuccess && qrc != cudaErrorNotReady) {
+                    CUDA_CHECK(qrc);
+                }
             }
         }
     };
@@ -4098,7 +4116,7 @@ static bool ggml_backend_cuda_comm_graph_compute(
             entry->n_subgraphs == n_subgraphs &&
             entry->warmup_complete &&
             entry->instances[0].handle != nullptr &&
-            entry->instances[1].handle != nullptr &&
+            (event_graph || entry->instances[1].handle != nullptr) &&
             entry->pool_gen[0] == cuda_ctxs[0]->cuda_graph_invalidation_gen &&
             entry->pool_gen[1] == cuda_ctxs[1]->cuda_graph_invalidation_gen) {
             const int64_t time_now = ggml_time_us();
@@ -4131,7 +4149,7 @@ static bool ggml_backend_cuda_comm_graph_compute(
                 cg0->nodes[cg0->n_nodes - 1],
                 cg1->nodes[cg1->n_nodes - 1],
             };
-            if (!ggml_cuda_ar_can_capture(comm_ctx->ar_pipeline, ar_nodes)) {
+            if (!ggml_cuda_ar_can_capture(comm_ctx->ar_pipeline, ar_nodes, event_graph)) {
                 return false;
             }
         }
@@ -4189,6 +4207,12 @@ static bool ggml_backend_cuda_comm_graph_compute(
     if (entry->preparation.valid()) {
         const int64_t started = prep_stats ? ggml_time_us() : 0;
         entry->preparation.get();
+        if (event_graph && entry->event_prepare_status != cudaSuccess) {
+            GGML_LOG_WARN("CUDA event graph preparation failed: %s; using segmented execution\n",
+                cudaGetErrorString(entry->event_prepare_status));
+            comm_ctx->event_graph_failed = true;
+            return false;
+        }
         if (started) {
             GGML_LOG_INFO("CUDA unified graph preparation wait subgraphs %zu %" PRId64 " us\n",
                 n_subgraphs, ggml_time_us() - started);
@@ -4208,7 +4232,7 @@ static bool ggml_backend_cuda_comm_graph_compute(
     static const bool fuse_add_env = ggml_cuda_env_flag("GGML_CUDA_AR_FUSE_ADD");
     const int fuse_option = g_cuda_ar_fuse_add.load(std::memory_order_relaxed);
     const bool fuse_add = fuse_option >= 0 ? fuse_option != 0 : fuse_add_env;
-    if (fuse_add && ggml_cuda_ar_can_fuse_capture_add(comm_ctx->ar_pipeline)) {
+    if (!event_graph && fuse_add && ggml_cuda_ar_can_fuse_capture_add(comm_ctx->ar_pipeline)) {
         fused_post_after.resize(n_subgraphs, 0);
         for (size_t i = 0; i + 1 < n_subgraphs; ++i) {
             const bool last = i + 2 == n_subgraphs;
@@ -4250,19 +4274,121 @@ static bool ggml_backend_cuda_comm_graph_compute(
             }
         } else {
             use_cuda_graph   = true;
-            capture_required = entry->instances[0].handle == nullptr || entry->instances[1].handle == nullptr;
+            capture_required = entry->instances[0].handle == nullptr || (!event_graph && entry->instances[1].handle == nullptr);
         }
     }
 
     const bool prepare_warmup = ggml_cuda_meta_prepare_warmup_enabled();
+    const auto ensure_capture_resources = [&] {
+        if (!event_graph) {
+            return ggml_cuda_ar_ensure_capture_resources(comm_ctx->ar_pipeline);
+        }
+        if (!ggml_cuda_ar_ensure_graph_events(comm_ctx->ar_pipeline)) {
+            comm_ctx->event_graph_failed = true;
+            return false;
+        }
+        return true;
+    };
     const bool prepare_early = prepare_warmup && !entry->warmup_complete && !use_cuda_graph && n_subgraphs > 16 &&
-                               ggml_cuda_ar_ensure_capture_resources(comm_ctx->ar_pipeline);
+                               ensure_capture_resources();
     if (use_cuda_graph && capture_required) {
         // Allocate capture staging/token buffers before starting stream capture.
-        if (!ggml_cuda_ar_ensure_capture_resources(comm_ctx->ar_pipeline)) {
+        if (!ensure_capture_resources()) {
             use_cuda_graph = false;
         }
     }
+    if (event_graph && comm_ctx->event_graph_failed) {
+        return false;
+    }
+
+    const auto capture_event_graph = [&](bool deferred) {
+        auto * pipeline = comm_ctx->ar_pipeline;
+        const cudaStream_t streams[2] = {cuda_ctxs[0]->stream(), cuda_ctxs[1]->stream()};
+        const int root_device = cuda_ctxs[0]->device;
+        ggml_cuda_set_device(root_device);
+        cudaGraph_t graph = nullptr;
+        cudaError_t status = cudaStreamBeginCapture(streams[0], cudaStreamCaptureModeRelaxed);
+        if (status == cudaSuccess) {
+            {
+                std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+                ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
+            }
+            ggml_cuda_ar_graph_begin(pipeline, streams);
+            for (size_t i = 0; i < n_subgraphs; ++i) {
+                ggml_tensor * ar_nodes[2] = {};
+                for (int j = 0; j < 2; ++j) {
+                    ggml_cgraph * cg = subgraphs[(size_t) j * n_subgraphs + i];
+                    ggml_cuda_set_device(cuda_ctxs[j]->device);
+                    ggml_cuda_eval_subgraph_nodes(cuda_ctxs[j], cg);
+                    if (i + 1 < n_subgraphs) {
+                        ar_nodes[j] = cg->nodes[cg->n_nodes - 1];
+                    }
+                }
+                if (i + 1 < n_subgraphs) {
+                    status = ggml_cuda_ar_graph_reduce(pipeline, streams, ar_nodes);
+                    if (status != cudaSuccess) {
+                        break;
+                    }
+                }
+            }
+            if (status == cudaSuccess) {
+                ggml_cuda_ar_graph_link(pipeline, streams, 1, false);
+            }
+            ggml_cuda_set_device(root_device);
+            const cudaError_t ended = cudaStreamEndCapture(streams[0], &graph);
+            if (status == cudaSuccess) {
+                status = ended;
+            }
+            {
+                std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+                if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+                    ggml_cuda_lock_cv.notify_all();
+                }
+            }
+        }
+        if (status != cudaSuccess) {
+            if (graph) {
+                CUDA_CHECK(cudaGraphDestroy(graph));
+            }
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("CUDA event graph capture failed: %s; using segmented execution\n", cudaGetErrorString(status));
+            comm_ctx->event_graph_failed = true;
+            return false;
+        }
+        for (int j = 0; j < 2; ++j) {
+            entry->pool_gen[j] = cuda_ctxs[j]->cuda_graph_invalidation_gen;
+        }
+        const auto instantiate = [entry, graph, root_device]() {
+            ggml_cuda_set_device(root_device);
+            cudaGraphExec_t exec = nullptr;
+            entry->event_prepare_status = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+            CUDA_CHECK(cudaGraphDestroy(graph));
+            if (entry->event_prepare_status == cudaSuccess) {
+                if (entry->instances[0].handle) {
+                    CUDA_CHECK(cudaGraphExecDestroy(entry->instances[0]));
+                }
+                entry->instances[0].handle = exec;
+            } else {
+                (void) cudaGetLastError();
+            }
+        };
+        if (deferred) {
+            entry->preparation = std::async(std::launch::async, instantiate);
+            entry->prepared_during_warmup = true;
+        } else {
+            instantiate();
+            if (entry->event_prepare_status != cudaSuccess) {
+                GGML_LOG_WARN("CUDA event graph instantiation failed: %s; using segmented execution\n",
+                    cudaGetErrorString(entry->event_prepare_status));
+                comm_ctx->event_graph_failed = true;
+                return false;
+            }
+        }
+        if (prep_stats) {
+            GGML_LOG_INFO("CUDA event graph recorded across both ranks, subgraphs %zu deferred %d\n", n_subgraphs, deferred);
+        }
+        return true;
+    };
 
     const auto capture = [&](bool deferred) {
         const int64_t started = prep_stats ? ggml_time_us() : 0;
@@ -4378,10 +4504,15 @@ static bool ggml_backend_cuda_comm_graph_compute(
 
     if (use_cuda_graph) {
         if (capture_required) {
-            capture(false);
+            if (event_graph) {
+                if (!capture_event_graph(false)) {
+                    return false;
+                }
+            } else {
+                capture(false);
+            }
         }
 
-        // Launch both GPUs only after both streams finish capture and instantiation.
         launch_unified(entry);
         comm_ctx->last_unified_graph = entry;
         return true;
@@ -4405,7 +4536,11 @@ static bool ggml_backend_cuda_comm_graph_compute(
         }
     }
     if (prepare_early) {
-        capture(true);
+        if (event_graph) {
+            capture_event_graph(true);
+        } else {
+            capture(true);
+        }
     }
     comm_ctx->last_unified_graph = entry;
     return true;
