@@ -1090,3 +1090,16 @@ Long runs used 122,083 prompt tokens, 8,192 generated, context 256000, tensor sp
 | On | 3300.57 | 141.31 | 43.1% / 39.1% |
 
 Both pairs favored the prefix (+1.79% and +0.60%). The prefix also had slightly lighter decode CPU load in each pair, so the wall-time effect remains uncertain. All four token arrays matched exactly with 6582/11258 accepted drafts. The rebuilt scheduler passed 470/470. Keep opt-in pending wider coverage, including 325k Q4/Q4.
+
+### 2026-12-12 - Automatic tensor-split DFlash2 tuning (3d8bba690)
+
+The common CLI selects the validated settings when both -sm tensor and --spec-type draft-dflash2 are present. See tools/server/README.md for individual disable switches. --no-tensor-dflash-defaults skips the added defaults and retains existing flags, environment settings and backend defaults. The state prefix and early DMTP update now default on in this profile. Keep AllReduce add fusion, outbound peer slots, local h_nextn, and VRAM reclamation opt-in. The reference script replaces --cuda-ar-fuse-add with --no-cuda-ar-fuse-add before launch.
+
+The old loop adapter (looped-qwen4-loop_old.gguf) was used for both runs. Keep -np 1 --loop 2 --loop-prefill-tail 2048 --spec-draft-n-max 7 and the model, loop and draft file arguments explicit. Other settings matched the 122,083 + 8,192 workload above. No tuning environment variables were required for the automatic run. Logs confirmed indirect Q4_0 pooled keys and async Meta-to-CUDA transfers.
+
+| Configuration | Prefill tok/s | Decode tok/s | Machine CPU prefill / decode |
+| --- | ---: | ---: | ---: |
+| Automatic | 3413.38 | 154.42 | 20.3% / 12.6% |
+| Profile disabled, previous explicit settings | 3286.64 | 138.96 | 47.9% / 47.0% |
+
+All 8,192 token IDs matched, including the previous reference hash. Both runs accepted 6582/11258 drafts. CPU loads differed too much to infer a throughput improvement. Argument tests, 470 scheduler tests and help checks for the 17 added negative flags passed. Logs in %TEMP%/llama-event-graph-20261207/defaults-1212.
