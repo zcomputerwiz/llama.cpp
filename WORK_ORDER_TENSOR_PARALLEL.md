@@ -1067,3 +1067,26 @@ Unprofiled same-binary A/B/B/A used 122,083 prompt tokens and 8,192 generated, 2
 | Off | 3346.96 | 148.89 | 32.4% / 19.7% |
 
 Mean decode was 150.93 vs 146.65 tok/s (+2.9%). CPU load varied and the second pair was effectively tied. The final guarded default build was also profiled for the full 8,192-token generation (145.15 tok/s, 24.7% decode CPU), excluded from the averages. All five streams matched exactly and accepted 6582/11258 drafts. HC_NORM_PACK passed 12 cases per GPU in both modes for 4-9 tokens and both widths. Logs in %TEMP%/llama-event-graph-20261207/hc-profile-1212, hc-bench-1212 and %TEMP%/llama-hc-pack-1212.
+
+### 2026-12-12 - DFlash2 state handoff and AllReduce overlap
+
+Set LLAMA_DFLASH_STATE_PREFIX=1 before starting the server to test e774e39c1. Leave --dflash-local-h-nextn off. The single-sequence DFlash graph views the first n_tokens rows only when all requested row indices fit. A deferred MTP update can select a row after accepted tokens, so a row-zero-only shortcut misses this workload. Graph reuse checks the bounds again. Other shapes can use the full source. Reuse also rejects changes between host and device row input before dereferencing h_rows.
+
+In sampled decode, the full handoff appeared 121 times at 67,141,632 bytes (140.576 us median). With the view, no full transfers remained and the 262,144-byte copy appeared 124 times (2.304 us median). The 2,048-token outputs matched with 1524/3654 accepted drafts. The separate local-h-nextn option had one profiled bad_function_call failure of uncertain cause. Its unprofiled repeat completed with different output and 6303/13214 accepted at 124.86 tok/s and 28.8% CPU.
+
+A 5.085 s HC capture showed 25.2% of the timeline without recorded kernel or memcpy activity on either GPU. Of 468.5 ms inside graphs, 408.54 ms fell between 32 KiB transfers and the reduction add. Across graph boundaries, about 295 ms of 444 ms before async copies elapsed before API entry. These measurements do not isolate driver latency or prove the link is saturated.
+
+Rejected experiments on the two 3090s
+- Relaxing interior peer-slot dependencies left a 34.45 us median convert-to-add gap. Copy-to-add medians varied from 26.88 to 32.43 us with load. No convincing win.
+- Forking the BF16 send onto a second captured stream allowed 55 independent Q8_0 shared projection pairs to run before joining. A new 27.88 us median projection-to-copy gap appeared. Median verifier span rose from 27.740 to 28.422 ms and median internal idle from 3.991 to 4.916 ms (129 control and 132 candidate graphs). Tokens and acceptance matched. Decode CPU was 44.0% control and 19.6% candidate. Removed the prototype and rebuilt. The other dense projections consume the normalized reduction result.
+
+Long runs used 122,083 prompt tokens, 8,192 generated, context 256000, tensor split, Q4_0 keys, Q8_0 values, loop 2 with tail 2048, seven DFlash drafts, grouped thresholds 4, early device state, HC packing on and peer slots off. Logs under %TEMP%/llama-event-graph-20261207/idle-profile-1212 and idle-bench-1212.
+
+| Prefix | Prefill tok/s | Decode tok/s | Machine CPU prefill / decode |
+|---|---:|---:|---:|
+| On | 3370.37 | 154.88 | 32.1% / 13.1% |
+| Off | 3389.38 | 152.16 | 26.0% / 14.7% |
+| Off | 3289.25 | 140.47 | 39.4% / 41.0% |
+| On | 3300.57 | 141.31 | 43.1% / 39.1% |
+
+Both pairs favored the prefix (+1.79% and +0.60%). The prefix also had slightly lighter decode CPU load in each pair, so the wall-time effect remains uncertain. All four token arrays matched exactly with 6582/11258 accepted drafts. The rebuilt scheduler passed 470/470. Keep opt-in pending wider coverage, including 325k Q4/Q4.
