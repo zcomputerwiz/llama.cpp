@@ -18,6 +18,7 @@
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <cmath>
 #include <algorithm>
 #include <array>
@@ -245,8 +246,16 @@ bool llm_graph_input_embd_h::can_reuse(const llm_graph_params & params) {
     res &= (!params.ubatch.embd_state) || (h      && h->ne[1]      == params.ubatch.n_tokens);
 
     const bool has_rows = params.ubatch.data && !params.ubatch.data->embd_state_row.empty();
-    res &= has_rows == (h_rows != nullptr);
-    res &= !has_rows || h_rows->ne[0] == params.ubatch.n_tokens;
+    if (has_rows != (h_rows != nullptr)) {
+        return false;
+    }
+    if (has_rows) {
+        res &= h_rows->ne[0] == params.ubatch.n_tokens;
+        if (state_row_limit) {
+            const auto & rows = params.ubatch.data->embd_state_row;
+            res &= std::all_of(rows.begin(), rows.end(), [this](int32_t row) { return row >= 0 && row < state_row_limit; });
+        }
+    }
 
     return res;
 }
@@ -3016,7 +3025,20 @@ ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * i
         ggml_set_input(inp->h_rows);
         ggml_set_name(inp->h_rows, "mtp_h_rows");
 
-        ggml_tensor * rows = ggml_get_rows(ctx0, h_nextn_src, inp->h_rows);
+        ggml_tensor * src = h_nextn_src;
+        static const bool narrow = [] {
+            const char * value = std::getenv("LLAMA_DFLASH_STATE_PREFIX");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        const auto & ids = ubatch.data->embd_state_row;
+        const int64_t limit = n_tokens;
+        if (narrow && model.arch == LLM_ARCH_DFLASH && cparams.n_seq_max == 1 && src->ne[1] > limit &&
+                std::all_of(ids.begin(), ids.end(), [limit](int32_t row) { return row >= 0 && row < limit; })) {
+            // Deferred MTP catch-up puts the shared hidden row after the accepted tokens.
+            src = ggml_view_2d(ctx0, src, src->ne[0], limit, src->nb[1], 0);
+            inp->state_row_limit = limit;
+        }
+        ggml_tensor * rows = ggml_get_rows(ctx0, src, inp->h_rows);
         if (h_nextn_src->ne[0] == n_embd_state) {
             return rows;
         }
