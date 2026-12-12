@@ -83,8 +83,8 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
     return mmq_few_unaligned(type, nunits_stage) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
 }
 
-static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int nmt, const int nunits_stage) {
-    return MMQ_FEW_NWARPS*mmq_few_nstages(type)*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, nunits_stage);
+static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int nmt, const int nunits_stage, const int nstages) {
+    return MMQ_FEW_NWARPS*nstages*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, nunits_stage);
 }
 
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
@@ -684,7 +684,7 @@ static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2
 
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
-template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, bool single_unit, bool has_gate>
+template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, bool single_unit, bool has_gate, bool single_stage>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, float * dst,
@@ -708,7 +708,7 @@ static __global__ void mul_mat_q_few(
     constexpr int  unit_size    = mmq_few_unit_size(type);
     constexpr int  nrows        = nmt*MMQ_FEW_NROWS;
     constexpr int  nunits_stage = single_unit ? 1 : mmq_few_nunits_stage(type, ncg, nmt, fp4);
-    constexpr int  nstages      = mmq_few_nstages(type);
+    constexpr int  nstages      = single_stage ? 1 : mmq_few_nstages(type);
     constexpr bool unaligned    = mmq_few_unaligned(type, nunits_stage);
     constexpr int  nchunks      = mmq_few_nchunks(type, nunits_stage);
     constexpr int  sram_stride  = mmq_few_sram_stride(type, nunits_stage);
@@ -813,8 +813,11 @@ static __global__ void mul_mat_q_few(
     }
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_GB10
 
+    // Start the routed expert tile before loading activation fragments.
+    constexpr bool preload_expert = single_stage && has_ids;
+    constexpr int preload = preload_expert ? 1 : nstages - 1;
 #pragma unroll
-    for (int stage = 0; stage < nstages - 1; ++stage) {
+    for (int stage = 0; stage < preload; ++stage) {
         const int iu0 = iu_begin + stage*iu_step;
         if (iu0 < nunits) {
             load_stage(stage, iu0);
@@ -844,11 +847,13 @@ static __global__ void mul_mat_q_few(
     float sum[nmt][ncg][4] = {{{0.0f}}};
 
     for (int iter = 0, iu0 = iu_begin; iu0 < nunits; ++iter, iu0 += iu_step) {
-        const int iu_load = iu0 + (nstages - 1)*iu_step;
-        if (iu_load < nunits) {
-            load_stage((iter + nstages - 1) % nstages, iu_load);
+        if constexpr (!preload_expert) {
+            const int iu_load = iu0 + (nstages - 1)*iu_step;
+            if (iu_load < nunits) {
+                load_stage((iter + nstages - 1) % nstages, iu_load);
+            }
+            cp_async_commit_group();
         }
-        cp_async_commit_group();
 
         const bool has_next = iu0 + iu_step < nunits;
 
@@ -878,6 +883,9 @@ static __global__ void mul_mat_q_few(
             }
         }
 
+        if constexpr (preload_expert) {
+            break;
+        }
         ggml_cuda_syncwarp(); // the stage is overwritten in the next iteration
     }
     cp_async_wait_all();
@@ -1310,7 +1318,16 @@ static bool mmq_few_is_constant(const ggml_tensor * src0) {
 }
 
 // MUL_MAT_ID: grid y is the pairs, the kernel takes the expert from the pair and does not use the channel and sample ratios.
-template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false, bool single_unit = false, bool has_gate = false>
+static bool mmq_few_single_stage_enabled() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_CUDA_MMQ_FEW_SINGLE_STAGE");
+        return value == nullptr || (value[0] == '1' && value[1] == '\0');
+    }();
+    return enabled;
+}
+
+template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false, bool single_unit = false, bool has_gate = false,
+          bool single_stage = false>
 static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream, const int * pairs = nullptr, const int npairs_max = 0,
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr) {
@@ -1320,17 +1337,31 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     constexpr int nunits_stage = single_unit ? 1 : mmq_few_nunits_stage(type, ncg, nmt, fp4);
     GGML_ASSERT(nunits % nunits_stage == 0);
 
-    const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    const int nbytes_shared = mmq_few_nbytes_shared(type, nmt, nunits_stage);
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4, single_unit, has_gate>), nbytes_shared);
+    const auto & device = ggml_cuda_info().devices[ggml_cuda_get_device()];
+    const bool ksplit = mmq_few_ksplit(has_ids, nunits);
+    if constexpr (!single_stage && ncg == 1 && nmt == 1 &&
+                  (type == GGML_TYPE_Q8_0 || (has_ids && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K)))) {
+        // Each warp loads at most one stage, so it does not need a ring.
+        if (device.cc == GGML_CUDA_CC_AMPERE_GA10X && nunits <= nunits_stage*(ksplit ? MMQ_FEW_NWARPS : 1) &&
+                mmq_few_single_stage_enabled()) {
+            launch_mul_mat_q_few<type, ncg, nmt, has_ids, fp4, single_unit, has_gate, true>(
+                src0, src1, dst, src1_q, y_scale, x_scale, stream, pairs, npairs_max, fusion);
+            return;
+        }
+    }
+
+    constexpr int nstages   = single_stage ? 1 : mmq_few_nstages(type);
+    const int warp_size     = device.warp_size;
+    const int nbytes_shared = mmq_few_nbytes_shared(type, nmt, nunits_stage, nstages);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4, single_unit, has_gate, single_stage>), nbytes_shared);
 
     const bool x_is_constant = mmq_few_is_constant(src0) && (!has_gate || mmq_few_is_constant(fusion->gate));
 
-    const int  nrows_blk = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS)*nmt*MMQ_FEW_NROWS;
+    const int  nrows_blk = (ksplit ? 1 : MMQ_FEW_NWARPS)*nmt*MMQ_FEW_NROWS;
     const dim3 block_nums(((has_gate ? 2*ne01 : ne01) + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
-    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, single_unit, has_gate>, params,
+    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, single_unit, has_gate, single_stage>, params,
         (const char *) src0->data, src1_q, y_scale, x_scale, (float *) dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/sizeof(float)),
         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/sizeof(float)),
@@ -1494,6 +1525,12 @@ static bool mmq_few_use_fp4(const ggml_type type, const ggml_prec prec_requested
         return false;
     }
     return ggml_cuda_mmq_get_prec_src1(type, prec_requested == GGML_PREC_UNDEFINED ? GGML_PREC_Q8 : prec_requested, cc) == GGML_PREC_Q4;
+}
+
+void ggml_cuda_hc_norm_mm(ggml_backend_cuda_context & ctx, const ggml_tensor * mul, ggml_tensor * mm) {
+    ggml_cuda_pool_alloc<int4> packed(ctx.pool(), (8192/QK_K)*MMQ_FEW_Q8_1_INT4);
+    ggml_cuda_hc_norm_pack(mul, packed.get(), ctx.stream());
+    launch_mul_mat_q_few<GGML_TYPE_Q8_0, 1, 1>(mm->src[0], mm->src[1], mm, packed.get(), nullptr, nullptr, ctx.stream());
 }
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,

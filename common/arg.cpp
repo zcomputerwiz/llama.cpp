@@ -3019,9 +3019,65 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_BATCH_CANDIDATES"));
     add_opt(common_arg(
+        {"--dflash-local-h-nextn"},
+        {"--no-dflash-local-h-nextn"},
+        "use the local GPU copy of the DFlash hidden-state input",
+        [](common_params & params, bool value) {
+            params.dflash_local_h_nextn = value;
+        }
+    ).set_env("LLAMA_ARG_DFLASH_LOCAL_H_NEXTN"));
+    add_opt(common_arg(
+        {"--dflash-meta-async-copy"},
+        {"--no-dflash-meta-async-copy"},
+        "order small DFlash Meta-to-CUDA copies with stream events",
+        [](common_params & params, bool value) {
+            params.dflash_meta_async_copy = value;
+        }
+    ).set_env("LLAMA_ARG_DFLASH_META_ASYNC_COPY"));
+    add_opt(common_arg(
+        {"--cuda-ar-peer-slots"},
+        {"--no-cuda-ar-peer-slots"},
+        "use alternating outbound buffers for 32 KiB CUDA peer reductions",
+        [](common_params & params, bool value) {
+            params.cuda_ar_peer_slots = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_AR_PEER_SLOTS"));
+    add_opt(common_arg(
+        {"--qwen4-indexer-indirect"},
+        {"--no-qwen4-indexer-indirect"},
+        "read pooled Qwen4 indexer keys through their cell indices",
+        [](common_params & params, bool value) {
+            params.qwen4_indexer_indirect = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_INDEXER_INDIRECT"));
+    add_opt(common_arg(
+        {"--qwen4-reclaim-prefill"},
+        {"--no-qwen4-reclaim-prefill"},
+        "release the Qwen4 prefill compute buffer after prompt sampling (single-slot server)",
+        [](common_params & params, bool value) {
+            params.qwen4_reclaim_prefill = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_RECLAIM_PREFILL").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
+        {"--qwen4-reclaim-mtp"},
+        {"--no-qwen4-reclaim-mtp"},
+        "release Qwen4 DMTP stage 1 and DFlash2 compute buffers after prompt processing (single-slot server)",
+        [](common_params & params, bool value) {
+            params.qwen4_reclaim_mtp = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_RECLAIM_MTP").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
+        {"--mmproj-reclaim-compute"},
+        {"--no-mmproj-reclaim-compute"},
+        "release vision encoder compute buffers after prompt processing (single-slot server)",
+        [](common_params & params, bool value) {
+            params.mmproj_reclaim_compute = value;
+        }
+    ).set_env("LLAMA_ARG_MMPROJ_RECLAIM_COMPUTE").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
         {"--qwen4-hc-mmq"},
         {"--no-qwen4-hc-mmq"},
-        string_format("use MMQ dispatch for Q8_0 Qwen4 hyper-connection up-projections on GA10x CUDA (default: %s)", params.qwen4_hc_mmq ? "enabled" : "disabled"),
+        "use MMQ dispatch for Q8_0 Qwen4 hyper-connection up-projections on GA10x CUDA (enabled by default)",
         [](common_params & params, bool value) {
             params.qwen4_hc_mmq = value;
         }
@@ -3029,7 +3085,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--qwen4-hc-fuse"},
         {"--no-qwen4-hc-fuse"},
-        string_format("fuse Q8_0 Qwen4 gated hyper-connection projections on GA10x CUDA (default: %s)", params.qwen4_hc_fuse ? "enabled" : "disabled"),
+        "fuse Qwen4 hyper-connection activation packing and gated Q8_0 projections on GA10x CUDA (enabled by default)",
         [](common_params & params, bool value) {
             params.qwen4_hc_fuse = value;
         }
@@ -3037,7 +3093,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cuda-fa-stream-k-shared"},
         {"--no-cuda-fa-stream-k-shared"},
-        "share merge factors in the CUDA SM86 uniform Flash Attention Stream-K fixup",
+        "share merge factors in the CUDA SM86 uniform Flash Attention Stream-K fixup (enabled by default)",
         [](common_params & params, bool value) {
             params.cuda_fa_stream_k_shared = value;
         }
@@ -3096,7 +3152,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CUDA_MOE_GROUPED_GLU_MIN"));
     add_opt(common_arg(
         {"--qwen4-kv-bucket"}, "N",
-        "Qwen4 tensor-split KV extent bucket size (256, 512, 1024 or 2048, default 512)",
+        "Qwen4 tensor-split KV extent bucket size (256, 512, 1024 or 2048, default 1024 for single-sequence contexts of at least 128K, 512 otherwise)",
         [](common_params & params, int value) {
             if (value != 256 && value != 512 && value != 1024 && value != 2048) {
                 throw std::invalid_argument("--qwen4-kv-bucket must be 256, 512, 1024 or 2048");

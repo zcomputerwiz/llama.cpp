@@ -62,6 +62,7 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    bool reclaim_prefill_compute();
     void synchronize_sampling();
 
     const llama_model   & get_model()   const;

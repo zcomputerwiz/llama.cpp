@@ -1284,24 +1284,19 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     if (ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA")) {
-        if (params.qwen4_hc_mmq || params.qwen4_hc_fuse) {
-            using set_qwen4_hc_fn = void (*)(bool, bool);
-            if (auto fn = (set_qwen4_hc_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_qwen4_hc_options")) {
-                fn(params.qwen4_hc_mmq, params.qwen4_hc_fuse);
-            }
+        const auto option_value = [](std::optional<bool> value) -> int {
+            return value.has_value() ? int(*value) : -1;
+        };
+        using set_qwen4_hc_fn = void (*)(int, int);
+        if (auto fn = (set_qwen4_hc_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_qwen4_hc_options_v2")) {
+            fn(option_value(params.qwen4_hc_mmq), option_value(params.qwen4_hc_fuse));
         }
         using set_ampere_options_fn = void (*)(int, int);
         if (auto fn = (set_ampere_options_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_ampere_options")) {
-            const auto option_value = [](std::optional<bool> value) -> int {
-                return value.has_value() ? int(*value) : -1;
-            };
             fn(option_value(params.cuda_fa_stream_k_shared), option_value(params.cuda_ar_fuse_add));
         }
         using set_meta_graph_options_fn = void (*)(int, int, int);
         if (auto fn = (set_meta_graph_options_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_meta_graph_options")) {
-            const auto option_value = [](std::optional<bool> value) -> int {
-                return value.has_value() ? int(*value) : -1;
-            };
             fn(option_value(params.cuda_meta_parallel_capture),
                option_value(params.cuda_meta_prepare_warmup),
                option_value(params.cuda_meta_prep_stats));
@@ -1309,6 +1304,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         using set_moe_grouped_options_fn = void (*)(int, int);
         if (auto fn = (set_moe_grouped_options_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_moe_grouped_options")) {
             fn(params.cuda_moe_grouped_min, params.cuda_moe_grouped_glu_min);
+        }
+        using set_ar_peer_slots_fn = void (*)(bool);
+        if (auto fn = (set_ar_peer_slots_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_ar_peer_slots")) {
+            fn(params.cuda_ar_peer_slots);
         }
     }
 
@@ -1847,6 +1846,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.kv_unified        = params.kv_unified;
     cparams.meta_mtp_cache    = params.meta_mtp_cache;
     cparams.batch_candidates  = params.batch_candidates;
+    cparams.dflash_local_h_nextn = params.dflash_local_h_nextn;
+    cparams.dflash_meta_async_copy = params.dflash_meta_async_copy;
+    cparams.qwen4_indexer_indirect = params.qwen4_indexer_indirect;
     cparams.qwen4_kv_bucket   = params.qwen4_kv_bucket;
     cparams.qwen4_kv_lookahead = params.qwen4_kv_lookahead.has_value() ? (int8_t) int(*params.qwen4_kv_lookahead) : (int8_t) -1;
 

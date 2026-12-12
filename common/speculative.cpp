@@ -1997,6 +1997,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<std::vector<std::pair<llama_token, llama_pos>>>  verify_tokens;
     std::vector<bool>                                            verify_deferred;
     std::vector<std::vector<dft_row>>                            catchup_rows;
+    std::vector<float>                                          accept_h;
 
     bool capture_mtp_head = false;
     bool mtp_head_dev     = false;
@@ -2639,29 +2640,55 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        const bool deferred = defer_catchup && verify_deferred[seq_id];
+        const int32_t n_keep = deferred
+            ? std::min<int32_t>(n_accepted, std::min<int32_t>((int32_t) verify_tokens[seq_id].size() - 1, n_rows))
+            : 0;
+        const bool fetch_pending = i_h != n_rows - 1;
+        const int32_t n_read = std::max(n_keep, fetch_pending ? i_h + 1 : 0);
+        static const bool batch_accept_readback = [] {
+            const char * value = std::getenv("LLAMA_MTP_BATCH_ACCEPT_READBACK");
+            return value == nullptr || (value[0] == '1' && value[1] == '\0');
+        }();
+        bool batch_rows = false;
+        if (batch_accept_readback && capture_mtp_head && n_seq == 1 && dev_rows && n_keep > 0 && n_read > 1) {
+            const bool first_read = accept_h.empty();
+            const size_t elements = (size_t) n_read * n_embd;
+            if (accept_h.size() < elements) {
+                accept_h.resize(elements);
+            }
+            batch_rows = llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id], n_read, accept_h.data());
+            if (first_read && batch_rows) {
+                SPC_INF("%s\n", "DMTP batched accept readback active");
+            }
+        }
         if (dev_rows) {
             // process() already fetched the last row
-            if (i_h != n_rows - 1) {
-                llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
+            if (fetch_pending) {
+                if (batch_rows) {
+                    std::memcpy(pending_h[seq_id].data(), accept_h.data() + (size_t) i_h * n_embd, (size_t) n_embd * sizeof(float));
+                } else {
+                    llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
+                }
             }
         } else {
             const size_t row_bytes = (size_t) n_embd * sizeof(float);
             std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
         }
 
-        if (defer_catchup && verify_deferred[seq_id]) {
+        if (deferred) {
             verify_deferred[seq_id] = false;
-            const int32_t n_tok = (int32_t) verify_tokens[seq_id].size();
-            const int32_t n_keep = std::min<int32_t>(n_accepted, std::min(n_tok - 1, n_rows));
             for (int32_t m = 1; m <= n_keep; ++m) {
                 dft_row row;
                 row.id  = verify_tokens[seq_id][m].first;
                 row.pos = verify_tokens[seq_id][m].second;
-                row.h.resize(n_embd);
-                if (dev_rows) {
+                if (dev_rows && !batch_rows) {
+                    row.h.resize(n_embd);
                     llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + (m - 1), 1, row.h.data());
                 } else {
-                    std::memcpy(row.h.data(), verify_h[seq_id].data() + (size_t) (m - 1) * n_embd, (size_t) n_embd * sizeof(float));
+                    const auto & source = batch_rows ? accept_h : verify_h[seq_id];
+                    const float * h = source.data() + (size_t) (m - 1) * n_embd;
+                    row.h.assign(h, h + n_embd);
                 }
                 catchup_rows[seq_id].push_back(std::move(row));
             }
@@ -2728,6 +2755,7 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     bool     mask_consecutive = false;
     bool     t1_hidden_dev    = false;
     uint32_t tail_slots       = 0;
+    uint64_t n_device_updates_early = 0;
 
     std::vector<float> block_state;
 
@@ -2772,6 +2800,9 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     }
 
     ~common_speculative_impl_draft_dmtp() override {
+        if (n_device_updates_early > 0) {
+            LOG_INF("%s: DMTP queued %llu early device state updates\n", __func__, (unsigned long long) n_device_updates_early);
+        }
         llama_set_dflash_max_tail(this->params.ctx_dft, 0);
         if (t1_hidden_dev) {
             llama_set_ctx_state_src(this->params.ctx_dft, nullptr);
@@ -2786,6 +2817,23 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     bool process(const common_batch & batch_in) override {
         if (!mtp->process(batch_in)) {
             return false;
+        }
+        return common_speculative_impl_draft_dflash2::process(batch_in);
+    }
+
+    std::optional<bool> queue_device_state(const common_batch & batch_in) {
+        if (n_seq != 1 || !use_dev_features || !batch_in.has_token() || batch_in.has_embd() ||
+                batch_in.size() > 16 || batch_in.size() > (int32_t) llama_n_ubatch(params.ctx_dft)) {
+            return std::nullopt;
+        }
+        for (const auto & token : batch_in.tokens) {
+            if (token.seq_id != 0 || !token.seq_ids_extra.empty() || !token.output || token.id == LLAMA_TOKEN_NULL) {
+                return std::nullopt;
+            }
+        }
+
+        if (n_device_updates_early++ == 0) {
+            LOG_INF("%s: DMTP early device state update active\n", __func__);
         }
         return common_speculative_impl_draft_dflash2::process(batch_in);
     }
@@ -4058,6 +4106,24 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+static common_speculative_impl_draft_dmtp * common_speculative_single_dmtp(common_speculative * spec) {
+    return spec && spec->impls.size() == 1
+        ? dynamic_cast<common_speculative_impl_draft_dmtp *>(spec->impls.front().get())
+        : nullptr;
+}
+
+std::optional<bool> common_speculative_queue_device_state(common_speculative * spec, const common_batch & batch) {
+    auto * dmtp = common_speculative_single_dmtp(spec);
+    return dmtp ? dmtp->queue_device_state(batch) : std::nullopt;
+}
+
+bool common_speculative_finish_device_state(common_speculative * spec, const common_batch & batch) {
+    auto * dmtp = common_speculative_single_dmtp(spec);
+    GGML_ASSERT(dmtp);
+    // The MTP update can read the pending verifier row back to the host.
+    return dmtp->mtp->process(batch);
 }
 
 void common_speculative_draft(common_speculative * spec) {

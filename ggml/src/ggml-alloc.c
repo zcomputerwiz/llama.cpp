@@ -419,6 +419,23 @@ static size_t ggml_vbuffer_size(struct vbuffer * buf) {
     return size;
 }
 
+#ifdef _WIN32
+static size_t ggml_vbuffer_host_capacity(ggml_backend_buffer_type_t buft, size_t size) {
+    if (size < 1024*1024 || size > 8*1024*1024 || !ggml_backend_buft_is_host(buft)) {
+        return size;
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    const char * enabled = getenv("GGML_SCHED_PINNED_GROWTH");
+    if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU || (enabled && strcmp(enabled, "1") != 0)) {
+        return size;
+    }
+
+    const size_t capacity = GGML_PAD(size, 256*1024);
+    return capacity <= ggml_backend_buft_get_max_size(buft) ? capacity : size;
+}
+#endif
+
 static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, const struct ggml_dyn_tallocr * talloc, enum ggml_backend_buffer_usage usage) {
     struct vbuffer * buf = (struct vbuffer *)calloc(1, sizeof(struct vbuffer));
     if (buf == NULL) {
@@ -426,8 +443,17 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
     }
 
     for (int n = 0; n < talloc->n_chunks; n++) {
-        size_t chunk_size = talloc->chunks[n]->max_size;
+        const size_t chunk_size = talloc->chunks[n]->max_size;
+#ifdef _WIN32
+        const size_t capacity = ggml_vbuffer_host_capacity(buft, chunk_size);
+        buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, capacity);
+        if (capacity > chunk_size && (!buf->chunks[n] || ggml_backend_buffer_get_type(buf->chunks[n]) != buft)) {
+            ggml_backend_buffer_free(buf->chunks[n]);
+            buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
+        }
+#else
         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
+#endif
         if (buf->chunks[n] == NULL) {
             ggml_vbuffer_free(buf);
             return NULL;
@@ -930,12 +956,19 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
+            // A failed reserve must not leave aliases pointing to the old chunks.
+            for (int j = i + 1; j < galloc->n_buffers; ++j) {
+                if (galloc->buffers[j] == galloc->buffers[i]) {
+                    galloc->buffers[j] = NULL;
+                }
+            }
             ggml_vbuffer_free(galloc->buffers[i]);
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
             } else {
                 galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 if (galloc->buffers[i] == NULL) {
+                    galloc->n_nodes = -1;
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
                 }

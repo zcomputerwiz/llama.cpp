@@ -398,6 +398,7 @@ extern "C" {
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_meta_async_copy(ggml_backend_sched_t sched, bool enabled);
 
     //
     // Meta backend

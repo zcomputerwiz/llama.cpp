@@ -53,6 +53,13 @@ struct mtmd_backends {
     // shapes of the last allocated graph, see alloc_graph()
     uint64_t last_graph_sig = 0;
 
+    int sched_max_nodes = 0;
+    ggml_backend_sched_eval_callback sched_cb_eval = nullptr;
+    void * sched_cb_eval_user_data = nullptr;
+
+    void init_scheduler();
+    bool release_compute();
+
     // build a graph and allocate it in the buffers reserved by the warmup
     // the graphs change shape with the input, so a graph can need another layout than the last graph with the same size:
     // in that case its layout is planned first, the buffers only grow if the graph is bigger than the warmup graphs

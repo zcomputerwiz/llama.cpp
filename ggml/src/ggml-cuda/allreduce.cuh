@@ -7,6 +7,7 @@
 
 // Opaque pipeline context -- owns all pinned buffers, streams, and events.
 struct ggml_cuda_ar_pipeline;
+void ggml_cuda_ar_set_peer_slots(bool enabled);
 
 // Allocate a pipeline for n_devices GPUs.
 // devices[] holds the GPU device IDs in rank order.
@@ -42,7 +43,13 @@ bool ggml_cuda_ar_can_fuse_capture_add(const ggml_cuda_ar_pipeline * pipeline);
 bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * pipeline);
 void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2], int from, bool boundary);
 void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2]);
-cudaError_t ggml_cuda_ar_graph_reduce(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2], ggml_tensor * const * tensors);
+cudaError_t ggml_cuda_ar_graph_reduce(
+    ggml_cuda_ar_pipeline * pipeline,
+    const cudaStream_t streams[2],
+    ggml_tensor * const * tensors,
+    ggml_tensor * const * posts,
+    bool post_has_gate_chain,
+    size_t & reduce_index);
 
 static constexpr int GGML_CUDA_AR_MAX_HC_GATES = 64;
 

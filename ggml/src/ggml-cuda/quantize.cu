@@ -1,4 +1,5 @@
 #include "quantize.cuh"
+#include "mmq-few.cuh"
 #include "convert.cuh"
 #include <cstdint>
 
@@ -727,10 +728,9 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
     q.w = roundf(xi.w*d_inv);
     const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
 
-    // as in quantize_mmq_q8_1: the sum of the quantized values; the int warp_reduce_sum reduces the whole warp on Ampere+
     [[maybe_unused]] float sum = 0.0f;
     if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = d*warp_reduce_sum<8, true>(float(q.x + q.y + q.z + q.w));
+        sum = d*warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
     }
 
     const int s = iu / QK8_1; // sub-block
@@ -758,6 +758,32 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
             ((half2 *) ds)[2*(s % 2) + g % 2] = make_half2(d, sum);
         }
     }
+}
+
+static __global__ void hc_norm_pack(const float4 * x, const float4 * gamma, float4 * dst, int4 * packed, int nt, float eps) {
+    constexpr int threads = 512;
+    const int token = blockIdx.y;
+    const int i = blockIdx.x*threads + threadIdx.x;
+    const int j = token*4*threads + i;
+    float4 r = make_float4(0, 0, 0, 0);
+    if (token < nt) {
+        __shared__ float sums[threads/WARP_SIZE];
+        const float4 v = x[j];
+        const float4 m = gamma[i];
+        const float ss = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+        const float scale = rsqrtf(block_reduce<block_reduce_method::SUM, threads>(ss, sums)/2048 + eps);
+        r = make_float4(scale*v.x*m.x, scale*v.y*m.y, scale*v.z*m.z, scale*v.w*m.w);
+        dst[j] = r; // The gated stream mix also reads the normalized values.
+    }
+    int4 * yg = packed + (4*i/QK_K)*MMQ_FEW_Q8_1_INT4;
+    quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_D4, false>(r, yg, 4*i % QK_K, token);
+}
+
+void ggml_cuda_hc_norm_pack(const ggml_tensor * mul, int4 * packed, cudaStream_t stream) {
+    const ggml_tensor * norm = mul->src[0];
+    const ggml_cuda_kernel_launch_params params(dim3(4, MMQ_FEW_NCOLS), dim3(512), 0, stream);
+    ggml_cuda_kernel_launch(hc_norm_pack, params, (const float4 *) norm->src[0]->data, (const float4 *) mul->src[1]->data,
+            (float4 *) mul->data, packed, (int) mul->ne[2], ggml_get_op_params_f32(norm, 0));
 }
 
 // Each thread quantizes 4 values of one column, see quantize.cuh for the layouts.

@@ -428,6 +428,9 @@ extern "C" {
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
         bool meta_mtp_cache;   // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts [EXPERIMENTAL]
         bool batch_candidates; // batch multi-row vocabulary-sharded backend sampling candidates [EXPERIMENTAL]
+        bool dflash_local_h_nextn; // use the local GPU hidden-state input for DFlash [EXPERIMENTAL]
+        bool dflash_meta_async_copy; // order small DFlash Meta-to-CUDA copies with events [EXPERIMENTAL]
+        bool qwen4_indexer_indirect; // read pooled indexer keys through cell indices [EXPERIMENTAL]
         uint32_t qwen4_kv_bucket;    // Qwen4 tensor-split KV bucket size (0 = default/512, 256, 512, 1024 or 2048) [EXPERIMENTAL]
         int8_t   qwen4_kv_lookahead; // Qwen4 KV bucket lookahead (-1 = env/default, 0 = off, 1 = on) [EXPERIMENTAL]
 
@@ -1150,6 +1153,9 @@ extern "C" {
     // This is automatically done when using one of the functions below to obtain the computation results
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
+
+    // Release Qwen4 prefill compute buffers after all output consumers have finished.
+    LLAMA_API bool llama_reclaim_prefill_compute(struct llama_context * ctx);
 
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously

@@ -86,7 +86,7 @@ The six-slot repaired cache completed all runs. Without batching it reached 115.
 | Candidate batching | 124.78 | 61.7% | 32.88 ms |
 | MTP cache and candidate batching | 124.52 | 50.2% | 32.94 ms |
 
-The twelve-slot variants reported 428-447 graph reuses, 59-60 reallocations, and 70.08-70.44 MiB of MTP compute buffers across backends. Enabling the cache preserved generated text and draft acceptance within each batching setting, for both limits. The larger cache reduced reallocations and brought throughput close to the controls. These runs show a lifetime repair and no isolated throughput gain. The runtime switches remain opt-in. The scheduler suite passed 449/449 cases, including the new external-view regression test.
+The twelve-slot variants reported 428-447 graph reuses, 59-60 reallocations, and 70.08-70.44 MiB of MTP compute buffers across backends. Enabling the cache preserved generated text and draft acceptance within each batching setting, for both limits. The larger cache reduced reallocations and brought throughput close to the controls. These runs show a lifetime repair and no isolated throughput gain. The runtime switches were opt-in at this checkpoint. The scheduler suite passed 449/449 cases, including the new external-view regression test.
 
 Retest logs and CPU samples are in `%TEMP%` under `dmtp-lifetime-*` and `dmtp-lifetime12-*`.
 
@@ -147,7 +147,7 @@ Two RTX 3090s with NVLink, Unsloth Qwen4-35B-A3B UD-Q4_K_XL, Q4_0/Q8_0 KV, conte
 | AllReduce fusion | 98.51 / 97.98 | 96.31 / 96.31 | 2,110 / 1,934 |
 | Both | 97.49 / 96.67 | 97.72 / 99.08 | 2,132 / 2,037 |
 
-Each prompt produced identical output bytes and token IDs across all eight requests. Draft acceptance was 704/1,275 on the short prompt and 716/1,225 on the long prompt. Mean host CPU during individual decode runs was 21.1-41.8%. FA alone led on the long decode workload. The short decode and long prefill differences were small or inconsistent, and the AllReduce fusion did not improve on FA alone. Both switches remain opt-in.
+Each prompt produced identical output bytes and token IDs across all eight requests. Draft acceptance was 704/1,275 on the short prompt and 716/1,225 on the long prompt. Mean host CPU during individual decode runs was 21.1-41.8%. FA alone led on the long decode workload. The short decode and long prefill differences were small or inconsistent, and the AllReduce fusion did not improve on FA alone. AllReduce fusion remains opt-in.
 
 The separate 128-token Nsight traces confirmed that the common 256-dimension Stream-K fixup ran 1,667 times in each arm and averaged 21.47 us with the stock implementation and 14.07 us with shared factors. CUDA graph replay selected the fused Qwen4 hyper-connection path 4,318 times across GPU ranks. NVLink data TX advanced by about 4.19 GiB on each GPU in each capture. During the last active second of each trace, CUDA recorded about 4,500-5,000 stream waits and 171-192 graph launches. API duration includes waiting on GPU work. Ranked GPU time still put small quantized matmuls, routed expert matvecs and AllReduce first during that interval.
 
@@ -210,13 +210,41 @@ The verifier graph was captured 32 times, once at every padded KV length from 9,
 
 ### KV bucket and CUDA graph preparation
 
-- Qwen4 tensor split defaults to 512-token KV buckets. Set `LLAMA_QWEN4_KV_BUCKET=256` to restore the previous extent. In single-sequence runs, the indexer's pooled extent follows the KV bucket while retaining its sentinel slot. Shared draft KV views follow the source cache.
+- Qwen4 tensor split defaults to 1,024-token KV buckets in single-sequence contexts of at least 128K and 512 elsewhere. Set `LLAMA_QWEN4_KV_BUCKET=512` to select the previous default or `256` for the original extent. In single-sequence runs, the indexer's pooled extent follows the KV bucket while retaining its sentinel slot. Shared draft KV views follow the source cache.
 - `GGML_CUDA_META_PARALLEL_CAPTURE=1` prepares the two ranks concurrently for large unified graphs. Both ranks must finish preparation before replay. `GGML_CUDA_META_PREP_STATS=1` with `--log-verbosity 4` reports capture, instantiation, and the caller's wait for deferred preparation.
-- `GGML_CUDA_META_PREPARE_WARMUP=1` records the new shape after its first eager pass is queued and prepares those graph executables on the host in the background. The next compatible replay consumes the prepared pair. The cache joins pending preparation before destroying an entry or checking its captured buffer generations for reuse.
+- On Windows event graphs with two SM86 devices, background preparation records a new shape after its first eager pass is queued and prepares its executable on the host in the background. Elsewhere `GGML_CUDA_META_PREPARE_WARMUP=1` requests background preparation. The next compatible replay uses the prepared executable. The cache joins pending preparation before destroying an entry or checking its captured buffer generations for reuse.
 - `LLAMA_QWEN4_KV_LOOKAHEAD=1` selects the next 512-token extent up to 16 occupied cells early so the same warmup path can prepare it before the nominal boundary. This uses the larger masked extent during those steps. It does not build a separate future llama scheduler graph while replaying the smaller extent.
 - Standalone Windows `llama-server` now requests Above Normal at startup. `--prio 0` explicitly requests Normal.
 
 Before the pooled indexer was aligned to the KV bucket, the 512-token trial decoded at 126.20-126.48 tok/s versus 116.24 tok/s at 256, with different tokens and speculative acceptance. That intermediate trial still captured 33 large verifier graphs because the indexer changed shape independently. Parallel rank preparation reduced median wall time per large capture from 64.95 ms to 46.38 ms under approximately 68% host CPU load. The final aligned build and long comparison are under `%TEMP%\llama-ampere-buckets-20261207\final`. Full-model measurements of the aligned build and live priority verification were pending at this checkpoint.
+
+### Upstream QSA row lists and CUDA fixes
+
+Backported CUDA integer subwarp reduction and RMSNorm/MUL/RoPE fusion correctness fixes from `648018d44` and `5feeada59`. Ported the Qwen4 QSA K/V row-list path from `d521ac526` against the branch's Meta scheduler, incremental QSA inputs, and Flash Attention changes. The port reuses the existing K/V row-list kernels and shares the row index list across Meta ranks. Each GPU passed 57 top-k row selection cases and 30 selected attention cases, including Q4_0 K / Q8_0 V with one query per list and grouped prefill. The backend scheduler, sampler, and Qwen4 layer-capture tests passed.
+
+The A/B/B/A used two RTX 3090s with NVLink, tensor split, the 122,083-token coding prompt, 8,192 output tokens, DFlash2 depth 7, the bounded MTP cache and both grouped-MoE thresholds at 4, with 256K context and a 2,048-token microbatch and full-depth loop tail.
+
+| Run order | Prefill tok/s | Decode tok/s | Mean CPU prefill / decode | Drafts accepted / proposed |
+|---|---:|---:|---:|---:|
+| Row lists | 3384.06 | 118.43 | 34.9% / 30.8% | 6305 / 13202 |
+| Mask | 3318.93 | 130.70 | 39.0% / 33.5% | 6501 / 11828 |
+| Mask | 3316.08 | 123.90 | 40.0% / 52.1% | 6501 / 11828 |
+| Row lists | 3321.19 | 105.42 | 50.4% / 100.0% | 6305 / 13202 |
+
+Both token streams repeated within their mode and both recovered every planted label. The row-list stream differed from the mask stream from the first token, and its lower draft acceptance increased the number of verifier rounds. In the first pair, estimated decode time per verifier round was 36.65 ms with row lists and 37.06 ms with the mask. The reverse pair ran under different host loads, including sustained CPU saturation. The mask remains the default. The raw runs are under `%TEMP%/llama-event-graph-20261207/upstream-qsa-ab-20261210` and the backend tests are under `upstream-qsa-port-20261210`.
+
+The final build keeps `LLAMA_QWEN4_QSA_ROWS` opt-in. Set it to `1` for all eligible batches or `prefill` to use grouped lists only for larger batches. The prefill setting now retains the mask for batches of up to 64 tokens total; the historical comparison below used the older limit of eight tokens per sequence and 64 tokens total. Leave the variable unset for the mask path. The existing `LLAMA_KV_ROWS_DISABLE` override disables row lists.
+
+| Final build | Prefill tok/s | Decode tok/s | Mean CPU prefill / decode | Drafts accepted / proposed |
+|---|---:|---:|---:|---:|
+| Prefill row lists | 3328.08 | 127.57 | 49.0% / 38.2% | 6497 / 11856 |
+| Mask default | 3125.44 | 129.00 | 82.9% / 41.0% | 6501 / 11828 |
+
+The prefill-only mode recovered most of the draft acceptance, and the final mask run matched the initial mask runs token for token. Host load differed substantially during prefill, so the final pair does not establish a prefill gain. All modes recovered the three planted labels. The extracted C++ from the sampled full-row, prefill-row and mask responses failed the MSVC syntax check in every mode. The final build passed the scheduler, sampler, and Qwen4 layer-capture tests again. The mode checks and syntax logs are under `%TEMP%/llama-event-graph-20261207/upstream-qsa-modes-20261210` and `upstream-qsa-port-20261210`.
+
+On 2026-12-10, tightened the `prefill` mode gate so every batch of at most 64 tokens uses the mask, including 9-64 token batches that previously selected grouped row lists. The full CUDA build and 467/467 scheduler tests passed. On the 122,083-token prompt and 8,192-token generation, one prefill-row run reached 3,505.45 prefill and 143.36 decode tok/s at 22.7% and 24.7% machine CPU. The following mask control reached 3,441.74 and 142.46 tok/s at 26.4% and 19.0% CPU. Both recovered all three labels, but row mode differed from the control at token 1 and changed acceptance from 6,582/11,258 to 6,622/10,980. The ordinary workload uses 2,048-token prefill batches and at most eight-token verifier batches, so it does not exercise the new 9-64-token boundary. Keep prefill rows opt-in: one pair with different outputs and CPU loads does not establish a throughput or quality benefit. Results and CPU samples are in `%TEMP%/llama-event-graph-20261207/prefill-rows-gate-20261210`.
+
+An ascending-cell QSA list without the dense mask is a candidate for further work, not a proven token-identical fusion. It must deduplicate overlapping picks and tail cells, match the original mask for every query and cache layout, and preserve the attention kernel's effective accumulation behavior. Compare selected sets and attention outputs on both GPUs before a long generation; ascending order alone does not prove equal output. Do not replace Windows event-graph dependencies with peer spin waits based only on gap duration: establish forward progress under graph replay, rank delay, warmup, and competing GPU work first.
 
 ### Host dispatch at 122K context
 
@@ -234,6 +262,484 @@ Each Meta subgraph now sizes its host graph and hash table for its own segment, 
 All four runs matched all 8,192 token IDs and accepted 6,582 of 11,258 drafts. The scheduler passed 456/456 tests in each of the event graph copy, event graph peer-read, segmented peer, and segmented host modes. The decode ranges overlap. Keep the metadata sizing change as an allocation improvement. Process-wide private memory varied across runs, so it does not isolate the change. Each run recorded 189 synchronous four-segment and 33 synchronous two-segment event graph captures. Raw results and CPU samples are under `%TEMP%\llama-event-graph-20261207\host-gap\meta-capacity`.
 
 A 2,048-output-token diagnostic with the same prompt, `GGML_CUDA_GRAPH_DEBUG=1` and verbosity 5 recorded 150 four-segment captures across nine shape keys. One key alone accounted for 120 captures and 119 warmup resets. The reset occurs when captured node properties change under the same shape key. Measure which properties change and whether the same sets recur before adding graph cache entries. The debug log is in `%TEMP%\llama-event-graph-20261207\host-gap\meta-debug`.
+
+### Gemini host-path follow-up
+
+Gemini evaluated async Meta host uploads, CUDA executable graph updates and broader cache reuse, cached attention-mask rows, and incremental QSA pool metadata. Their 122,083-prompt-token, 8,192-output-token run reached 3,117.63 prefill tok/s and 114.47 decode tok/s at 47.3% and 44.1% mean host CPU. All generated token IDs matched the established reference. The 2,048-token graph diagnostic recorded fewer warmup resets with the revised cache key, while the number of four-segment captures stayed close to the previous probe.
+
+The verification rebuilt the Windows targets and ran the long request against the candidate and the saved reference binary from before the per-segment Meta allocation change. Both generated the same 8,192 token IDs, retrieved all three labels, and accepted 6,582 of 11,258 drafts.
+
+| Build | Prefill tok/s | Decode tok/s | Prefill CPU | Decode CPU |
+|---|---:|---:|---:|---:|
+| Saved reference | 3170.89 | 119.55 | 22.5% | 17.2% |
+| Gemini candidate | 3310.04 | 123.84 | 22.4% | 17.9% |
+
+The candidate recorded 5 two-segment and 177 four-segment synchronous captures. The saved reference recorded 33 and 189. Deferred graph preparation waits totaled 46.7 ms on the candidate and 128.1 ms on the reference. These totals cover the full request.
+
+The Meta uploader uses the synchronous setter for partial tensors, which owns the temporary contributor data. The scheduler test covers offset writes to ordinary and repeated shards along axes 0 and 1. Set `GGML_META_SYNC_HOST_INPUT=1` to compare the scheduler's original synchronous path with batched async copies on the same build. Run logs and half-second CPU samples are under `%TEMP%\llama-event-graph-20261207\host-gap\gemini-verify`.
+
+| Upload mode and run order | Prefill tok/s | Decode tok/s | Prefill CPU | Decode CPU |
+|---|---:|---:|---:|---:|
+| Synchronous | 3227.64 | 121.87 | 18.9% | 15.3% |
+| Async | 3285.93 | 120.90 | 23.3% | 24.6% |
+| Async | 3258.95 | 118.04 | 30.9% | 36.2% |
+| Synchronous | 2830.53 | 116.51 | 98.3% | 27.6% |
+
+The four runs matched all token IDs and draft acceptance. The first pair measured 1.8% faster prefill with async uploads, with decode within 1%. Host CPU saturation during the final prefill makes the reverse pair unsuitable for quantifying that gain. Async remains the default, with the synchronous setting for comparisons. All four CUDA scheduler modes passed 457/457. These long runs exercised DFlash2.
+
+### Current DFlash2 late-decode trace
+
+The profiled build included the Gemini host changes and bounded MTP cache. It used the 122,083-token prompt, 8,192 generated tokens, two loop passes, a 2,048-token full-depth tail and target microbatch, a 1,024-token KV bucket, DFlash2 depth 7 with its MTP first stage, and async Meta uploads. The run matched all token IDs and accepted 6,582 of 11,258 drafts. It reached 111.43 decode tok/s under node-level tracing and 37.3% mean host CPU during decode. The 5.10-second capture began around output token 4,800, with 44.1% mean host CPU and a 31–68% range in the half-second samples.
+
+- Both GPUs had no traced kernels or copies for 1,778 ms (34.9% of the window). GPU 0 alone had 599 ms of work, GPU 1 alone had 319 ms, and both had 2,401 ms. The draft scope accounted for 283 ms of the GPU-0-only time.
+- In the 701 ms of common gaps of at least 100 us, 566 ms elapsed before the CUDA call supplying the next work began. Eleven llama graph rebuilds accounted for 186 ms of this time. Eight MTP first-stage rebuilds took 148 ms, two DFlash2 second-stage rebuilds took 10 ms, and one verifier rebuild took 29 ms. Input setup accounted for another 77 ms, including 51 ms in the DFlash2 stage. Host accept sampling took 0.76 ms across 102 rounds. The verifier output wait overlapped 800 of its 988 ms with recorded GPU work.
+- All 101 large dual-rank verifier graphs started executing before their launch API returned. The median interval from API entry to the first recorded node was 131 us in this node-level trace. CUDA graph instantiation totaled 48 ms across 13 calls.
+- The two ranks spent 47.3% and 47.6% of kernel-active time with fewer total launched blocks in flight than their 82 SMs. This is a conservative grid-size bound. Hardware warp occupancy counters were unavailable in this session. Few-row quantized matmuls led aggregate kernel time at 1,819 ms summed across the GPUs, including 474 ms in grids with fewer than 82 blocks. Floating-point matmuls and radix selection were the next largest contributors among small grids.
+
+Inspect the MTP first-stage graph reuse keys and allocations before changing the verifier. For kernel work, test the few-row quantized matmuls and nearby operations with fixed inputs. The temporary timing markers were removed and the normal server was rebuilt. Raw data is under `%TEMP%\llama-event-graph-20261207\current-decode`.
+
+### MTP graph reuse and DFlash2 input packing
+
+The 122,083-token prompt and 8,192-output-token DFlash2 depth-7 workload replayed the same verifier rounds with a 1,024- or 2,048-token KV bucket on the DMTP first-stage MTP context. The verifier and DFlash2 tail kept their original settings. All four runs matched the full token stream and accepted 6,582 of 11,258 drafts. The 1,296 logged top-three MTP candidate IDs, probabilities, and scores also matched exactly between the first control and the wider-bucket run.
+
+| Run order | First-stage KV bucket | Prefill tok/s | Decode tok/s | Mean decode CPU |
+|---|---:|---:|---:|---:|
+| Control | 1024 | 3286.56 | 119.00 | 33.1% |
+| Wider bucket | 2048 | 3351.01 | 118.99 | 35.0% |
+| Control repeat | 1024 | 3304.33 | 118.13 | 29.6% |
+
+At the KV boundary near position 126,976, the MTP context missed once for each catch-up width from 1 through 8 tokens as its attention and pooled-indexer inputs changed shape. The wider bucket reduced misses from 12 to 8 over the instrumented 2,000-position interval. It did not resolve a throughput gain, so the experiment retains the original bucket setting.
+
+In the separate setters and allocation probe, 12 MTP misses took 176.3 ms across setup, reset, model graph construction, and scheduler allocation. Scheduler allocation accounted for 174.2 ms and model graph construction for 1.7 ms. Time the allocator's split, reserve, buffer allocation, and synchronization phases separately before choosing a reuse strategy. The DFlash2 base/SWA attention input setter accounted for 188.5 ms out of roughly 190.5 ms of timed DFlash2 input work over the window. Measure the base and SWA masks separately before changing the representation or staging path. Logs with the candidate scores, CPU samples, and phase timings are under `%TEMP%\llama-event-graph-20261207\host-gap\mtp-reuse`.
+
+### Host allocation and attention input plan
+
+1. Break down MTP cache misses at the 1,024-token boundary. Time backend split planning, synchronization, CPU reservation, device and pinned-host buffer allocation, and Meta view setup separately. Record per-slot byte sizes and distinguish first use from eviction or growth. Use the same verifier inputs and candidate scores as the previous probe.
+2. Target the largest allocation phase. If buffer growth dominates, give the common small MTP batch shapes reusable storage sized for the current and upcoming KV extent. Use a byte budget, retain the 16-token limit, and keep bulk prefill on the primary scheduler. If the fence dominates, retire a slot behind a completion event and reuse it after the event fires. If split planning or view setup dominates, cache the compatible plan with its graph-owned views. Try preparing one upcoming bucket during verifier execution only after graph preparation can be isolated from the live scheduler and KV state.
+3. Time base and sliding-window input packing separately inside the DFlash2 attention setter. Measure row selection, mask filling, and uploads. First test retaining stable row metadata and updating only rows affected by appends, rollback, or shifts. For the single-slot path, test a batched GPU kernel that expands compact positions and bounds into the exact masks. Compare against vectorized host fills. If uploads still cause a host fence, use two pinned staging slots with copy-completion events and reuse each slot after its event.
+4. Compare each change independently with the established 122,083-prompt-token and 8,192-generated-token DFlash2 run. Check mask and index parity across a bucket boundary, rejected drafts, and sliding-window wrap. Check draft IDs and scores on the same verifier inputs, token output, peak VRAM, CPU load, and the median and p95 of boundary stalls. Run the scheduler and sampler tests and repeat under comparable CPU load before enabling a candidate by default.
+
+### Meta split-state and DFlash2 mask experiments
+
+The detailed MTP probe attributed 117.9 ms to tensor binding across 12 misses. Reservation took 12.9 ms, split planning 0.45 ms, and the explicit allocator fence 0.03 ms. Within binding, resolving Meta split state dominated. The graph-owned tensor initializer assigned its slice pointer after caching the tensor metadata. Subsequent lookups saw a stale snapshot and cleared split-state entries for the entire buffer.
+
+Refreshing the still-valid snapshot at the pointer assignment reduced invalidations from 1,454 to 10 across ten matched late-decode allocations. Median allocator time fell from 11.67 to 1.80 ms, and the largest sampled miss fell from 13.52 to 3.59 ms. Split-state resolution fell from 99.12 to 2.95 ms in the sample. Decode increased from 119.43 to 121.06 tok/s at 30.5% and 30.7% mean decode CPU. Peak dedicated memory matched to the sample resolution at 20,160 and 18,836 MiB on the two ranks. The runs matched all 8,192 tokens and accepted 6,582 of 11,258 drafts.
+
+The DFlash2 input breakdown measured 135.9 ms for the base attention mask, 24.5 ms for the sliding-window mask, and less than 1 ms for their index setters over the sampled interval. Uploading one non-causal base row and repeating it on the GPU produced exact sampled mask rows and the same token stream. Median host mask preparation fell from 297–299 to 248 us, while decode was 121.59 tok/s against 121.66–122.69 for the controls. The GPU expansion experiment was removed.
+
+The kept DFlash2 change allows the existing sequence bitmap path for non-causal 2D positions. Base mask visibility in that case depends on sequence membership. Median preparation fell from 308 to 70 us and p95 from 409 to 90 us over 432 sampled masks per run. All eight rows matched byte for byte in each of 56 checks. The bitmap run reached 125.05 decode tok/s with mean decode CPU at 18.5%.
+
+The final combined validation used tensor split on two RTX 3090s, two model loops, DFlash2/DMTP depth 7, a 2,048-token full-depth prefill tail and microbatch, 1,024-token KV buckets, and a 256K context. The 122,083-token prompt ran at 3,404.08 tok/s and the 8,192-token decode at 125.63 tok/s. Mean host CPU was 22.7% during prefill and 19.1% during decode. Peak dedicated memory matched the allocator control on both adapters. All generated token IDs and all 1,296 sampled candidate IDs, probabilities, and scores matched the reference exactly. The decode rate is a single observation under lighter CPU load than the allocator A/B pair above.
+
+The normal server binary was rebuilt after removing the probes. The backend scheduler, backend sampler, and Qwen4 layer-capture tests passed. Logs and CPU/VRAM samples are under `%TEMP%/llama-event-graph-20261207/host-gap/allocator-attn`.
+
+### DFlash2 first-fork coverage
+
+An observation-only probe recorded the DFlash2 stage of DMTP on the same 122,083-token prompt and 8,192-token greedy generation. All output token IDs and draft acceptance (6,582 of 11,258) matched the reference. The probe recorded 1,609 lattice starts and matched each to the emitted target token at its absolute position. Confidence is normalized over the selector's 16 candidates. Mean decode CPU was 36.5% during the instrumented run and 19.1% during the reference. Use the reference rate of 125.63 tok/s to price the extra work, rather than interpreting the probe throughput as tree overhead.
+
+At the first position with confidence at or below 30%, 401 verifier steps would have widened. The target reached the fork in 123 steps and chose a token other than the primary draft in 97. Verifying a matching alternate row could commit one more token beyond the correction token already returned by the linear verifier.
+
+| Total choices at the fork | Alternate hits out of 97 | Extra commits per widened step | Break-even extra time per widened step |
+|---:|---:|---:|---:|
+| 2 | 18 | 0.045 | 0.36 ms |
+| 4 | 34 | 0.085 | 0.67 ms |
+| 8 | 55 | 0.137 | 1.09 ms |
+
+With one extra continuation row per alternate, the lattice predicted a matching continuation in 8, 20, and 29 of those hits. That raises the projected budgets to 0.52, 1.07, and 1.67 ms, respectively, at the cost of more verifier rows. The budget is the total projected extra commits divided by the reference tokens/s and the number of widened steps. This replay holds the original draft trajectory fixed and does not measure wider-batch latency.
+
+Keeping the row count fixed by replacing the farthest linear row with one alternate at 30% recovered 18 tokens and lost 3. The same replay at 50% recovered 83 and lost 29, yielding 54 net tokens and a 0.58 ms budget on 741 changed steps. This is the smallest useful pilot if tree verification is revisited. Broadening to eight choices at 30% projects only 0.67% more useful tokens at zero extra cost. Keep the linear verifier for now. Raw logs, CPU samples, and the threshold sweep are under `%TEMP%/llama-event-graph-20261207/host-gap/fork-coverage`.
+
+### Verifier SM utilization
+
+Nsight Systems 2026.6.1 captured 3.13 seconds near output token 4,800 of the same long workload. CUDA reports 82 SMs per adapter. Q8_0 few-row matmuls with fewer than 82 blocks took 168 ms on rank 0 and 141 ms on rank 1 in summed kernel time. The two common small grids had 17 and 32 blocks and 68 KiB of shared memory per block. Grouped Q4_K gate/up and Q6_K down kernels had 2,048 launched blocks and about 40 and 34 us median kernel time per rank. Launch geometry does not show how many routed blocks exit early or how many warps are eligible to issue.
+
+Matching the ordered collective launches by grid geometry gave 7,826 pairs. Rank 1 started later in about 52% of pairs, and absolute start skew was 8.5 us median and 37.0 us p95. Across both GPUs, 31% of the capture had no tracked kernel, copy, or memset. Several of the longest common gaps overlapped pinned-host allocation/free or CUDA graph setup. The capture averaged 43.6% host CPU during decode. Hardware counters for achieved SM occupancy and eligible warps were unavailable on both devices.
+
+On SM86, `GGML_CUDA_MMQ_FEW_SINGLE_STAGE=1` selects a one-stage shared-memory buffer for eligible Q8_0 and grouped Q4_K, Q5_K, and Q6_K few-row kernels when each warp has at most one chunk of work. It keeps the existing warp-to-output mapping and accumulation order. In the candidate trace, the grouped Q6_K down projection used 15 KiB per block instead of 45 KiB. The 32-block Q8_0 projection used 34 instead of 68 KiB. The 17-block, 8,192-by-260 Q8_0 hyper-connection projection has a longer reduction and was outside this optimization.
+
+| Matmul | Control medians across ranks | Single-stage medians across ranks |
+|---|---:|---:|
+| Grouped Q4_K gate/up | 40.22 us | 38.27-38.43 us |
+| Grouped Q6_K down | 34.19-34.27 us | 27.94-28.13 us |
+| Q8_0, 32 blocks | 5.34-5.70 us | 4.67-5.06 us |
+| Q8_0, 384 blocks | 21.54-21.95 us | 18.72-18.75 us |
+
+In the first unprofiled A/B/B/A series, control ran at 116.66 and 119.32 decode tok/s with 52.9% and 31.8% mean decode CPU, and single-stage ran at 110.29 and 115.41 tok/s with 80.1% and 57.8% CPU. All runs matched the 8,192 reference token IDs and accepted 6,582 of 11,258 drafts. The selected backend operation suite passed 145 cases per GPU, and the scheduler, sampler, and Qwen4 layer-capture tests passed.
+
+After rebuilding with only the single-stage change, the final control and candidate ran at 115.61 and 115.02 decode tok/s with 49.7% and 60.5% mean decode CPU. All eight long runs, including the two profiled runs, matched the reference tokens and draft acceptance. The kernel savings are measurable, and the varied host load leaves the end-to-end effect unresolved. The single-stage path is now enabled for eligible SM86 shapes.
+
+The existing MMVQ path increased the grid of the 8,192-by-260 Q8_0 projection from 17 to 130 blocks. With 24 distinct weight matrices in the graph to avoid measuring one L2-resident layer, eight-row MMQ replay took 11.72-11.78 us per projection across the ranks. MMVQ took 16.32-17.94 us including packing and replay. The five-row case also regressed on both GPUs. The alternate dispatch was removed. The full-model captures, per-rank launch analysis, and isolated A/B are under `%TEMP%/llama-event-graph-20261207/profile-sm-20261209`.
+
+### Split-K and independent projections on SM86
+
+The elevated 8.11-second decode capture recorded hardware counters on CUDA0. GPU Active averaged 75.0%, SMs Active 36.5%, and Compute Warps in Flight 8.95% of capacity across the capture and 9.99% inside the verifier windows. The profiler returned `NVPA_STATUS_INVALID_ARGUMENT` for CUDA1 counters. Both devices have CUDA kernel traces.
+
+The 8,192-by-260 Q8_0 projection launches 17 blocks per rank. With 24 distinct weight matrices and five or eight verifier rows, contiguous four-way split-K brought replay from 11.70-11.76 us to 9.46-9.54 us across the two GPUs, including the reduction kernel. The maximum synthetic output delta was 3.34e-6. The long workload used 122,083 prompt tokens and requested 8,192 generated tokens with DFlash2 depth 7, the two-loop setting, tensor split, and blocking CUDA sync.
+
+| Run order | Prefill tok/s | Decode tok/s | Mean decode CPU | Accepted / proposed |
+|---|---:|---:|---:|---:|
+| Control | 3350.54 | 136.43 | 18.6% | 6501/11828 |
+| Contiguous split-K | 3421.36 | 131.11 | 17.9% | 6455/12146 |
+| Contiguous split-K | 3474.34 | 131.24 | 22.6% | 6455/12146 |
+| Control | 3419.58 | 136.08 | 17.7% | 6501/11828 |
+
+The two control streams matched. The two candidate streams matched each other and first diverged from the control at token 44. Mean decode throughput dropped 3.7% with this variant, so it was discarded. Artifacts are under `%TEMP%/llama-event-graph-20261207/decode-sm-metrics-20261210-000710`, `sm86-split-k-20261210`, and `sm86-split-k-ab-20261210`.
+
+Moving each of the original four warp stripes into its own block retained the original accumulation order. The ordered device reduction kept the isolated outputs byte-identical. Median replay was 10.18-10.31 us versus 11.69-11.77 us in its control. In the long A/B/B/A, every run matched all 8,192 token IDs and accepted 6,501 of 11,828 drafts.
+
+| Run order | Prefill tok/s | Decode tok/s | Mean decode CPU |
+|---|---:|---:|---:|
+| Control | 3395.39 | 128.95 | 39.8% |
+| Fixed-order split-K | 3453.71 | 135.47 | 21.2% |
+| Fixed-order split-K | 3377.06 | 136.42 | 23.3% |
+| Control | 3418.02 | 122.20 | 66.6% |
+
+The fixed-order runs landed near the 136.08-136.43 tok/s controls from the earlier, quieter comparison. The later controls ran under heavier host load. The long throughput data cannot isolate the effect of the kernel change. Artifacts are under `%TEMP%/llama-event-graph-20261207/sm86-split-k-exact-20261210` and `sm86-split-k-exact-ab-20261210`.
+
+An isolated one-device CUDA graph replayed Q8_0 projection pairs sharing one input with five or eight verifier rows. A second stream forked before the pair and joined before the next pair. Timing includes both activation packs and the graph dependencies. All compared outputs were byte-identical.
+
+| Outputs per pair | Sequential replay | Two-stream replay |
+|---|---:|---:|
+| 512 + 512 shared expert shape | 12.90-12.97 us | 10.14-11.07 us |
+| 4096 + 256 attention projection shape | 21.66-21.88 us | 19.44-19.91 us |
+
+All shapes had 2,048 input values per row. The trace showed 56 adjacent shared expert pairs per rank in a verifier graph, equivalent to roughly 0.1-0.15 ms per replay from the isolated timings. The large and small attention projections have intervening nodes in the model graph and were left out of the production-graph test. Isolated artifacts are under `%TEMP%/llama-event-graph-20261207/sm86-overlap-20261210`.
+
+The Windows two-rank event graph forked 56 adjacent shared expert pairs per rank and joined each pair before SwiGLU. The captured kernels overlapped for about 0.22 ms per rank per verifier replay. The split-K version used 68 single-warp blocks and 17 KiB of shared memory per block. The original projection took 10.14-10.21 us per rank. In the combined run, the split projection and its ordered reduction took 9.34-9.38 us from matmul start to reduction end.
+
+| Nsight run order | Matched verifier replays | Median replay | p95 replay | Decode tok/s | Mean decode CPU |
+|---|---:|---:|---:|---:|---:|
+| Shared expert overlap | 207 | 28.576 ms | 29.473 ms | 122.07 | 45.0% |
+| Control | 205 | 28.707 ms | 29.502 ms | 123.03 | 35.7% |
+| Overlap and fixed-order split-K | 208 | 28.697 ms | 29.636 ms | 126.96 | 24.7% |
+
+Each compared replay contained 226 all-reduce additions. All three runs matched all 8,192 generated token IDs and accepted 6,501 of 11,828 drafts. Overlap shortened the median replay by 0.131 ms (0.46%). Adding split-K increased median internal gaps from 3.249 to 3.431 ms, and the combined median replay was within 0.010 ms of the control. Host load varied across runs and the measured replay gain is too small to establish a decode throughput gain from the end-to-end timing. The regular dispatch stays in use. The two-stream and fixed-order split-K prototypes, CUDA traces, and replay analysis are under `%TEMP%/llama-event-graph-20261207/sm86-meta-overlap-20261210` and `sm86-meta-overlap-trace-20261210`.
+
+The hidden-state handoff control reached 128.42 decode tok/s at 41.3% machine CPU with 6501/11828 drafts accepted. The local-tensor candidate reached 139.68 tok/s at 31.3% CPU with 6591/11200 accepted. Outputs first differ at token 232. The candidate is opt-in via --dflash-local-h-nextn pending direct row comparison, repeated runs, and a trace of the 64.03 MiB copy. Results are in %TEMP%/llama-event-graph-20261207/handoff-ab-20261210.
+
+The following experimental CLI switches are implemented disabled by default: --dflash-local-h-nextn, --qwen4-indexer-indirect, --dflash-meta-async-copy and --cuda-ar-peer-slots. The indexer path is restricted to single-sequence Qwen4 with CUDA Meta devices and F32 or Q4_0 indexer storage. The selector path changes small Meta-to-CUDA transfers only. The peer-slot path uses separate 32 KiB outbound buffers and explicit per-slot consumer events.
+
+On 2026-12-10 the server and backend test targets built and all switches appeared in server help. The four indirect indexer cases passed on CPU and each RTX 3090 for F32 and Q4_0. The scheduler suite passed 467/467, including eight small Meta-to-CUDA copy configurations and a 32 KiB peer-slot test with repeated and queued unified graph replays. A short deterministic model smoke test with the loop and DFlash2 enabled generated the same 256-token text with all three new switches off and on; both accepted 179 of 527 drafts. Logs and responses are in %TEMP%/llama-event-graph-20261207/gpu-correctness-* and test-sched-peer-selector-20261210.log. This smoke test does not establish which eligible branches were taken in the model, long-context parity, cross-replay stress safety, or performance. Keep the switches opt-in pending those checks.
+
+Later on 2026-12-10, `LLAMA_OPT_PATH_LOG=1` confirmed Q4_0 indirect indexing, the small async Meta-to-CUDA copy, and 32 KiB AllReduce peer-slot graph capture together in the actual long workload. The usual 122,083-token prompt and 8,192-token greedy decode used 256k context, tensor split, loop 2 with a 2048-token prefill tail, and DFlash2 n_max 7. All seven runs returned the same 8,192 token IDs, retrieved all three context labels, and accepted 6,582/11,258 drafts. This is parity with the control, not an independent proof of generated code correctness or of arbitrary concurrent replay safety.
+
+| Mode | Prefill tok/s | Decode tok/s | Machine CPU prefill/decode |
+|---|---:|---:|---:|
+| Combined | 3374.34 | 143.81 | 22.8% / 17.0% |
+| Control | 3411.91 | 142.93 | 32.2% / 18.7% |
+| Peer slots | 3435.30 | 140.29 | 29.3% / 21.0% |
+| Indirect indexer | 3408.66 | 147.31 | 21.7% / 16.9% |
+| Async selector | 3469.89 | 146.49 | 21.0% / 11.7% |
+| Combined | 3325.61 | 139.61 | 28.9% / 31.1% |
+| Control | 3337.04 | 138.88 | 44.5% / 31.3% |
+
+Logs, raw output and CPU samples are under `%TEMP%/llama-event-graph-20261207/opt-path-long-20261210`. A similar-load combined/control pair differs by 0.73 decode tok/s, while CPU load varied substantially across the individual trials. These measurements do not establish a reliable performance win; keep the switches opt-in.
+
+With `--qwen4-indexer-indirect --dflash-meta-async-copy --no-cuda-ar-peer-slots` and `LLAMA_DMTP_DEVICE_STATE_EARLY=1`, one further long run confirmed the early update was active and produced the same 8,192 tokens, all three labels, and 6,582/11,258 draft acceptance. It measured 3,252.15 prefill tok/s and 149.08 decode tok/s, with 41.4% prefill and 15.4% decode machine CPU. The prior combined run at 17.0% decode CPU measured 143.81 decode tok/s. The configuration differs in two settings and this is one run, so the result does not isolate the effect of early update or peer slots. Logs, output, and CPU samples are under `%TEMP%/llama-event-graph-20261207/early-no-peer-slots-20261210`.
+
+### Meta external view pool exhaustion at 325K
+
+Two Unsloth runs at 325,000 context stopped during generation at `ggml_new_object`: a tensor metadata allocation needed 94,576 bytes from a 94,208-byte context. A focused scheduler test allocating 600 external views over one Meta buffer reproduced the exact 257th-view assertion. Meta compute tensor containers now add 256-tensor host metadata contexts as needed, preserve previously allocated tensor addresses, and reset the extra contexts with the existing rotating compute container. The CUDA build and 468/468 scheduler tests passed; the new test reads back all 600 views after growth.
+
+A full-model 325K run with Q4_0 K/V, tensor split, DFlash2 depth 7, loop 2, MTP cache, the vision projector and `-ub 2048` completed a 122K-token prefill but failed after 655 generated tokens when CUDA0 could not allocate 243.88 MiB. This was a separate VRAM failure, not the metadata assertion. With `-ub 512`, two successive requests in the same process each completed a 122,082-token prompt and 2,048 generated tokens without either failure. They use fresh prompts and do not prove prompt-cache or all sampler configurations. Logs are in `%TEMP%/llama-event-graph-20261207/meta-pool-325k-20261210` and `meta-pool-325k-ub512-20261210`.
+
+After testing, installed the matching `ggml-base.dll` into `D:/DeepThought/llama-p2p/build/bin/Release`, the directory used by Unsloth Desktop, with the prior DLL retained as `ggml-base.before-meta-pool-20261210.dll.bak`. The server, llama, ggml, CPU, and CUDA binaries in that directory matched the tested build before the replacement.
+
+### Qwen4 prefill compute buffer lifetime
+
+#### Decode VRAM follow-up (2026-12-11)
+
+The Unsloth crash after a 223,389-token prompt was a CUDA0 allocation failure during decode, even though target prefill reclamation had run. The last failed allocation requested 444.96 MiB. The log does not show the amount of VRAM still free. The earlier 325K-context validation used a 122K-token prompt and did not cover this occupancy.
+
+The existing `--no-mmproj-offload` option keeps the image encoder on CPU and completed a 224,409-token prompt plus 2,048 output tokens at 325K context. New disabled-by-default experiments `--mmproj-reclaim-compute` and `--qwen4-reclaim-mtp` reset the vision-only encoder scheduler and the MTP scheduler after prompt processing. The vision scheduler is rebuilt when another image is encoded; before a later image, the target and MTP decode schedulers are released if the target prefill transition is enabled. Audio and combined vision/audio encoders are excluded. A GPU vision run with both flags also completed the 224,409-token workload, with identical output token IDs and draft acceptance to the CPU-encoder run. Median sampled decode use was 23,321/21,207 MiB on GPU0/1; this is close to the GPU0 limit and does not prove the original request will fit.
+
+At 8K context, two successive image requests matched the control text and acceptance for each of the vision-only, MTP-only, and combined flags. GPU dedicated-memory samples after the first request were 14,933/13,325 MiB for control, 14,711/13,353 MiB for vision-only, 14,899/13,289 MiB for MTP-only, and 14,649/13,289 MiB for combined. These process-wide Windows counters include background activity. The loaded vision compute reservation was 248.10 MiB GPU plus 24.93 MiB CPU. Logs and comparison scripts are in `%TEMP%/llama-event-graph-20261207/decode-vram-image-isolation-20261211` and `decode-vram-223k-20261211`. These tests did not measure the DFlash scheduler independently.
+
+For the 224,409-token prompt, an isolated CPU-mmproj comparison measured median decode memory of 23,197/21,945 MiB without MTP reclamation and 22,463/21,207 MiB with it, savings of 734/738 MiB. The two runs generated the same 2,048 token IDs and accepted 1,368 of 4,746 drafts. Decode rates were 74.16 and 73.65 tokens/s, with mean machine CPU during decode 23.3% and 15.3% respectively; these are single runs under variable load. The GPU-mmproj plus both reclaim options reached 74.22 tokens/s and also matched token IDs and acceptance. CPU-mmproj plus MTP reclamation offers the most decode headroom tested; its image-encoding speed is a separate tradeoff.
+
+With CPU-mmproj, two successive test image requests completed in 7.14 and 6.11 seconds of prompt processing versus 2.27 and 1.40 seconds in the GPU control. They produced equivalent descriptions but different wording and draft acceptance, so image outputs are not bit-identical between CPU and GPU encoders. Raw logs and results are in `%TEMP%/llama-event-graph-20261207/decode-vram-image-cpu-20261211`.
+
+The final `build-p2p` server build passed 469/469 backend scheduler tests. The updated binaries have not been installed into the Unsloth Desktop binary directory.
+
+The normal fused `ggml_top_k_mask` output is `[n_kv, n_tokens]`, F16 with Flash Attention, and is mirrored on the two Meta ranks. At a 325,120-cell reservation it is 1,270 MiB per rank for 2,048 tokens, versus 4.96 MiB for eight tokens. The cited large-buffer TODO belongs to the non-fused scatter fallback, not the normal fused path. `sched_reserve` reserves a worst-case prefill graph and the allocator grows buffers but does not shrink them on the decode graph. Tensor lifetimes can reuse the larger allocation, so the difference between mask sizes is not necessarily the amount reclaimable from the whole buffer.
+
+On 2026-12-10, loaded the 325K tensor-split loop-2 DFlash2 setup with Q4_0 K/V, MTP cache and vision projector, then generated 128 tokens from a short prompt. Windows dedicated-memory counters measured GPU 0/1 at 19,367.4/17,016.9 MiB on load and 19,663.6/17,293.1 MiB after decode with `-ub 512`; with `-ub 2048` they measured 21,299.9/18,949.5 MiB on load and 21,632.1/19,261.7 MiB after decode. Target Meta compute reservation was 1,291.79 MiB versus 3,222.16 MiB per rank. This roughly 1,932 MiB difference includes other microbatch-dependent tensors and is not a mask-only or bit-identical A/B. Raw data is under `%TEMP%/llama-event-graph-20261207/qsa-mask-memory-20261210`.
+
+An opt-in decode transition that synchronizes outstanding work, safely retires the prefill scheduler and cached graphs, and allocates a right-sized decode scheduler could reclaim part of the reservation without changing the prefill microbatch. It must invalidate CUDA graph executables and scheduler-owned views before freeing buffers, preserve output and target-to-draft references, support later prompt processing by reallocating, and measure transient peak allocation. Test repeated requests, cached-prefix and multimodal paths, rejected drafts, exact token parity, dedicated VRAM, and decode throughput. No such reclamation has been implemented or proven yet.
+
+Implemented `--qwen4-reclaim-prefill` as a disabled-by-default single-slot Qwen4 tensor-split server experiment. After prompt sampling it synchronizes target and draft consumers, joins and clears target CUDA graph preparation and executables, invalidates graph results, and replaces the target scheduler. Before a subsequent large prompt it also clears the MTP cache and target compute buffers so the prefill graph can grow again. Unsupported backends leave the scheduler unchanged. The CUDA build and 469/469 backend scheduler tests passed, including CUDA graph-cache clearing and replay.
+
+On the 256K long workload, flag-off and flag-on runs matched all 8,192 token IDs and accepted 6,582/11,258 drafts. Median dedicated decode memory on GPU 0/1 fell from 20,134.0/18,809.6 MiB to 17,723.4/16,403.0 MiB. Prefill was 3,331.57 vs 3,347.67 tok/s and decode was 144.27 vs 142.05 tok/s; mean machine CPU during decode was 21.5% vs 30.6%, so the throughput difference is not isolated. Samples and responses are under `%TEMP%/llama-event-graph-20261207/reclaim-long-20261210`.
+
+After the final CUDA stream-map cleanup, a reverse-order repeat again matched all token IDs and draft acceptance. Flag-on/off decode was 145.45/145.25 tok/s at 22.0%/21.6% machine CPU, with the same respective median decode VRAM figures above. Prefill was 3,366.15/3,392.95 tok/s. This pair does not show a meaningful decode throughput change. A three-request cached-prefix and fresh-follow-up check also matched 256 tokens per request on the final build.
+
+At 325K, Q4_0 K/V, `-ub 2048`, loop 2, DFlash2 and vision projector, a short-prompt run went from 21,299.9/18,949.5 MiB after load to 18,283.4/15,916.9 MiB after decode. A 122K-prompt/2,048-generation test completed, but a second fresh request initially failed allocating the large prefill buffer; clearing the target and MTP graph caches before the next large prompt allowed two such requests to complete. Three shorter tests including a reused 3,252-token prefix and a fresh follow-up matched flag-off tokens and text. The 325K long tests do not prove parity against flag-off, because the flag-off `-ub 2048` run ran out of VRAM, and they do not establish how much memory remains free throughout long generation. Keep the option experimental and validate multimodal input and longer multi-request workloads before making it default. Logs are under `%TEMP%/llama-event-graph-20261207/reclaim-325k-20261210`, `reclaim-memory-325k-20261210`, and `reclaim-cached-prefix-20261210`.
+
+### Programming and math quality check
+
+On 2026-12-10, compared the current build using tensor split, loop 2 with a 2,048-token prefill tail, DFlash2 depth 7, early DMTP device state, indirect Qwen4 indexer, async DFlash handoff, and peer slots disabled against the same build and model using layer split, no loop and no speculative decoding. Both used greedy sampling and seed 42. Context was 256K for the current configuration and 32K for baseline; the longest prompt used 24,317 tokens.
+
+Both configurations passed four generated Python functions (lower bound, interval merging, longest unique substring, and bracket matching) against 600 identical seeded randomized inputs per function. Both produced C++20 solutions to the earlier long-context digest task that compiled with MSVC and passed the 12 saved reference cases. Both answered 7/8 arithmetic, algebra, fraction, combinatorics, probability, congruence, discount and recurrence questions correctly. For the recurrence `a_1=2, a_n=3*a_(n-1)+1`, both answered 163 instead of 67 for `a_4`. Two answers initially hit a 128-token cap and were rerun for both configurations at 512 tokens; both then answered correctly. Several answers included explanations despite a final-answer-only instruction. This small deterministic test is a sanity check, not a general quality benchmark. Responses and test harnesses are under `%TEMP%/llama-event-graph-20261207/quality-program-math-20261210` and `quality-program-math-retry-20261210`.
+
+### Decode follow-up in implementation order
+
+Use the two-RTX-3090 tensor-split DFlash2 depth-7 configuration with the 122,083-token prompt and 8,192 generated tokens. Keep loop depth, KV bucket, quantization, and optional kernels fixed. Measure unprofiled throughput and host CPU alongside short matched traces around late decode. Keep the current event-ordered and segmented fallback paths until each candidate proves parity and a benefit. Track token IDs, draft acceptance, prefill throughput, and peak dedicated memory.
+
+1. **Remove the full hidden-state handoff copy.** Label scheduler transfers with the source tensor and rank, then verify that the 207 off-graph 64.03 MiB copies come from the MTP hidden buffer. Resolve the consumer through its model devices and prefer a full-layout local tensor for the CUDA0 drafter, following the layer-input resolver. Preserve the Meta-to-simple producer wait and consumer completion record, including the synchronization fallback. Do not unwrap a physically sharded hidden tensor. Verify that the copy disappears and that repeated drafts, rejected drafts, readback, and buffer reuse remain correct across a KV boundary.
+2. **Remove the QSA pooled-key repack.** The verifier launches 14 large pooled-key gathers per rank, totaling about 1.02 ms per replay on CUDA0. Pass the pooled-cache view and cell IDs to an indexed lightning indexer path so its CUDA tile reads the needed rows directly. Keep existing CPU and non-indexed paths as references. Validate strides, interleaved key-gate storage, padding, pool reuse, and QSA row-list opt-ins. Compare index scores, selected cells and candidate IDs before measuring the full request.
+3. **Remove host synchronization between DFlash2's sharded head and local selector.** In the 17 adjacent replays of graph IDs 443 and 446, the median interval before the selector was 313.7 us with six small D2D transfers and six stream synchronizations. The selector itself spanned about 77 us. Instrument the split scheduler with tensor names and the reason for each synchronization. For GPU-resident compatible inputs, test grouping transfers and substituting producer/consumer events or same-stream ordering where slot lifetime allows it. Keep the selector on CUDA0 and preserve the lattice readback. If copies still dominate, test aliasing a local mirrored view of the compact gathered candidates or capturing the transfer and selector as part of the producer graph. Avoid duplicating the full selector weights. The two vocab-indexed predecessor/successor tables occupy 64.41 MiB each in the current GGUF, in addition to the 0.53 MiB hidden projection.
+4. **Prototype alternating outbound BF16 slots for the 32 KiB AllReduces.** The matched verifier cohort has 3.253 ms of median internal common gaps. The copy-to-add intervals provide a target for the experiment, and the trace alone cannot assign their entire duration to a copy/compute engine transition. The current two-slot mode alternates incoming copy destinations and is disabled when peer reads are enabled. For a separate 32 KiB peer-read candidate, use two outbound slots per rank (64 KiB per rank if allocated separately). Convert into slot `i % 2`, signal peer readiness, then add from the peer's matching slot after its ready event. Prevent overwrite until the last remote consumer of that slot has completed. Keep launch-boundary and mixed-size ordering explicit. Use the regular copy path for other sites and separate its staging storage from the live peer-read slots. Start with an explicit per-slot consumer dependency. Remove it from an interior site only after proving another graph dependency already orders slot reuse on both ranks. Compare with current alternating copies and single-slot peer reads. Require bit-exact BF16 wire results, repeated queued replays, a delayed rank, mixed sizes, graph rebuilds and segmented fallback. Measure verifier replay median and p95, GPU idle intervals, and full decode throughput before enabling it.
+5. **Address remaining measured overhead in separate changes.** Attribute graph-cache misses to topology, storage movement, reuse distance, or eviction per Meta context. Test a more discriminating logical key with the existing address and pool-generation checks. Then compare narrower F32 matmul tiles and exact batched top-k, preserving tie order. Consider pinned readback, mask generation on the GPU, and prefill capture bypass only where an annotated trace shows that the relevant work delays submission.
+
+The first four steps target separate paths. Do not sum their trace intervals as an expected throughput gain.
+
+### Common GPU gaps and pinned graph buffers
+
+In the 3.13-second verifier trace, 474 ms of the 965 ms with no tracked GPU operation fell between nodes of the same CUDA graph replay. Of that internal time, 457 ms was between the BF16 conversion, peer-copy, and reduction nodes. The gaps before and between the copy nodes were much longer than the recorded transfer of the 32 KiB payloads.
+
+The annotated control run separated the longer gaps between submissions. Across 84 verifier rounds, common gaps of at least 100 us outside a replay totaled 489 ms. About 382 ms elapsed before the CUDA call that supplied the next recorded work. The graph preparation scopes accounted for roughly 95 ms of the long gaps, and input setup for 35 ms. Host acceptance took 0.66 ms across the window. The draft and verifier submission also included short copies, graph dispatch, and waits that are excluded from the preparation and input figures.
+
+The existing `GGML_CUDA_AR_GRAPH_PEER_READ_BYTES=32768` removed the 32 KiB copy nodes from the verifier. Across 83 copy-path and 82 peer-read replays, each with 226 addition kernels, the median GPU graph span moved from 33.55 to 34.21 ms and internal gaps from 6.54 to 7.69 ms. The unprofiled copy and peer-read runs reached 119.98 and 120.07 decode tok/s at 29.5% and 27.2% mean host CPU. Both produced identical tokens and draft acceptance. Use the regular copy path for these shapes.
+
+The allocator annotation put all five pinned-host resizes in scheduler graph buffers. Together they occupied 12.90 ms near the same KV boundary. With `GGML_SCHED_PINNED_GROWTH=1`, the Windows allocator rounds eligible 1–8 MiB GPU host buffer chunks up to a 256 KiB boundary, adding less than 256 KiB of host capacity per eligible chunk. It retries the exact size if the padded request fails or falls back to a different buffer type. There was one pinned-host resize in the candidate capture, taking 2.34 ms. Median internal gaps in the 226-add verifier graphs were 6.54 ms for the control and 6.58 ms with host growth. The setting addresses occasional allocator pauses.
+
+The rebuilt server with allocator growth enabled reached 119.00 decode tok/s at 32.8% mean host CPU. The unprofiled copy control above reached 119.98 tok/s at 29.5% CPU. All six runs matched all 8,192 output tokens and accepted 6,582 of 11,258 drafts. The backend scheduler, sampler, and Qwen4 layer-capture tests passed on the clean build. Traces and analyses are under `%TEMP%/llama-event-graph-20261207/profile-idle-20261209`.
+
+### Alternating all-reduce receive buffers
+
+The Windows event graph can alternate two receive slots within the existing scratch allocation with `GGML_CUDA_AR_GRAPH_PINGPONG=1`. The current transfer still has to finish before its peer reduction starts. Inside the graph, the previous peer transfer already follows the reduction that last used the slot, so a separate previous-consumer event is unnecessary after the first transfer. The graph keeps its boundary ordering. The option uses the copy engine and preserves BF16 wire values. It requires a nonzero large-copy cutoff of at most 2 MiB and the default zero peer-read threshold. No extra VRAM is allocated for the two receive slots.
+
+| Graph capture mode | Matched verifier replays | Median replay | p95 replay | Median gaps within replay |
+|---|---:|---:|---:|---:|
+| BF16 copies | 84 | 33.29 ms | 34.46 ms | 6.42 ms |
+| FP32 copies | 90 | 33.13 ms | 33.97 ms | 6.40 ms |
+| BF16 conversion and peer write in one kernel | 85 | 34.02 ms | 34.94 ms | 7.23 ms |
+| BF16 copies with alternating receive slots | 97 | 29.53 ms | 29.99 ms | 3.25 ms |
+
+Each compared replay contained 226 addition kernels. FP32 doubled the main payload to 64 KiB and diverged at output token 33. The direct BF16 write removed the copy nodes and kept exact output, but increased the replay latency. That prototype was removed. With alternating slots, the main payload stayed at 32 KiB. The profiled control and candidate reached 118.78 and 129.07 decode tok/s at 28.3% and 29.4% mean host CPU, with exact output and draft acceptance. Each of the four scheduler modes passed 457/457 tests, including queued replays and changes in graph shape. Traces and benchmark logs are under `%TEMP%/llama-event-graph-20261207/profile-wire-20261209`.
+
+| Unprofiled run order | Prefill tok/s | Decode tok/s | Mean decode CPU |
+|---|---:|---:|---:|
+| BF16 copies | 3353.71 | 123.29 | 28.0% |
+| Alternating slots | 3366.41 | 140.25 | 22.2% |
+| Alternating slots | 3418.32 | 140.43 | 18.1% |
+| BF16 copies | 3419.39 | 126.10 | 19.6% |
+
+The workload used two RTX 3090s with NVLink, tensor split, a 122,083-token prompt and 8,192-token decode, two model loops, 2,048-token full-depth prefill tail and microbatch, 1,024-token KV buckets, and DMTP depth 7. The unprofiled alternating-slot runs averaged 12.5% faster decode. The reverse-order pair with closer decode CPU load gained 11.4%. All four unprofiled runs matched the BF16 reference's 8,192 token IDs and accepted 6,582 of 11,258 drafts. Prefill was effectively unchanged in the reverse pair. In the two node traces, common idle time fell from 33.1% to 25.2%, while gaps of at least 100 us still totaled roughly 427 ms. The final build passed the scheduler, sampler, and Qwen4 layer-capture tests with alternating slots enabled.
+
+### One-bucket-ahead MTP graph preparation
+
+The experiment prepared one forecast width on the server thread after submitting the verifier and before synchronizing it. It used a shape-only view of the next 1,024-token KV bucket. The regular MTP cache checks still decided whether to use the prepared graph. The first version allocated a fresh scheduler slot. It prepared two graphs in 23.66 and 26.21 ms, and neither matched the live inputs. The second version reused an existing scheduler slot, accounted for the live recurrent shape, and used both prebuilt graphs. Preparation took 25.84 and 0.64 ms.
+
+The timed NVTX capture recorded the faster preparation at 0.80 ms, with 0.75 ms overlapping GPU kernels or copies. The graph was later reused. The costlier preparation was outside that capture window. In the unprofiled long run the reused-slot version reached 138.92 decode tok/s at 24.4% mean decode CPU. The controls reached 140.10 and 140.69 tok/s at 18.8% and 19.9% CPU. All runs matched the reference token IDs and accepted 6,582 of 11,258 drafts. The implementation was removed after the test. The trace demonstrates overlap for a cached allocation, with too few opportunities and no demonstrated throughput gain on this workload.
+
+If revisiting graph lookahead, profile the source of the expensive reserve before expanding the forecast. Use a capacity check and keep allocator calls that can block CUDA out of the overlap window. Logs, timing analysis, and the discarded prototype diff are under `%TEMP%/llama-event-graph-20261207/profile-mtp-ahead-20261209`.
+
+### December 10 Windows SM86 defaults check
+
+The audit promoted three settings. Blocking synchronization applies by default to Windows NVIDIA SM86 devices, background preparation with early publication applies to Windows event graphs on a pair of SM86 devices, and candidate batching applies when the sharded sampler supports it. Each has an explicit off switch.
+
+The before-build A/B/B/A used the 122,083-token prompt and 8,192-token generation on two RTX 3090s with NVLink, Qwen4-35B-A3B UD Q4_K_XL, DFlash2 depth 7, two model loops, a 2,048-token full-depth prefill tail and microbatch, and the default 1,024-token KV bucket at 256K. It isolated background preparation with the other defaults held fixed.
+
+| Run order | Prefill tok/s | Decode tok/s | Mean CPU prefill / decode | Large-graph capture plus blocking preparation |
+|---|---:|---:|---:|---:|
+| Prior defaults | 3468.88 | 107.49 | 27.0% / 26.0% | 410 ms |
+| Background preparation | 3448.19 | 108.77 | 35.1% / 26.0% | 308 ms |
+| Background preparation | 3494.64 | 110.59 | 19.8% / 14.8% | 269 ms |
+| Prior defaults | 3502.48 | 110.61 | 19.0% / 15.3% | 398 ms |
+
+The last column sums synchronous capture time and either synchronous instantiation and cleanup or host wait for the deferred executable. It covers the 121-segment verifier graphs. The four runs matched every output token and accepted 6,234 / 13,692 drafts. The tuned reference with candidate batching, the bounded MTP cache, both grouped-MoE thresholds at 4, background graph preparation, and blocking sync reached 3,496.78 prefill and 140.72 decode tok/s at 15.8% and 10.6% mean host CPU. It matched the established tuned token stream and accepted 6,501 / 11,828 drafts. Artifacts are under `%TEMP%/llama-event-graph-20261207/current-defaults-20261210`.
+
+The rebuilt server repeated the same request with the following settings. Only the first row enabled graph diagnostics. The two defaults runs consumed 0.22-0.23 CPU cores, versus 0.99 cores with blocking synchronization disabled. The diagnostic defaults run confirmed 12 deferred captures of the 121-segment verifier and 81.01 ms of caller waits. All four runs matched the earlier defaults' token stream and draft acceptance.
+
+| Rebuilt settings | Prefill tok/s | Decode tok/s | Mean CPU prefill / decode | Server CPU cores during decode |
+|---|---:|---:|---:|---:|
+| Defaults with diagnostics | 3474.77 | 111.25 | 20.3% / 14.2% | 0.228 |
+| Blocking synchronization disabled | 3487.45 | 109.57 | 25.2% / 20.8% | 0.986 |
+| Candidate batching added | 3475.78 | 111.95 | 22.3% / 14.7% | 0.219 |
+| Defaults | 3497.71 | 112.15 | 15.7% / 7.2% | 0.222 |
+
+The backend scheduler, backend sampler, and Qwen4 layer-capture tests passed after the rebuild. Long-run logs, launch settings, token streams, and half-second CPU samples are under `%TEMP%/llama-event-graph-20261207/final-defaults-20261210`.
+
+A diagnostic rerun with candidate batching enabled shortened the recurring verifier graph from 121 to 114 segments. It reached 3,503.89 prefill and 113.51 decode tok/s at 15.0% and 7.2% mean machine CPU. Draft acceptance and every token matched the other rebuilt runs. Candidate batching now uses its existing sampler and vocabulary-sharding checks by default. The MTP cache and grouped expert thresholds remain opt-in.
+
+On the final build, the default run reached 3,498.66 prefill and 113.37 decode tok/s at 15.1% and 7.1% mean machine CPU. It used 0.223 server CPU cores during decode. With `--no-batch-candidates`, the same build reached 3,479.05 prefill and 112.42 decode tok/s at 15.5% and 9.0% machine CPU. The recurring verifier graph returned to 121 segments. Both runs matched all 8,192 output tokens and accepted 6,234 / 13,692 drafts. The scheduler, sampler, and Qwen4 layer-capture tests passed on this build. Final benchmark logs are under `%TEMP%/llama-event-graph-20261207/promoted-defaults-20261210`.
+
+### Default performance settings
+
+| Reduction | Disable or restore the previous behavior |
+|---|---|
+| Windows event-graph alternating AllReduce receive slots | `GGML_CUDA_AR_GRAPH_PINGPONG=0` |
+| SM86 single-stage few-row MMQ | `GGML_CUDA_MMQ_FEW_SINGLE_STAGE=0` |
+| Windows pinned scheduler allocation growth | `GGML_SCHED_PINNED_GROWTH=0` |
+| Incremental QSA pool input uploads | `LLAMA_QSA_POOL_INPUT_DELTA=0` |
+| SM86 shared Flash Attention Stream-K fixup | `--no-cuda-fa-stream-k-shared` |
+| GA10x Qwen4 hyper-connection MMQ and fusion | `--no-qwen4-hc-mmq --no-qwen4-hc-fuse` |
+| 1,024-token KV extent buckets for single-sequence Qwen4 tensor split at 128K context or more | `--qwen4-kv-bucket 512` |
+| GA10x tiled long attention-mask scan | `GGML_CUDA_FA_LONG_MASK_TILES=0` |
+| GA10x selected-row Q8_0 value conversion | `GGML_CUDA_FA_Q8_SELECTED_ROWS=0` |
+| Async Meta scheduler input uploads | `GGML_META_SYNC_HOST_INPUT=1` |
+| Single-sequence DMTP batched accepted-row readback | `LLAMA_MTP_BATCH_ACCEPT_READBACK=0` |
+| Blocking CUDA synchronization on Windows SM86 | `GGML_CUDA_BLOCKING_SYNC=0` |
+| Background preparation of Windows event graphs on two SM86 devices | `--no-cuda-meta-prepare-warmup` or `GGML_CUDA_META_PREPARE_WARMUP=0` |
+| Batched candidate gathering for eligible vocabulary-sharded samplers | `--no-batch-candidates` |
+
+The optional CUDA kernel paths retain their existing hardware and shape checks. The allocator and QSA changes target allocation latency and upload volume. Their individual decode throughput gains were inconclusive. The environment and command-line overrides remain available, and the explicit command-line switches take precedence over the legacy CUDA environment settings.
+
+The two-RTX-3090, 122,083-prompt-token and 8,192-output-token DMTP run with the new defaults reached 3,000.80 prefill and 128.91 decode tok/s at 100.0% and 69.2% mean host CPU. It matched all reference token IDs and accepted 6,582 of 11,258 drafts. Disabling the promoted settings together and selecting 512-token buckets reached 3,112.56 prefill and 95.93 decode tok/s at 70.1% and 50.7% CPU. That run returned different text and accepted 6,330 of 13,024 drafts. Both recovered the three planted labels. The two runs exercise the defaults and overrides with different host CPU and speculative acceptance. Logs and half-second CPU samples are under `%TEMP%/llama-event-graph-20261207/default-reductions-20261209`.
+
+### Early DMTP device state update
+
+`LLAMA_DMTP_DEVICE_STATE_EARLY=1` queues the DFlash2 feature injection after target submission and before the server waits for verifier outputs. The draft stream waits on the target's existing layer-input event. The MTP update, which can read a verifier row back to the host, stays after target synchronization. Sampling, acceptance, and rollback still run after both state updates. The trial is limited to single-sequence greedy DMTP verification with up to 16 token rows and device layer features.
+
+The unprofiled comparison used a 122,083-token prompt and 8,192-token generation. Both runs matched all reference token IDs and accepted 6,582 of 11,258 drafts.
+
+| Unprofiled mode | Prefill tok/s | Decode tok/s | Mean prefill / decode CPU |
+|---|---:|---:|---:|
+| Control | 3437.82 | 144.43 | 16.4% / 12.5% |
+| Early update | 3411.55 | 144.21 | 21.4% / 20.1% |
+
+The unprofiled throughput was similar under different host CPU loads. An earlier Nsight run dropped the HTTP connection before it produced the decode capture. The early update remains opt-in.
+
+A repeat with separate server logging captured both GPUs and completed the request. The two profiled runs matched all 8,192 tokens and draft acceptance. The rows below show elapsed time from the final GPU operation in the verifier to each scope's first CUDA kernel. The samples are from 97 control and 100 early-update rounds.
+
+| First kernel after verification | Control median / p95 | Early update median / p95 |
+|---|---:|---:|
+| DFlash2 state update | 0.841 / 1.076 ms | 0.399 / 0.487 ms |
+| Next draft | 2.061 / 5.050 ms | 1.808 / 3.900 ms |
+
+The host entered the DFlash2 update scope 14.36 ms before the verifier ended at the median with early submission, compared with 0.39 ms after it ended in the control. The GPU kernel still started after verification. Profiled decode was 134.00 tok/s at 22.4% mean host CPU for the control and 135.67 tok/s at 17.1% for early submission. The timing probes were removed from the regular build. The reports, server log, and CPU samples are under `%TEMP%/llama-event-graph-20261207/profile-dmtp-device-state-20261209`.
+
+### Verifier graph replacement
+
+The longest decode gap in the event-graph traces preceded a two-rank verifier replay with 226 AllReduce additions. Measure cache misses, evictions, buffer generation changes, the first changed node, and executable update and replacement times with the existing CUDA preparation statistics switch. Keep the long DMTP prompt, output length, and CPU sampling fixed.
+
+Test overlap by polling the background preparation of large Windows event graphs. Continue on the segmented path while the executable is being prepared. Cap concurrent preparation, retain cached executables that remain reusable, and keep address and buffer generation checks before replay. Compare the longest idle intervals, draft acceptance, output tokens, and unprofiled throughput before changing defaults.
+
+The runtime thread IDs place the previous 44-47 ms stalls on the decode thread's wait for an existing worker. The worker was already instantiating and cleaning up the verifier graph. Preparation logging showed the same 114-segment verifier key being replaced repeatedly, with a storage change first visible at a `GET_ROWS` node. The instrumented unprofiled control reached 144.69 decode tok/s at 12.4% mean CPU. The segmented no-wait trial eliminated the long future waits in the log, matched all 8,192 tokens and draft acceptance, and reached 141.77 tok/s at 19.5% CPU.
+
+In the nine-second matched traces, segmented fallback reduced graph lifecycle time inside common GPU gaps of at least 100 us from 45.08 to 31.20 ms. Total common gap time held at 741.34 vs. 741.87 ms. The trial was removed. A narrower change publishes the executable as soon as instantiation or update succeeds and lets the worker finish teardown after publication. The executable can be used during cleanup, and cache eviction or context teardown still respects worker lifetime.
+
+Early publication is the default for Windows event graphs when background warmup preparation is enabled. Set `GGML_CUDA_META_GRAPH_EARLY_READY=0` to wait for teardown too. Set `GGML_CUDA_META_PREP_STATS=1` with `--log-verbosity 4` to log cache misses, eviction and allocator invalidation, the first changed tensor, rejected CUDA update results, instantiation and cleanup durations, and readiness before cleanup completes.
+
+The unprofiled median wait across nine large verifier preparations fell from 16.35 to 6.98 ms, and total wait fell from 128.64 to 62.34 ms. All nine executables were available during cleanup. The same 122,083-token prompt and 8,192-token output ran at 144.69 versus 145.46 decode tok/s, with 12.4% versus 15.8% mean decode CPU. Both runs matched the exact token IDs and accepted 6,582 of 11,258 drafts. Logged rebuilds saw storage changes at `model.input_embed`; CUDA rejected executable updates for parameter and topology changes.
+
+The rebuilt default path reproduced early publication for all nine preparations, with an 8.10 ms median wait and 69.49 ms total. It reached 144.00 decode tok/s at 16.6% mean decode CPU. Seven completed benchmark and trace runs matched all output token IDs and draft acceptance. The expanded diagnostics identified a CUDA memcpy node for the parameter-change rejections. The topology-change rejections did not identify a specific node.
+
+In the nine-second captures, the graph-replacement idle interval fell from 29.73 to 18.04 ms. During early publication, at least one GPU was active for 20.01 ms of the 23.13 ms old-executable destruction call. Instantiation and teardown time inside common gaps of at least 100 us fell from 45.08 to 32.72 ms. The largest remaining common gap was 29.23 ms. It included host-side capture and ended at a four-byte device-to-host copy. The artifacts are under `%TEMP%/llama-event-graph-20261207/profile-graph-replacement-20261209`.
+
+The earlier trace recorded 472 device-to-host copies of 32 KiB, the size of one Qwen4 MTP hidden row, during the four-second control capture. Gaps of at least 100 us that ended at a copy of that size totaled 14.68 ms. With early DFlash2 update they totaled 2.49 ms. Copy size alone cannot establish which call site issued the copy. The result puts graph replacement ahead of changing MTP rollback storage in this trial.
+
+### Windows event-graph AllReduce post-op fusion
+
+The largest remaining common GPU gap in the early-publication trace contained a 29.16 ms verifier capture with 8,756 kernel registrations. The kernel registration calls occupied 10.38 ms and ending capture took 1.36 ms. Measure capture with and without Nsight and check whether the existing residual and hyper-connection fusion matcher can reduce both capture work and steady replay work on the Windows event graph. Keep the peer copy, precision, and event dependencies stable across the comparison.
+
+The Windows event-graph path now honors `--cuda-ar-fuse-add` for eligible F32 residual additions and Qwen4 hyper-connection post-ops. It applies the existing matcher symmetrically on both ranks and keeps the event-ordered peer copies and BF16 rounding. In the matched Nsight replay cohort, 56 post-ops per GPU removed 112 kernel launches per verifier graph, from 8,756 to 8,644. The sampled capture took 27.85 ms without fusion and 28.44 ms with it. The median of ten unprofiled 114-segment captures per setting was 15.58 vs. 15.29 ms.
+
+Unprofiled decode was 144.32 vs. 144.37 tok/s at 15.4% vs. 16.1% host CPU. Both unprofiled and both traced runs matched all 8,192 output tokens and accepted 6,582 of 11,258 drafts. Keep the existing opt-in flag. Raw artifacts are under `%TEMP%/llama-event-graph-20261207/event-graph-fusion-20261209` and `profile-event-graph-fusion-20261209`.
+
+### DMTP accepted-row readback
+
+Deferred MTP catch-up now reads the contiguous accepted hidden rows together, including the pending row when it needs a refresh, through the existing backend getter. One reusable host buffer holds the transfer while the existing catch-up state keeps its per-token rows. This is enabled for single-sequence DMTP with device rows and deferred catch-up. Set `LLAMA_MTP_BATCH_ACCEPT_READBACK=0` to restore individual reads.
+
+With AllReduce post-op fusion held constant, the long unprofiled pair decoded at 144.59 and 144.90 tok/s at 14.8% and 15.3% mean decode CPU. Across 1,609 accept calls, reported acceptance time fell from 207.53 to 115.07 ms. Both runs matched all 8,192 token IDs and accepted 6,582 of 11,258 drafts.
+
+The nine-second Nsight windows recorded 1,405 device-to-host transfers in the 32–256 KiB range across 235 verifier graphs in the control and 717 across 237 with batching. The rate fell from 5.98 to 3.03 transfers per verifier graph, with similar total bytes. Individual 32 KiB copies fell from 1,168 to 274. The profiled outputs and acceptance matched exactly. Logs and reports are under `%TEMP%/llama-event-graph-20261207/dmtp-readback-20261209` and `profile-dmtp-readback-20261209`.
+
+The final build confirmed batching with the environment override unset and AllReduce fusion disabled. Decode reached 144.20 tok/s at 15.9% mean decode CPU, and reported acceptance time was 115.44 ms. All eight complete runs matched the 8,192 reference token IDs and accepted 6,582 of 11,258 drafts. The backend scheduler, sampler, and Qwen4 layer-capture tests passed on the final build.
+
+### CUDA host wait policy
+
+The annotated decode trace spent 1.95 seconds of an 8.08-second window in verifier output synchronization. Only 10 ms of that phase overlapped common GPU gaps of at least 100 us. The decode thread was usually sampled on-core during the wait.
+
+On Windows with NVIDIA CUDA, SM86 devices use `cudaDeviceScheduleBlockingSync` by default. The backend restores the calling thread's device selection after setup. CUDA dispatch and GPU-to-GPU dependencies stay asynchronous. Set `GGML_CUDA_BLOCKING_SYNC=0` to restore the prior policy, or `1` to request blocking synchronization on all visible NVIDIA CUDA GPUs.
+
+The same-build A/B/B/A used two RTX 3090s with NVLink, 122,083 prompt tokens and 8,192 generated tokens. Fusion was disabled. Server and thread CPU time came from Windows cumulative process and thread counters sampled during decode. Machine CPU was sampled separately.
+
+| Run | Prefill tok/s | Decode tok/s | Server CPU cores | Busiest thread, % of one core | Machine decode CPU |
+|---|---:|---:|---:|---:|---:|
+| Control | 3356.60 | 137.82 | 1.00 | 93.2% | 26.8% |
+| Blocking | 3347.01 | 137.15 | 0.27 | 19.5% | 22.8% |
+| Blocking | 3326.76 | 135.30 | 0.29 | 21.8% | 29.1% |
+| Control | 3306.04 | 135.68 | 0.99 | 91.7% | 33.4% |
+
+Mean decode was 136.75 tok/s with the existing policy and 136.22 tok/s with blocking. All four runs matched all 8,192 tokens and accepted 6,542 of 11,537 drafts. This comparison established the host CPU savings for making the mode the Windows SM86 default. Raw results are under `%TEMP%/llama-event-graph-20261207/blocking-sync-20261209`.
+
+### Decode gaps before 32-byte input uploads
+
+Nsight labeled these records as peer copies from GPU 1 to GPU 0. The source memory field indicated host memory, and NVTX probes matched all 1,317 records in the follow-up to the CUDA backend's asynchronous host-to-device setter. Inputs included token IDs, output row IDs, MTP hidden-state row IDs, positions, and KV indices. The scheduler already uploads mirrored inputs from the host to both ranks. The median GPU copy took 2.02 us.
+
+Across the follow-up decode capture, 616 of these uploads ended gaps of at least 100 us with neither GPU active. Those gaps totaled 273.75 ms, of which 251.36 ms preceded the CUDA copy call. The longest was 25.77 ms before the verifier token IDs reached GPU 0. In the earlier capture with host phase annotations, about 108 ms of the associated gaps fell in graph preparation and 62 ms in input packing. The longest matched host graph preparation. Other recurring gaps contained graph buffer allocation or stream synchronization. Local computation on both GPUs cannot recover the time before the host delivers the token IDs or decides which rows to use.
+
+The two long probe runs used the 122,083-token prompt, 8,192 generated tokens, and blocking CUDA sync. They reached 133.39 and 132.06 tok/s at 15.6% and 18.4% mean decode CPU, respectively. Both matched all reference tokens and accepted 6,542 of 11,537 drafts. Traces and tensor labels are under `%TEMP%/llama-event-graph-20261207/profile-tiny-peer-20261209` and `profile-tiny-input-20261209`.
+
+A separate experiment passed each 32-byte input to a one-block CUDA kernel as a launch argument, replacing the asynchronous DMA upload. The control/candidate/candidate/control series reached 142.14, 142.42, 137.31, and 143.22 decode tok/s at 13.7%, 12.8%, 22.3%, and 10.4% mean decode CPU. All runs matched all 8,192 reference tokens and draft acceptance. The two runs with the closest CPU load differed by 0.2% in decode throughput. The experiment was removed. Results are under `%TEMP%/llama-event-graph-20261207/tiny-input-ab-20261209`.
+
+A Qwen4 experiment skipped the output row ID upload and identity gathers when all rows were output and pipeline parallelism was disabled. The common verifier graph dropped from 10,241 to 10,238 nodes. The control/candidate/candidate/control series reached 142.56, 140.13, 143.64, and 136.12 decode tok/s at 13.4%, 16.4%, 9.0%, and 24.7% mean decode CPU. The throughput moved with host load, so the results do not establish a gain from removing the gathers. All four runs matched every reference token and draft acceptance. The experiment was removed. Results are under `%TEMP%/llama-event-graph-20261207/identity-output-ab-20261209`.
+
+### Host metadata at verifier KV boundaries
+
+The long decode trace split a 30.14 ms verifier gap into 22.65 ms of tensor binding, 2.53 ms of model graph construction, 2.05 ms of reservation, 1.98 ms of split scheduling, and the remaining submission and input work. The following Meta subgraph setup took 17.75 ms within a separate 20.81 ms gap. The allocator fence took 21 us at that boundary.
+
+The first reuse test kept per-source split state scratch for each active recursion depth and stored slice pointers inline in the tensor map. Tensor binding fell from 22.65 to 16.24 ms and Meta subgraph setup from 17.75 to 11.31 ms at the corresponding boundary. Both runs matched all 8,192 output tokens and accepted 6,542 of 11,537 drafts. Mean machine CPU during decode differed at 42.6% and 59.4%. The CUDA instantiation and registration stages remained separate from the host metadata work. The node traces are under `%TEMP%/llama-event-graph-20261207/profile-prep-phases-20261209` and `profile-prep-reuse-20261209`.
+
+Across 12 verifier rebuilds per setting in the longer NVTX-only captures, median binding plus Meta subgraph setup fell from 28.88 to 24.15 ms. The largest sampled total fell from 38.57 to 26.07 ms. The control/reuse/reuse/control series ran at 138.49, 136.74, 137.68, and 139.00 decode tok/s, respectively, with 21.2%, 24.4%, 23.8%, and 19.3% mean decode CPU. All runs matched every token and draft acceptance. Keep host metadata reuse for the measured reduction in rebuild latency. CPU load varied enough that the throughput comparison does not establish a change in steady decode speed. Raw reports are under `%TEMP%/llama-event-graph-20261207/prep-reuse-ab-20261209`.
+
+The final build without profiling reached 138.88 decode tok/s versus 138.49 for the nearest control, both at 21.2% mean machine CPU during decode. It matched all 8,192 tokens and accepted 6,542 of 11,537 drafts. The Qwen4 layer-capture, backend scheduler, and backend sampler tests passed. The scheduler test passed with the Meta CUDA graph path both enabled and disabled. Final logs are under `%TEMP%/llama-event-graph-20261207/prep-reuse-final-20261209`.
+
+### QSA constant-mask fusion experiment
+
+The prototype scheduled the top-k selection before initializing the mask and folded that fill into the existing CUDA top-k mask kernel. In a matched 226-reduction verifier graph, fill launches dropped from 86 to 58 across the two ranks. Median graph replay was 29.02 ms with the fusion and 29.47 ms with host metadata reuse alone in separate node traces.
+
+The fused run diverged at output token 6,036 and accepted 6,081 of 14,769 drafts. The metadata-only run accepted 6,542 of 11,537. Decode dropped from 119.90 to 98.88 tok/s even though mean machine CPU was lower, 35.3% versus 59.4%. The prototype was removed. The experiment did not isolate the contribution of the graph reorder from the fused write. Logs and the trace are under `%TEMP%/llama-event-graph-20261207/profile-qsa-fill-fusion-20261209`.
+
+### Split-state reuse and repeated activation packing
+
+The binding and subgraph planning passes currently key split states by whether they assume an AllReduce has completed. Only matrix multiplication, the AllGather form of PAD, and full-tensor views that inherit their source state can distinguish the two modes. The split-state sharing experiment reuses the binding result for other operations and keeps the existing tensor snapshot and invalidation checks.
+
+Across 12 verifier rebuilds per arm, the median subgraph setup was 8.59 ms with separate keys and 5.52 ms with shared keys. Binding plus setup fell from 21.55 to 18.97 ms. The paired runs that produced the same 8,192 tokens and accepted 6,501 of 11,828 drafts reached 135.27 tok/s with separate keys and 135.20 tok/s with shared keys, at 21.8% and 21.2% mean decode CPU. A second separate-key run produced the previous reference token stream, so output variation was observed with the same setting. The logs and NVTX-only reports are under `%TEMP%/llama-event-graph-20261207/split-sharing-ab-20261209`. Set `GGML_META_SHARE_SPLIT_STATE=0` to use separate keys.
+
+The final server with shared keys enabled by default reached 138.67 decode tok/s and 3,445.70 prefill tok/s at 14.7% mean decode CPU. It matched all 8,192 tokens and draft acceptance from the matched separate-key control. The scheduler, sampler, and Qwen4 layer-capture tests passed on the regular build. The scheduler test also passed with sharing disabled. Final logs are under `%TEMP%/llama-event-graph-20261207/split-sharing-final-20261209`.
+
+The axis-only lookup returned the axis directly from a matching cache entry and retained separate keys. With packing reuse and key sharing disabled in both runs, median verifier subgraph setup was 7.95 ms for the control and 7.65 ms for the lookup prototype over six rebuilds each. At 10.8% mean decode CPU in both runs, decode was 139.80 and 139.53 tok/s with identical tokens and draft acceptance. The prototype was removed. Results are under `%TEMP%/llama-event-graph-20261207/split-axis-ab-20261209`.
+
+The verifier recording contained 408 non-indexed few-row MMQ activation packs per GPU, with 282 unique source and layout combinations on each. The 126 repeated packs per GPU consisted of 56 shared-expert gate/up pairs with no intervening kernel, 42 linear-attention QKVZ/beta-alpha pairs with intervening work, and 28 repeats among Q, K and V projections. First test the consecutive pairs and keep the packing within one rank and one CUDA subgraph. Raw traces are under `%TEMP%/llama-event-graph-20261207/profile-split-sharing-20261209`.
+
+The consecutive projection prototype removed all 56 shared-expert repeats per rank without changing matmul dispatch. In the matched verifier cohort, packing fell from 816 to 704 kernels and from 1.63 to 1.42 ms summed across ranks. Median matmul time remained about 14.38 ms summed across ranks. Median whole-graph replay was 28.53 ms in the control capture and 28.84 ms in the candidate capture.
+
+The unprofiled control/reuse/reuse/control runs reached 136.00, 134.63, 139.44, and 140.22 tok/s at 21.3%, 25.7%, 14.2%, and 11.0% mean decode CPU. All four produced identical tokens and accepted 6,501 of 11,828 drafts. The prototype was removed after it showed no end-to-end speedup. Raw results are under `%TEMP%/llama-event-graph-20261207/packed-activation-ab-20261209` and `profile-packed-activation-20261209`.
+
+The final rebuild passed the backend scheduler, sampler, and Qwen4 layer-capture tests in both modes. A final blocking run matched all 8,192 tokens and draft acceptance, with a busiest-thread load of 18.7% of one core. It decoded at 140.06 tok/s under 18.5% mean machine CPU, a lighter host load than in the A/B pair.
+
+### Incremental QSA pool inputs
+
+With `LLAMA_QSA_POOL_INPUT_DELTA=1`, small single-sequence Qwen4 tensor-split graphs keep the two pooled index arrays in stable scheduler storage. Appends preserve the packed prefix and update only the changed ranges. A pool removal or regroup invalidates prefix reuse. A GPU input copy receives the full array on first use or after missing multiple versions. Attention reads the retained arrays through the existing graph inputs. The scheduler regression covers first use, an unchanged replay, one partial write, and multiple changes before a replay.
+
+Across 6,350 scheduler input requests counted in the log, the option uploaded 592 MB of the 2.00 GB represented by full logical copies. The count is measured before the Meta backend distributes uploads to the two ranks. The final build passed 50 sampled device readbacks and sampled comparisons of the packed CPU arrays against the full layout. All seven runs with the 122,083-token prompt and 8,192-token generation matched the output tokens and accepted 6,582 of 11,258 drafts. The backend scheduler, sampler, and Qwen4 layer-capture tests passed.
+
+| Handoff from verifier completion | Control median / p95 | Incremental median / p95 |
+|---|---:|---:|
+| First draft-state update kernel | 0.80 / 1.00 ms | 0.83 / 1.03 ms |
+| First kernel for the next draft | 2.16 / 4.28 ms | 1.99 / 4.20 ms |
+
+The traced cohorts matched 95 control and 97 candidate intervals. Same-build unprofiled decode reached 142.13 tok/s for the control and 141.64 tok/s for the candidate, both at 13.6% mean host CPU. The small median handoff reduction and lower upload volume did not establish a throughput or p95 improvement. CUDA traces, exact token streams, and half-second CPU samples are under `%TEMP%/llama-event-graph-20261207/profile-qsa-delta-20261209`.
+
+### Native MTP cache at 256K
+
+The native MTP check used the same 122,083-token prompt and 8,192-token generation, with `draft-mtp` at depth 7, tensor split, a 256,000-token context, 1,024-token KV buckets, and a 2,048-token microbatch. Windows GPU Adapter Memory counters sampled dedicated usage on each RTX 3090. The cache-off reference reached 3,778.36 prefill and 106.32 decode tok/s, at 22.5% and 18.8% mean host CPU. Dedicated memory peaked at 20,287 and 20,284 MiB.
+
+The relaxed MTP cache guard enabled caching for bulk prompt shapes. The cache-on run stopped at 34,816 prompt tokens after CUDA0 could not allocate another 428.73 MiB. The revised cache uses dedicated slots for MTP microbatches of at most 16 tokens and reuses the primary scheduler for larger batches.
+
+| Native MTP configuration | Prefill tok/s | Decode tok/s | CPU prefill / decode | Peak dedicated MiB, GPU 0 / 1 | Accepted / drafted |
+|---|---:|---:|---:|---:|---:|
+| Cache off, first reference | 3778.36 | 106.32 | 22.5% / 18.8% | 20287 / 20284 | 6536 / 11578 |
+| Small graph cache on | 3768.54 | 120.43 | 22.1% / 18.6% | 20523 / 20520 | 6696 / 10459 |
+| Cache off, rebuilt reference | 3773.81 | 106.46 | 24.5% / 18.1% | 20287 / 20284 | 6536 / 11578 |
+| Small graph cache on, draft microbatch 512 | 3697.01 | 100.03 | 23.4% / 20.3% | 18938 / 18936 | 6405 / 12501 |
+
+Both references matched all 8,192 token IDs. The cache-on run at draft microbatch 2,048 filled 12 slots, logged 10,400 graph reuses in the native MTP context, and diverged at output token 567. Estimated decode time per verification round fell from 46.5 ms to 45.5 ms, assuming one verified token per round in addition to accepted drafts. Changed speculative acceptance accounts for much of the throughput difference. The 512-token draft microbatch saved about 1.55 GiB of dedicated memory per GPU relative to the 2,048-token cache-on run. The 512-token run diverged at output token 168 from the cache-off reference. All four recovered the planted labels and all four generated C++ examples with syntax errors, so this prompt leaves relative coding quality unresolved. The cache remains opt-in.
+
+The rebuilt backend scheduler, backend sampler, and Qwen4 layer-capture tests passed. Raw outputs, CPU and GPU samples, launch arguments, and shutdown cache statistics are under `%TEMP%\llama-event-graph-20261207\host-gap\native-mtp`.
 
 ### Windows prefill hang and scheduling plan
 
@@ -528,3 +1034,36 @@ Commit `6aa603c40` switched `output.weight` and `output.bias` in `src/llama-mode
 - `GGML_CUDA_GRAPH_DEBUG=1` confirms unified CUDA graph capture & reuse across AllReduce boundaries without per-step re-warmup.
 - Host submission count drops by >10x, eliminating sensitivity to `vmmemwsl` / host CPU spikes and improving `-sm tensor` decode throughput above `-sm layer`.
 - `test-backend-sched.exe -v` passes 100%, all 5 DMTP benchmark cases pass with unchanged acceptance rates.
+
+### 2026-12-12 - Review of Meta allocation, speculative decode and encoder reuse
+
+Meta compute metadata now starts at 16,384 tensor records per rank per rotation and grows on demand. Failed rank allocations release earlier ranks, clear stale references and invalidate failed graph plans for retry. The scheduler regression covers both compute and weight retries. The scheduler suite passed 470/470 and the CUDA0 LIGHTNING_INDEXER, TOP_K_MASK and TOP_K_QSA tests passed 306/306.
+
+With separate MTP and DFlash2 contexts, --qwen4-reclaim-mtp now also drops eligible DFlash2 scratch after the prompt. The 325K Q4/Q4 run with GPU vision and all three reclaim options matched the prior 224,409 + 2,048 token run exactly (1,368/4,746 drafts accepted). Median adapter use was 23,155/21,199 MiB in both runs with DFlash2 cleanup, versus 23,321/21,207 MiB previously. These are system-wide samples on different runs. The final run reached 69.03 tokens/s at 31% mean decode CPU. Around 911-962 generated tokens, server private commit fell from 75.6 to 55.8 GiB after reducing Meta reservations. Resident memory stayed near 26 GiB. This is not a VRAM saving or evidence of a throughput gain.
+
+Two consecutive image requests matched control messages and acceptance (28/140 each). Two 6,189 + 512 requests with loop tail 2048, early device state, peer slots and pooled-input verification matched each other's token IDs (343/1165 and 344/1158 drafts). Logs under %TEMP%/llama-event-graph-20261207 in review-dflash-20261212, review-image-20261212 and review-repeat-20261212. The original Unsloth allocation failure was not replayed.
+
+### 2026-12-12 - SM86 routed expert tensor-core load ordering
+
+Elevated Nsight Compute on CUDA0 measured 21.27% achieved occupancy and 67.19% scheduler cycles without an eligible warp on the isolated five-token Q6_K down case. The Q8_0 6144 x 2048 eight-token projection reached 73.93% DRAM throughput. The standalone five-token Q4_K case selected MMVQ. Use the model trace for fused gate/up timings.
+
+Start the single-stage routed expert weight copy before loading activation fragments and make the one-iteration bound explicit. Keep the original dense schedule. The broader prototype made the 32-block dense Q8_0 median worse (5.024 to 5.536 us). Across 120 control and 130 prototype verifier replays with 226 reductions each, fused Q4_K fell from 34.400 to 30.144 us and Q6_K down from 24.992 to 20.544 us. Final binary register counts per thread fell from 191 to 145 and 138 to 71 respectively. The original dense Q8_0 count of 190 is preserved. GGML_CUDA_MMQ_FEW_SINGLE_STAGE=0 disables the entire single-stage path.
+
+Unprofiled original vs expert-only build, 122,083 prompt + 8,192 generated, 256K Q4_0/Q8_0, loop 2, tail 2048, DFlash2 depth 7, grouped thresholds 4, indirect indexer, async selector, early device update and no peer slots. Decode was 144.58 vs 147.31 tokens/s at 22.2% vs 23.0% machine CPU, prefill 3341 vs 3353 tokens/s. One pair only. All token IDs matched, with 6582/11258 drafts accepted in both. Seven shape checks and six routed/fused checks passed on each 3090. Artifacts in %TEMP%/llama-ncu-1212 and %TEMP%/llama-event-graph-20261207/{tc-load-1212,tc-final-1212}.
+
+### 2026-12-12 - Qwen4 hyper-connection normalization and activation packing
+
+On SM86, the existing --qwen4-hc-fuse default now also packs normalized F32 stream values directly into the few-row Q8_1 activation layout for eligible Q8_0 down projections (8192 x 256 or 260, 5-8 tokens). The kernel retains the normalized F32 output for the gated mix. No weight repacking or new persistent allocation. GGML_CUDA_HC_NORM_PACK=0 disables only this optimization at process start. --no-qwen4-hc-fuse disables both this and the earlier gated projection fusion.
+
+Nsight Systems showed a second reshape between the flatten and projection in the actual server graph. The first attempted capture with no matches is excluded. Across 130 control and 136 enabled verifier replays with 226 reductions, the median total kernel time for 113 affected pairs per replay fell from 564.4 to 301.7 us on GPU 0 and 568.9 to 301.9 us on GPU 1. These savings overlap across GPUs. The rebuilt default, with no explicit fusion option, showed 113 fused kernels and zero separate 8192-wide packs per rank in a 132-replay sample. Median verifier duration was 27.11 ms vs 27.17 ms in the control. Internal common gaps measured 3.36 vs 3.14 ms. Neither GPU had a tracked kernel or copy for 25.2% of the final 5.09-second window. These trace samples have different CPU loads and do not establish a change in idle time.
+
+Unprofiled same-binary A/B/B/A used 122,083 prompt tokens and 8,192 generated, 256K Q4_0/Q8_0, tensor split, loop 2 with tail 2048, DFlash2 depth 7, early state, indirect indexer, async selector and no peer slots.
+
+| Packing | Prefill tok/s | Decode tok/s | Machine CPU prefill / decode |
+|---|---:|---:|---:|
+| Off | 3365.66 | 144.40 | 30.4% / 27.4% |
+| On | 3381.37 | 153.10 | 28.6% / 20.0% |
+| On | 3394.52 | 148.76 | 30.5% / 24.2% |
+| Off | 3346.96 | 148.89 | 32.4% / 19.7% |
+
+Mean decode was 150.93 vs 146.65 tok/s (+2.9%). CPU load varied and the second pair was effectively tied. The final guarded default build was also profiled for the full 8,192-token generation (145.15 tok/s, 24.7% decode CPU), excluded from the averages. All five streams matched exactly and accepted 6582/11258 drafts. HC_NORM_PACK passed 12 cases per GPU in both modes for 4-9 tokens and both widths. Logs in %TEMP%/llama-event-graph-20261207/hc-profile-1212, hc-bench-1212 and %TEMP%/llama-hc-pack-1212.

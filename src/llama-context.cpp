@@ -348,6 +348,9 @@ llama_context::llama_context(
     cparams.kv_unified     = params.kv_unified;
     cparams.meta_mtp_cache = params.meta_mtp_cache;
     cparams.batch_candidates = params.batch_candidates;
+    cparams.dflash_local_h_nextn = params.dflash_local_h_nextn;
+    cparams.dflash_meta_async_copy = params.dflash_meta_async_copy;
+    cparams.qwen4_indexer_indirect = params.qwen4_indexer_indirect;
     cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
 
     // the Hy4 flash pools gather their members from a single KV stream
@@ -362,10 +365,19 @@ llama_context::llama_context(
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
+        cparams.qsa_rows = llama_qsa_rows_mode::disabled;
+        if (const char * mode = getenv("LLAMA_QWEN4_QSA_ROWS")) {
+            if (strcmp(mode, "1") == 0) {
+                cparams.qsa_rows = llama_qsa_rows_mode::all;
+            } else if (strcmp(mode, "prefill") == 0) {
+                cparams.qsa_rows = llama_qsa_rows_mode::prefill;
+            }
+        }
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            const bool qsa_rows = cparams.qsa_rows != llama_qsa_rows_mode::disabled && hparams.indexer_kpool > 0;
+            cparams.auto_fkvr = cparams.kv_unified || (qsa_rows && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
@@ -715,7 +727,13 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     // the fallback attends to the whole unified cache with a dense mask
     if (cparams.auto_fkvr) {
         cparams.fused_kv_rows = cparams.flash_attn;
+        const auto qsa_rows = cparams.qsa_rows;
+        // The probe uses one query per sequence, including in prefill-only mode.
+        if (qsa_rows == llama_qsa_rows_mode::prefill) {
+            cparams.qsa_rows = llama_qsa_rows_mode::all;
+        }
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
+        cparams.qsa_rows = qsa_rows;
         cparams.auto_fkvr = false;
     }
 
@@ -776,6 +794,7 @@ void llama_context::sched_new(const sched_params & params) {
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
+    ggml_backend_sched_set_meta_async_copy(sched.get(), model.arch == LLM_ARCH_DFLASH && cparams.dflash_meta_async_copy);
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
@@ -962,7 +981,7 @@ void llama_context::sched_reserve() {
                             });
         gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel &&
                            (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp) &&
-                           total_compute_bytes <= (size_t) 96 * 1024 * 1024;
+                           (gf_cache_meta_mtp || total_compute_bytes <= (size_t) 96 * 1024 * 1024);
     }
 
     const int64_t t_end_us = ggml_time_us();
@@ -1010,6 +1029,64 @@ void llama_context::synchronize_sampling() {
     if (sampling_pending) {
         synchronize();
     }
+}
+
+bool llama_context::reclaim_prefill_compute() {
+    const bool dflash2 = model.arch == LLM_ARCH_DFLASH && llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2;
+    if ((!dflash2 && model.arch != LLM_ARCH_QWEN4EXP) || cparams.n_seq_max != 1 || cparams.pipeline_parallel || !sched || opt_ctx) {
+        return false;
+    }
+    using clear_fn = void (*)(ggml_backend_t);
+    std::vector<std::pair<ggml_backend_t, clear_fn>> simple;
+    bool found_meta = false;
+    for (auto * backend : backend_ptrs) {
+        if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_META) {
+            if (!ggml_backend_meta_device_all_cuda(ggml_backend_get_device(backend))) {
+                return false;
+            }
+            found_meta = true;
+        } else if (ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+            auto clear = reinterpret_cast<clear_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_clear_graphs"));
+            if (!dflash2 || !clear) {
+                return false;
+            }
+            simple.emplace_back(backend, clear);
+        }
+    }
+    if (!found_meta) {
+        return false;
+    }
+    synchronize();
+    for (auto * backend : backend_ptrs) {
+        if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_META && !ggml_backend_meta_clear_graphs(backend)) {
+            return false;
+        }
+    }
+    for (const auto & entry : simple) {
+        entry.second(entry.first);
+    }
+    size_t before = 0;
+    for (auto * backend : backend_ptrs) {
+        before += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+        for (const auto & slot : gf_cache) {
+            if (slot.sched) {
+                before += ggml_backend_sched_get_buffer_size(slot.sched.get(), backend);
+            }
+        }
+    }
+    gf_cache_reset();
+    gf_res_prev_active = nullptr;
+    for (auto & result : gf_res_prev) {
+        result->reset();
+    }
+    gf_res_reserve->reset();
+    sched_active = nullptr;
+    const auto params = sched_params_cur;
+    sched.reset();
+    sched_new(params);
+    LLAMA_LOG_INFO("%s: released %.2f MiB of prefill compute buffers\n", __func__, before / (1024.0 * 1024.0));
+    return true;
 }
 
 const llama_model & llama_context::get_model() const {
@@ -1764,6 +1841,16 @@ ggml_tensor * llama_context::resolve_h_nextn_src() const {
         return nullptr;
     }
 
+    if (cparams.dflash_local_h_nextn && model.arch == LLM_ARCH_DFLASH && model.devices.size() == 1) {
+        const auto dev = model.devices.front().dev;
+        if (backend_from_dev(dev)) {
+            // The shared vocabulary head can add Meta to the scheduler of a single-device drafter.
+            if (ggml_tensor * local = ggml_backend_meta_unwrap_tensor(src, dev)) {
+                return local;
+            }
+        }
+    }
+
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
     for (const auto & backend : backends) {
         if (ggml_backend_supports_buft(backend.get(), buft)) {
@@ -1957,7 +2044,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     llm_graph_result * res = nullptr;
 
-    if (gf_cache_enabled && !graph_reuse_disable) {
+    // Cache small MTP graphs. Large prompt batches reuse the primary scheduler.
+    constexpr uint32_t max_cached_mtp_tokens = 16;
+    if (gf_cache_enabled && !graph_reuse_disable && (!gf_cache_meta_mtp || ubatch.n_tokens <= max_cached_mtp_tokens)) {
         const auto gparams_key = graph_params(nullptr, ubatch, mctx, gtype, skip_loop_pp);
         graph_cache_slot * hit = nullptr;
         for (auto & slot : gf_cache) {
@@ -1976,7 +2065,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             const size_t max_cache_slots = gf_cache_meta_mtp ? 12 : 6;
             graph_cache_slot * target = nullptr;
             if (gf_cache.size() < max_cache_slots) {
-                const bool need_own_sched = !gf_cache.empty();
+                const bool need_own_sched = gf_cache_meta_mtp || !gf_cache.empty();
                 gf_cache.emplace_back();
                 target = &gf_cache.back();
                 target->res = std::make_unique<llm_graph_result>(graph_max_nodes());
@@ -1984,6 +2073,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     target->sched.reset(ggml_backend_sched_new(
                             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                             sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+                    ggml_backend_sched_set_meta_async_copy(target->sched.get(), model.arch == LLM_ARCH_DFLASH && cparams.dflash_meta_async_copy);
                     ggml_backend_sched_set_copy_callback(target->sched.get(), sched_copy_experts, this);
                 }
             } else {
@@ -4793,7 +4883,10 @@ llama_context_params llama_context_default_params() {
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
         /*.meta_mtp_cache              =*/ getenv("LLAMA_TEST_META_MTP_CACHE") != nullptr,
-        /*.batch_candidates            =*/ getenv("LLAMA_TEST_BATCH_CANDIDATES") != nullptr,
+        /*.batch_candidates            =*/ true,
+        /*.dflash_local_h_nextn        =*/ false,
+        /*.dflash_meta_async_copy      =*/ false,
+        /*.qwen4_indexer_indirect      =*/ false,
         /*.qwen4_kv_bucket             =*/ 0,
         /*.qwen4_kv_lookahead          =*/ -1,
         /*.sampler                     =*/ nullptr,
@@ -5027,6 +5120,10 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_synchronize(llama_context * ctx) {
     ctx->synchronize();
+}
+
+bool llama_reclaim_prefill_compute(llama_context * ctx) {
+    return ctx && ctx->reclaim_prefill_compute();
 }
 
 float * llama_get_logits(llama_context * ctx) {

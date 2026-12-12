@@ -89,6 +89,10 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// Queue DMTP's device feature update. Empty means the normal processing path is needed.
+std::optional<bool> common_speculative_queue_device_state(common_speculative * spec, const common_batch & batch);
+bool common_speculative_finish_device_state(common_speculative * spec, const common_batch & batch);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 

@@ -390,6 +390,16 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
+    // the fused kernel does not write rms_norm or mul, so they cannot be the weight or the freq factors
+    if (mul->src[0] == mul->src[1]) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_SRC; ++i) {
+        if (rope->src[i] == rms_norm || rope->src[i] == mul) {
+            return false;
+        }
+    }
+
     //if rms norm is the B operand, then we don't handle broadcast
     if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
         return false;
@@ -1998,6 +2008,48 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 // try and fuse nodes and return the number of nodes to skip
+static int ggml_cuda_try_fuse_hc_norm_pack(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i) {
+    if (graph->nodes[i]->op != GGML_OP_RMS_NORM || i + 3 >= graph->n_nodes ||
+            graph->nodes[i + 2]->op != GGML_OP_RESHAPE) {
+        return 0;
+    }
+    // The scheduler can place the stream mix view before the projection.
+    const int offset = graph->nodes[i + 3]->op == GGML_OP_RESHAPE ? 4 : 3;
+    if (i + offset >= graph->n_nodes || graph->nodes[i + offset]->op != GGML_OP_MUL_MAT ||
+            !(graph->nodes[i + offset]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        return 0;
+    }
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_CUDA_HC_NORM_PACK");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    const int cc = ggml_cuda_info().devices[ctx->device].cc;
+    if (!enabled || cc != GGML_CUDA_CC_AMPERE_GA10X || !ggml_cuda_qwen4_hc_fuse_enabled() ||
+            !ggml_cuda_can_fuse(graph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+        return 0;
+    }
+    const ggml_tensor * norm = graph->nodes[i];
+    const ggml_tensor * mul = graph->nodes[i + 1];
+    const ggml_tensor * flat = graph->nodes[i + 2];
+    ggml_tensor * mm = graph->nodes[i + offset];
+    const ggml_tensor * x = norm->src[0];
+    const ggml_tensor * gamma = mul->src[1];
+    const ggml_tensor * w = mm->src[0];
+    if (mul->src[0] != norm || flat->src[0] != mul || mm->src[1] != flat || flat->data != mul->data ||
+            (offset == 4 && graph->nodes[i + 3]->src[0] != flat) ||
+            x->type != GGML_TYPE_F32 || x->ne[0] != 2048 || x->ne[1] != 4 || x->ne[2] < 5 || x->ne[2] > 8 || x->ne[3] != 1 ||
+            gamma->ne[0] != 2048 || gamma->ne[1] != 4 || !ggml_is_matrix(gamma) ||
+            !ggml_is_matrix(flat) || flat->ne[0] != 8192 || w->type != GGML_TYPE_Q8_0 || !ggml_is_matrix(w) ||
+            w->ne[0] != 8192 || (w->ne[1] != 260 && w->ne[1] != 256) || mm->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(gamma) || !ggml_is_contiguous(mul) || !ggml_is_contiguous(w) ||
+            !ggml_cuda_is_aligned(x, 16) || !ggml_cuda_is_aligned(gamma, 16) || !ggml_cuda_is_aligned(mul, 16) ||
+            ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) || !ggml_cuda_should_use_mmq_few(w, flat, nullptr, mm, cc)) {
+        return 0;
+    }
+    ggml_cuda_hc_norm_mm(*ctx, mul, mm);
+    return offset;
+}
+
 static bool ggml_cuda_try_fuse_hc_pre_q8(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
     if (!ggml_cuda_qwen4_hc_fuse_enabled() || i + 2 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT ||
             cgraph->nodes[i + 1]->op != GGML_OP_RESHAPE || cgraph->nodes[i + 2]->op != GGML_OP_DSV4_HC_PRE ||
@@ -2205,6 +2257,9 @@ static int ggml_cuda_try_fuse_rms_match(ggml_backend_cuda_context * ctx, ggml_cg
 }
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_hc_norm_pack(cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (ggml_cuda_try_fuse_hc_pre_q8(cuda_ctx, cgraph, i)) {
         return 2;
     }

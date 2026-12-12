@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-memory-hybrid.h"
+#include "ggml-backend-input.h"
 
 #include <array>
 #include <limits>
@@ -141,6 +142,7 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        ggml_tensor * pooled_view() const { return pooled; }
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -198,9 +200,21 @@ public:
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    struct pool_input_cache {
+        ggml_backend_input_delta cells;
+        ggml_backend_input_delta indices;
+        const void * cells_data = nullptr;
+        const void * idxs_data = nullptr;
+        uint64_t revision = 0;
+        uint32_t count = 0;
+        int32_t padding_cell = 0;
+        uint32_t extent = 0;
+        llama_seq_id seq = -1;
+    };
+
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, pool_input_cache * input_cache = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

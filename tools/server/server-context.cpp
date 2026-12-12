@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -1121,6 +1122,7 @@ private:
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
     llama_context * ctx_mtp   = nullptr;
+    bool reclaim_before_prefill = false;
 
     common_speculative_init_result_ptr spec_init;
 
@@ -1171,7 +1173,27 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    void reclaim_decode_before_prefill() {
+        if (!reclaim_before_prefill || slots.size() != 1) {
+            return;
+        }
+        if (ctx_dft) {
+            llama_synchronize(ctx_dft);
+        }
+        if (ctx_mtp && ctx_mtp != ctx_dft) {
+            llama_synchronize(ctx_mtp);
+            if (!llama_reclaim_prefill_compute(ctx_mtp)) {
+                SRV_WRN("%s", "MTP compute reclamation unavailable before prefill\n");
+            }
+        }
+        if (params_base.qwen4_reclaim_prefill && !llama_reclaim_prefill_compute(ctx_tgt)) {
+            SRV_WRN("%s", "target compute reclamation unavailable before prefill\n");
+        }
+        reclaim_before_prefill = false;
+    }
+
     void destroy() {
+        reclaim_before_prefill = false;
         spec.reset();
         spec_init.reset();
 
@@ -4433,6 +4455,7 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
+                            reclaim_decode_before_prefill();
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
                         });
 
@@ -4639,6 +4662,7 @@ private:
                 // encode on the worker thread, so we can still handle metrics tasks
                 int32_t res = 0;
                 queue_tasks.yield_to_queue([&]() {
+                    reclaim_decode_before_prefill();
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
                 });
                 embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
@@ -4692,16 +4716,30 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        static const bool dmtp_device_state_early = [] {
+            const char * value = std::getenv("LLAMA_DMTP_DEVICE_STATE_EARLY");
+            return value && value[0] == '1' && value[1] == '\0';
+        }();
+        const bool queue_device_state = dmtp_device_state_early && slots.size() == 1 &&
+            slots.front().state == SLOT_STATE_GENERATING && !slots.front().spec_draft.empty() && !slots.front().use_spec_rejection();
+        std::optional<bool> device_state;
+        int ret = 0;
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
-        int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            if (reclaim_before_prefill && slots.size() == 1 && batch.view.size() > 16 &&
+                    (slots.front().state == SLOT_STATE_PROCESSING_PROMPT || slots.front().state == SLOT_STATE_DONE_PROMPT)) {
+                reclaim_decode_before_prefill();
+            }
             if (params_base.loop_prefill_tail > 0) {
                 ret = llama_decode_loop_prefill(ctx_tgt, batch.view.get(), batch.loop_prefill_prefix);
             } else {
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             }
             if (ret == 0 && has_output) {
+                if (queue_device_state) {
+                    device_state = common_speculative_queue_device_state(spec.get(), batch.view);
+                }
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -4765,7 +4803,9 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
+                ok = device_state.has_value()
+                    ? (*device_state && common_speculative_finish_device_state(spec.get(), batch.view))
+                    : common_speculative_process(spec.get(), batch.view);
             });
 
             if (!ok) {
@@ -4806,6 +4846,7 @@ private:
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        bool reclaim_prefill = false;
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -4865,6 +4906,7 @@ private:
                 GGML_ASSERT(slot.task->need_sampling());
 
                 // prompt evaluated for next-token prediction
+                reclaim_prefill = (params_base.qwen4_reclaim_prefill || params_base.qwen4_reclaim_mtp || params_base.mmproj_reclaim_compute) && slots.size() == 1;
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
@@ -5071,6 +5113,39 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
+        if (reclaim_prefill && slots.front().state == SLOT_STATE_GENERATING) {
+            if (params_base.mmproj_reclaim_compute && mctx && !mtmd_reclaim_compute(mctx)) {
+                SRV_WRN("%s", "vision compute reclamation unavailable\n");
+            }
+            if (!params_base.qwen4_reclaim_prefill && !params_base.qwen4_reclaim_mtp) {
+                return;
+            }
+            if (ctx_dft) {
+                llama_synchronize(ctx_dft);
+            }
+            if (ctx_mtp && ctx_mtp != ctx_dft) {
+                llama_synchronize(ctx_mtp);
+            }
+            if (params_base.qwen4_reclaim_mtp && ctx_mtp && ctx_mtp != ctx_dft) {
+                if (ctx_dft && llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                        !llama_reclaim_prefill_compute(ctx_dft)) {
+                    SRV_WRN("%s", "DFlash2 compute reclamation unavailable\n");
+                }
+                if (!llama_reclaim_prefill_compute(ctx_mtp)) {
+                    SRV_WRN("%s", "Qwen4 MTP compute reclamation unavailable\n");
+                } else {
+                    reclaim_before_prefill = true;
+                }
+            }
+            if (params_base.qwen4_reclaim_prefill) {
+                if (!llama_reclaim_prefill_compute(ctx_tgt)) {
+                    SRV_WRN("%s", "Qwen4 prefill compute reclamation unavailable\n");
+                } else {
+                    reclaim_before_prefill = true;
+                    SRV_INF("%s", "Qwen4 prefill compute buffers released\n");
+                }
+            }
+        }
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model

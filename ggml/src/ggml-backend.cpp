@@ -9,7 +9,9 @@
 #endif
 
 #include "ggml-backend.h"
+#include "ggml-backend-input.h"
 #include "ggml-backend-impl.h"
+#include <atomic>
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -1260,6 +1262,7 @@ struct ggml_backend_sched {
     struct ggml_tensor ** graph_inputs;
     int n_graph_inputs;
     int graph_inputs_capacity;
+    std::unordered_map<const ggml_tensor *, uint64_t> * input_versions;
 
     struct ggml_context * ctx;
 
@@ -1276,6 +1279,7 @@ struct ggml_backend_sched {
     size_t context_buffer_size;
 
     bool op_offload;
+    bool meta_async_copy;
 
     int debug;
 
@@ -1527,6 +1531,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
     sched->is_reset = false;
+    if (sched->input_versions) {
+        sched->input_versions->clear();
+    }
 
     struct ggml_init_params params = {
         /* .mem_size =   */ sched->context_buffer_size,
@@ -1852,7 +1859,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         for (int c = 0; c < sched->n_copies; c++) {
                             struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
                             ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
-                            if (sched->n_copies > 1) {
+                            if (sched->n_copies > 1 || (src->flags & GGML_TENSOR_FLAG_INPUT_DELTA)) {
                                 ggml_set_input(tensor_copy);
                                 ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
                             }
@@ -2195,6 +2202,44 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+static bool ggml_backend_sched_copy_input_delta(ggml_backend_sched_t sched, ggml_backend_t backend, ggml_tensor * src, ggml_tensor * dst) {
+    const auto & delta = *static_cast<const ggml_backend_input_delta *>(src->extra);
+    const size_t total = ggml_nbytes(src);
+    if (!sched->input_versions) {
+        sched->input_versions = new std::unordered_map<const ggml_tensor *, uint64_t>();
+    }
+    auto result = sched->input_versions->emplace(dst, delta.version);
+    const uint64_t previous = result.first->second;
+    const bool partial = !result.second && previous + 1 == delta.version;
+    const size_t offset = partial ? delta.offset : 0;
+    const size_t size = partial ? delta.size : (result.second || previous != delta.version ? total : 0);
+    GGML_ASSERT(offset + size <= total);
+    if (size != 0) {
+        ggml_backend_tensor_set_async(backend, dst, static_cast<const char *>(src->data) + offset, offset, size);
+        result.first->second = delta.version;
+    }
+
+    static const bool stats = getenv("LLAMA_QSA_POOL_INPUT_STATS") != nullptr;
+    static const bool verify = getenv("LLAMA_QSA_POOL_INPUT_VERIFY") != nullptr;
+    if (stats || verify) {
+        static thread_local uint64_t calls = 0, bytes = 0, copied = 0;
+        ++calls;
+        bytes += total;
+        copied += size;
+        if (calls % 127 == 0) {
+            if (verify) {
+                std::vector<uint8_t> actual(total);
+                ggml_backend_synchronize(backend);
+                ggml_backend_tensor_get(dst, actual.data(), 0, total);
+                GGML_ASSERT(memcmp(actual.data(), src->data, total) == 0);
+            }
+            GGML_LOG_INFO("pool input delta: %llu copies, %llu of %llu bytes uploaded\n",
+                    (unsigned long long) calls, (unsigned long long) copied, (unsigned long long) bytes);
+        }
+    }
+    return size != 0;
+}
+
 // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
 static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
@@ -2217,6 +2262,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
+        if ((input->flags & GGML_TENSOR_FLAG_INPUT_DELTA) && input->extra && ggml_is_contiguous(input)) {
+            return ggml_backend_sched_copy_input_delta(sched, split_backend, input, input_cpy);
+        }
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
         return true;
     }
@@ -2229,6 +2277,20 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             ggml_backend_synchronize(split_backend);
         }
         ggml_backend_tensor_copy(input, input_cpy);
+        return false;
+    }
+
+    // CUDA's async copy orders both the producer and the destination streams.
+    if (sched->meta_async_copy && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+            ggml_backend_is_meta(input_backend) &&
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(split_backend))), "CUDA") == 0 &&
+            ggml_nbytes(input) <= 1024 &&
+            ggml_backend_meta_copy_tensor_async(input_backend, split_backend, input, input_cpy)) {
+        static const bool log_paths = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
+        static std::atomic<bool> logged{false};
+        if (log_paths && !logged.exchange(true)) {
+            GGML_LOG_WARN("optimization path: async Meta to CUDA copy, %s, %zu bytes\n", ggml_get_name(input), ggml_nbytes(input));
+        }
         return false;
     }
 
@@ -2474,7 +2536,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
-        sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
+        sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL;
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
@@ -2519,6 +2581,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
+    delete sched->input_versions;
     free(sched);
 }
 
@@ -2635,6 +2698,10 @@ void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_ba
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
     sched->callback_realloc_user_data = user_data;
+}
+
+void ggml_backend_sched_set_meta_async_copy(ggml_backend_sched_t sched, bool enabled) {
+    sched->meta_async_copy = enabled;
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

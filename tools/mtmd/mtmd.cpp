@@ -1670,6 +1670,25 @@ void mtmd_free(mtmd_context * ctx) {
     delete ctx;
 }
 
+bool mtmd_reclaim_compute(mtmd_context * ctx) {
+    if (!ctx || !ctx->ctx_v || ctx->ctx_a || ctx->ctx_gen_a) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    size_t before = 0;
+    for (auto * backend : ctx->backends->ptrs) {
+        before += ggml_backend_sched_get_buffer_size(ctx->backends->sched.get(), backend);
+    }
+    if (before == 0) {
+        return true;
+    }
+    if (!ctx->backends->release_compute()) {
+        return false;
+    }
+    LOG_INF("%s: released %.2f MiB of compute buffers\n", __func__, before / (1024.0 * 1024.0));
+    return true;
+}
+
 std::vector<std::vector<const mtmd_bitmap *>> mtmd_group_mergeable_bitmaps(std::vector<mtmd_internal_part> & parts, int n_merge) {
     std::vector<std::vector<const mtmd_bitmap *>> output;
     for (size_t i = 0; i < parts.size(); i++) {
