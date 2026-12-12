@@ -207,6 +207,46 @@ static void test(void) {
         assert(loop_params.cuda_ar_fuse_add == true);
     }
 
+    {
+        const auto old_prefix = common_get_env("LLAMA_DFLASH_STATE_PREFIX");
+        const auto old_early = common_get_env("LLAMA_DMTP_DEVICE_STATE_EARLY");
+        const auto old_p2p = common_get_env("GGML_CUDA_P2P");
+        const auto old_queues = common_get_env("CUDA_SCALE_LAUNCH_QUEUES");
+        common_set_env("LLAMA_DFLASH_STATE_PREFIX", "");
+        argv = {"binary_name", "-m", "model.gguf", "-ngl", "999", "--host", "--no-dflash-state-prefix",
+                "--spec-type", "draft-dflash2", "-sm", "tensor"};
+        common_params automatic;
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), automatic, LLAMA_EXAMPLE_SERVER));
+        assert(automatic.sampling.backend_sampling && automatic.meta_mtp_cache);
+        assert(automatic.dflash_meta_async_copy && automatic.qwen4_indexer_indirect);
+        assert(common_get_env("LLAMA_DFLASH_STATE_PREFIX") == "1");
+        assert(automatic.hostnames.at(0) == "--no-dflash-state-prefix");
+
+        argv.push_back("--no-tensor-dflash-defaults");
+        common_params legacy;
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), legacy, LLAMA_EXAMPLE_SERVER));
+        assert(!legacy.sampling.backend_sampling && !legacy.dflash_meta_async_copy);
+        assert(!legacy.qwen4_indexer_indirect && legacy.cuda_moe_grouped_min == -1);
+        assert(legacy.startup_env.empty());
+        argv.pop_back();
+
+        argv.insert(argv.end(), {"--no-backend-sampling", "--no-meta-mtp-cache", "--no-dflash-meta-async-copy",
+                                 "--no-qwen4-indexer-indirect", "--cuda-moe-grouped-min", "0",
+                                 "--no-dflash-state-prefix", "--no-dmtp-device-state-early"});
+        common_params disabled;
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), disabled, LLAMA_EXAMPLE_SERVER));
+        assert(!disabled.sampling.backend_sampling && !disabled.meta_mtp_cache);
+        assert(!disabled.dflash_meta_async_copy && !disabled.qwen4_indexer_indirect);
+        assert(disabled.cuda_moe_grouped_min == 0);
+        assert(common_get_env("LLAMA_DFLASH_STATE_PREFIX") == "0");
+        assert(common_get_env("LLAMA_DMTP_DEVICE_STATE_EARLY") == "0");
+
+        common_set_env("LLAMA_DFLASH_STATE_PREFIX", old_prefix);
+        common_set_env("LLAMA_DMTP_DEVICE_STATE_EARLY", old_early);
+        common_set_env("GGML_CUDA_P2P", old_p2p);
+        common_set_env("CUDA_SCALE_LAUNCH_QUEUES", old_queues);
+    }
+
     printf("test-arg-parser: test invalid usage\n\n");
 
     // missing value

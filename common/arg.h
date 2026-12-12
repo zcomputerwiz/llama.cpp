@@ -30,6 +30,8 @@ struct common_arg {
     const char * value_hint_2 = nullptr; // for second arg value
     const char * env          = nullptr;
     std::string help;
+    bool is_startup = false;
+    common_arg & set_startup() { is_startup = true; return *this; }
     bool is_sampling = false; // is current arg a sampling param?
     bool is_spec = false; // is current arg a speculative decoding param?
     bool is_preset_only = false; // is current arg preset-only (not treated as CLI arg)

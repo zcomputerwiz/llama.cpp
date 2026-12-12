@@ -603,6 +603,8 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    std::map<std::string, std::string> startup_env;
+    std::optional<bool> tensor_dflash_defaults;
     int32_t loop_prefill_tail = 0;
     bool meta_mtp_cache    = std::getenv("LLAMA_TEST_META_MTP_CACHE") != nullptr; // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts
     bool batch_candidates  = true; // batch multi-row vocabulary-sharded backend sampling candidates

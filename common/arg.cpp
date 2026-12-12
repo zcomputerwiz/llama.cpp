@@ -743,7 +743,7 @@ void common_models_handler_apply(common_models_handler & handler, common_params 
 // apply config files (if present), a later file overrides an earlier one:
 // 1. system-wide: /etc/llama.cpp/config.ini (%PROGRAMDATA%\llama.cpp\config.ini on windows)
 // 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama.cpp/config.ini (%APPDATA%\llama.cpp\config.ini on windows)
-static void common_params_apply_system_config(common_params & params, llama_example ex) {
+static void common_params_apply_system_config(common_params & params, llama_example ex, std::set<std::string> & configured) {
     std::vector<std::filesystem::path> paths;
 
 #if defined(_WIN32)
@@ -772,16 +772,24 @@ static void common_params_apply_system_config(common_params & params, llama_exam
         return;
     }
 
+    const auto apply = [&](const common_preset & preset) {
+        preset.apply_to_params(params);
+        for (const auto & entry : preset.options) {
+            if (entry.first.env) {
+                configured.insert(entry.first.env);
+            }
+        }
+    };
     common_preset_context ctx(ex);
     ctx.ignore_unknown_keys = true; // the same config file is shared by all programs
     for (const auto & path : found) {
         LOG_INF("using config file: %s\n", path.string().c_str());
         common_preset global;
         common_presets presets = ctx.load_from_ini(path, global);
-        global.apply_to_params(params);
+        apply(global);
         auto it = presets.find(COMMON_PRESET_DEFAULT_NAME);
         if (it != presets.end()) {
-            it->second.apply_to_params(params);
+            apply(it->second);
         }
     }
 }
@@ -793,7 +801,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     common_log_set_verbosity_thold(params.verbosity);
 
     // config file applies first, so env variables and CLI arguments override it
-    common_params_apply_system_config(params, ctx_arg.ex);
+    std::set<std::string> configured;
+    common_params_apply_system_config(params, ctx_arg.ex, configured);
 
     std::unordered_map<std::string, std::pair<common_arg *, bool>> arg_to_options;
     for (auto & opt : ctx_arg.options) {
@@ -805,30 +814,34 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
-    // handle environment variables
-    for (auto & opt : ctx_arg.options) {
-        std::string value;
-        if (opt.get_value_from_env(value)) {
-            try {
-                if (opt.handler_void && is_truthy(value)) {
-                    opt.handler_void(params);
+    auto parse_env = [&](bool startup) {
+        for (auto & opt : ctx_arg.options) {
+            if (opt.is_startup != startup) {
+                continue;
+            }
+            std::string value;
+            if (opt.get_value_from_env(value)) {
+                try {
+                    if (opt.handler_void && is_truthy(value)) {
+                        opt.handler_void(params);
+                    }
+                    if (opt.handler_int) {
+                        opt.handler_int(params, std::stoi(value));
+                    }
+                    if (opt.handler_bool) {
+                        opt.handler_bool(params, parse_bool_value(value));
+                    }
+                    if (opt.handler_string) {
+                        opt.handler_string(params, value);
+                        continue;
+                    }
+                } catch (std::exception & e) {
+                    throw std::invalid_argument(string_format(
+                        "error while handling environment variable \"%s\": %s\n\n", opt.env, e.what()));
                 }
-                if (opt.handler_int) {
-                    opt.handler_int(params, std::stoi(value));
-                }
-                if (opt.handler_bool) {
-                    opt.handler_bool(params, parse_bool_value(value));
-                }
-                if (opt.handler_string) {
-                    opt.handler_string(params, value);
-                    continue;
-                }
-            } catch (std::exception & e) {
-                throw std::invalid_argument(string_format(
-                    "error while handling environment variable \"%s\": %s\n\n", opt.env, e.what()));
             }
         }
-    }
+    };
 
     // handle command line arguments
     auto check_arg = [&](int i) {
@@ -837,7 +850,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     };
 
-    auto parse_cli_args = [&]() {
+    auto parse_cli_args = [&](bool startup) {
         std::set<std::string> seen_args;
 
         for (int i = 1; i < argc; i++) {
@@ -849,6 +862,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
             if (arg_to_options.find(arg) == arg_to_options.end()) {
                 throw std::invalid_argument(string_format("error: invalid argument: %s", arg.c_str()));
+            }
+            const auto & option = *arg_to_options.at(arg).first;
+            if (option.is_startup != startup) {
+                i += option.handler_str_str ? 2 : (option.handler_string || option.handler_int ? 1 : 0);
+                continue;
             }
             if (!seen_args.insert(arg).second) {
                 const bool skip = (arg == "--spec-type");
@@ -901,8 +919,49 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     };
 
-    // parse all CLI args now, so that -hf is available below for remote preset resolution
-    parse_cli_args();
+    // Device options can initialize CUDA. Resolve startup settings before those handlers run.
+    parse_env(true);
+    parse_cli_args(true);
+    const auto & types = params.speculative.types;
+    const bool tensor_dflash = params.split_mode == LLAMA_SPLIT_MODE_TENSOR &&
+        std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != types.end();
+    if (params.tensor_dflash_defaults.value_or(tensor_dflash)) {
+        if (!configured.count("LLAMA_ARG_BACKEND_SAMPLING")) {
+            params.sampling.backend_sampling = true;
+        }
+        if (!configured.count("LLAMA_ARG_META_MTP_CACHE")) {
+            params.meta_mtp_cache = true;
+        }
+        if (!configured.count("LLAMA_ARG_DFLASH_META_ASYNC_COPY")) {
+            params.dflash_meta_async_copy = true;
+        }
+        if (!configured.count("LLAMA_ARG_QWEN4_INDEXER_INDIRECT")) {
+            params.qwen4_indexer_indirect = true;
+        }
+        if (params.cuda_moe_grouped_min < 0 && !std::getenv("GGML_CUDA_MOE_GROUPED_MIN")) {
+            params.cuda_moe_grouped_min = 4;
+        }
+        if (params.cuda_moe_grouped_glu_min < 0 && !std::getenv("GGML_CUDA_MOE_GROUPED_GLU_MIN")) {
+            params.cuda_moe_grouped_glu_min = 4;
+        }
+        const auto set_default = [&](const char * key, const char * value) {
+            if (!std::getenv(key)) {
+                params.startup_env.emplace(key, value);
+            }
+        };
+        set_default("LLAMA_DFLASH_STATE_PREFIX", "1");
+        set_default("LLAMA_DMTP_DEVICE_STATE_EARLY", "1");
+        set_default("GGML_CUDA_P2P", "1");
+        set_default("CUDA_SCALE_LAUNCH_QUEUES", "4x");
+    }
+    for (const auto & entry : params.startup_env) {
+        common_set_env(entry.first, entry.second);
+    }
+    if (params.split_mode != LLAMA_SPLIT_MODE_LAYER && !llama_supports_gpu_offload()) {
+        fprintf(stderr, "warning: llama.cpp was compiled without support for GPU offload. Setting the split mode has no effect.\n");
+    }
+    parse_env(false);
+    parse_cli_args(false);
 
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
@@ -2300,9 +2359,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"-bs", "--backend-sampling"},
-        "enable backend sampling (experimental) (default: disabled)",
-        [](common_params & params) {
-            params.sampling.backend_sampling = true;
+        {"--no-backend-sampling"},
+        "enable backend sampling (experimental, default on for tensor-split DFlash2)",
+        [](common_params & params, bool value) {
+            params.sampling.backend_sampling = value;
         }
     ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING"));
     add_opt(common_arg(
@@ -2830,11 +2890,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else {
                 throw std::invalid_argument("invalid value");
             }
-            if (!llama_supports_gpu_offload()) {
-                fprintf(stderr, "warning: llama.cpp was compiled without support for GPU offload. Setting the split mode has no effect.\n");
-            }
         }
-    ).set_env("LLAMA_ARG_SPLIT_MODE"));
+    ).set_startup().set_env("LLAMA_ARG_SPLIT_MODE"));
     add_opt(common_arg(
         {"-ts", "--tensor-split"}, "N0,N1,N2,...",
         "fraction of the model to offload to each GPU, comma-separated list of proportions, e.g. 3,1",
@@ -3003,9 +3060,89 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--tensor-dflash-defaults"}, {"--no-tensor-dflash-defaults"},
+        "apply the dual-GPU decode defaults (automatic with -sm tensor and --spec-type draft-dflash2)",
+        [](common_params & params, bool value) { params.tensor_dflash_defaults = value; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-p2p"}, {"--no-cuda-p2p"},
+        "enable CUDA peer access for model buffers",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_P2P"] = value ? "1" : ""; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-launch-queues"}, {"--no-cuda-launch-queues"},
+        "scale CUDA launch queues to 4x",
+        [](common_params & params, bool value) { params.startup_env["CUDA_SCALE_LAUNCH_QUEUES"] = value ? "4x" : ""; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-blocking-sync"}, {"--no-cuda-blocking-sync"},
+        "sleep during CUDA host waits on Windows",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_BLOCKING_SYNC"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-ar-p2p"}, {"--no-cuda-ar-p2p"},
+        "use direct peer transfers for CUDA reductions",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_AR_P2P"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-ar-pingpong"}, {"--no-cuda-ar-pingpong"},
+        "alternate CUDA reduction receive buffers",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_AR_GRAPH_PINGPONG"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-ar-bf16"}, {"--no-cuda-ar-bf16"},
+        "allow BF16 CUDA reduction transfers",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_AR_BF16_THRESHOLD"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-meta-graph"}, {"--no-cuda-meta-graph"},
+        "capture unified CUDA tensor graphs",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_GRAPH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-meta-early-ready"}, {"--no-cuda-meta-early-ready"},
+        "signal CUDA graph readiness early",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_GRAPH_EARLY_READY"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-fa-long-mask-tiles"}, {"--no-cuda-fa-long-mask-tiles"},
+        "tile long CUDA attention masks",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_LONG_MASK_TILES"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-fa-q8-selected-rows"}, {"--no-cuda-fa-q8-selected-rows"},
+        "convert only selected Q8 attention rows",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_Q8_SELECTED_ROWS"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-hc-norm-pack"}, {"--no-cuda-hc-norm-pack"},
+        "pack normalized Qwen4 hyper-connection activations",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_HC_NORM_PACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--qwen4-pool-input-delta"}, {"--no-qwen4-pool-input-delta"},
+        "update only changed Qwen4 pooled index inputs",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_QSA_POOL_INPUT_DELTA"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--mtp-batch-accept-readback"}, {"--no-mtp-batch-accept-readback"},
+        "batch MTP accepted-row readback",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_MTP_BATCH_ACCEPT_READBACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--dmtp-device-state-early"}, {"--no-dmtp-device-state-early"},
+        "queue single-slot DMTP device state early",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DMTP_DEVICE_STATE_EARLY"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--dflash-state-prefix"}, {"--no-dflash-state-prefix"},
+        "limit single-sequence DFlash state transfers to the active prefix",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_STATE_PREFIX"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--meta-mtp-cache"},
         {"--no-meta-mtp-cache"},
-        string_format("cache allocated Meta graphs for single-sequence Qwen4 MTP contexts (default: %s)", params.meta_mtp_cache ? "enabled" : "disabled"),
+        "cache allocated Meta graphs for single-sequence Qwen4 MTP contexts (default on for tensor-split DFlash2)",
         [](common_params & params, bool value) {
             params.meta_mtp_cache = value;
         }
@@ -3029,7 +3166,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--dflash-meta-async-copy"},
         {"--no-dflash-meta-async-copy"},
-        "order small DFlash Meta-to-CUDA copies with stream events",
+        "order small DFlash Meta-to-CUDA copies with stream events (default on for tensor-split DFlash2)",
         [](common_params & params, bool value) {
             params.dflash_meta_async_copy = value;
         }
@@ -3045,7 +3182,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--qwen4-indexer-indirect"},
         {"--no-qwen4-indexer-indirect"},
-        "read pooled Qwen4 indexer keys through their cell indices",
+        "read pooled Qwen4 indexer keys through their cell indices (default on for tensor-split DFlash2)",
         [](common_params & params, bool value) {
             params.qwen4_indexer_indirect = value;
         }
@@ -3132,7 +3269,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CUDA_META_PREP_STATS"));
     add_opt(common_arg(
         {"--cuda-moe-grouped-min"}, "N",
-        "min tokens (0 = off, 2..8) for grouped SM86 MoE down-projection MMQ",
+        "min tokens (0 = off, 2..8, default 4 for tensor-split DFlash2) for grouped SM86 MoE down-projection MMQ",
         [](common_params & params, int value) {
             if (value != 0 && (value < 2 || value > 8)) {
                 throw std::invalid_argument("--cuda-moe-grouped-min must be 0 or between 2 and 8");
@@ -3142,7 +3279,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CUDA_MOE_GROUPED_MIN"));
     add_opt(common_arg(
         {"--cuda-moe-grouped-glu-min"}, "N",
-        "min tokens (0 = off, 2..8) for grouped SM86 MoE gate/up/GLU fusion",
+        "min tokens (0 = off, 2..8, default 4 for tensor-split DFlash2) for grouped SM86 MoE gate/up/GLU fusion",
         [](common_params & params, int value) {
             if (value != 0 && (value < 2 || value > 8)) {
                 throw std::invalid_argument("--cuda-moe-grouped-glu-min must be 0 or between 2 and 8");
@@ -4571,7 +4708,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             auto types = common_speculative_types_from_names(types_str);
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_startup().set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),

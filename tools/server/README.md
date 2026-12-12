@@ -28,8 +28,28 @@ On Windows, standalone `llama-server` requests Above Normal process priority at 
 ### Qwen4 long-context options
 
 - `--loop-prefill-tail N` runs one loop pass on the prefix of a fresh single-slot text prompt and the full depth on its last `N` tokens and during generation. The prefix cache seeds the later loops, so this option can change the output. Cached, shared, multimodal, and embedding requests use full-depth prefill.
-- `--qwen4-kv-bucket N` accepts 256, 512, 1024, or 2048 for tensor-split Qwen4. The default is 512. Larger buckets can reduce CUDA graph captures while processing more masked KV rows.
+- `--qwen4-kv-bucket N` accepts 256, 512, 1024, or 2048 for tensor-split Qwen4. The default is 1024 for single-sequence caches of at least 128 Ki tokens and 512 otherwise. Larger buckets can reduce CUDA graph captures while processing more masked KV rows.
 - Eligible Ampere GA10x workloads use tiled sparse attention masks and selected-row Q8_0 V conversion by default. Set `GGML_CUDA_FA_LONG_MASK_TILES=0` or `GGML_CUDA_FA_Q8_SELECTED_ROWS=0` to disable the respective path for comparisons.
+
+### Tensor-split DFlash2 defaults
+
+Using `-sm tensor --spec-type draft-dflash2` selects the dual-GPU defaults. Use `--no-tensor-dflash-defaults` to skip the additions in this table. This preserves explicit settings and existing backend defaults. The positive form `--tensor-dflash-defaults` forces the profile. Select loop depth, prefill tail, context size, cache types, and draft depth separately.
+
+| Automatic setting | Disable |
+| --- | --- |
+| Backend sampling and MTP graph cache | `--no-backend-sampling`, `--no-meta-mtp-cache` |
+| Indirect pooled keys and asynchronous selector copies | `--no-qwen4-indexer-indirect`, `--no-dflash-meta-async-copy` |
+| Bounded hidden-state copies and early device updates | `--no-dflash-state-prefix`, `--no-dmtp-device-state-early` |
+| Grouped MoE down and gate/up kernels from four tokens | `--cuda-moe-grouped-min 0`, `--cuda-moe-grouped-glu-min 0` |
+| Peer access and 4x CUDA launch queues | `--no-cuda-p2p`, `--no-cuda-launch-queues` |
+
+CUDA runtime and graph environment switches apply to the process at startup. Restart the server to change them. Existing environment settings take precedence over automatic values. Explicit command-line switches override those settings. Peer access for model buffers and direct AllReduce transfers are separate options.
+
+Other optimizations already enabled on eligible paths have individual controls:
+
+- Attention and packing: `--no-cuda-fa-long-mask-tiles`, `--no-cuda-fa-q8-selected-rows`, `--no-cuda-fa-stream-k-shared`, `--no-cuda-hc-norm-pack`, `--no-qwen4-hc-mmq`, `--no-qwen4-hc-fuse`.
+- CUDA scheduling and transfers: `--no-cuda-blocking-sync`, `--no-cuda-meta-graph`, `--no-cuda-meta-prepare-warmup`, `--no-cuda-meta-early-ready`, `--no-cuda-ar-p2p`, `--no-cuda-ar-pingpong`, `--no-cuda-ar-bf16`.
+- Speculation and indexing: `--no-batch-candidates`, `--no-mtp-batch-accept-readback`, `--no-qwen4-pool-input-delta`.
 
 <!-- HELP_START -->
 
