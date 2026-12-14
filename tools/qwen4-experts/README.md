@@ -22,6 +22,7 @@ Optional diagnostic settings:
 - `GGML_CUDA_EXPERT_STATS=1` synchronizes at the final response of a single-slot server and logs cumulative counters per GPU. They include warmup. Transfer totals count requested weight bytes, excluding any direct mapped fallback.
 - `GGML_CUDA_EXPERT_SERIAL=1` disables the second transfer stream. Otherwise eligible fused gate/up dispatches can overlap down-weight refills with computation.
 - `GGML_CUDA_EXPERT_HOT_FIRST=1` splits grouped gate/up into resident and cold dispatches. The resident group can run during refills. The second group preserves the first group's output rows. This experiment adds launches even on an all-hit batch.
+- `GGML_CUDA_EXPERT_PREFETCH=1` reserves another 70.25 MiB per GPU to copy the next layer's last 64 experts during bulk prefill. This is independent of the decode split. Each projection has a separate staging area and event. An unexpected layer, including a loop restart, triggers a corrected copy before the gather. Missing lower IDs still use mapped host reads. Captured batches and batches below 256 rows use the original paths. Use `0` to skip the extra allocation. With stats enabled, compare copied and consumed bytes to measure unused prefetch traffic.
 
 Unset the cache and restart to restore full placement.
 

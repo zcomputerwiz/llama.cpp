@@ -162,14 +162,19 @@ static __global__ void seed_slots(route_state * s, planes p) {
     }
 }
 
-static __global__ void stage_plane(route_state * s, planes p, int k, char * out) {
+static __global__ void stage_plane(route_state * s, planes p, int k, char * out, const char * tail) {
     const int e = blockIdx.y;
     const int slot = s->slot_plus_one[e] - 1;
     const int bytes = p.bytes[k];
     auto * dst = reinterpret_cast<uint4 *>(out + e*bytes);
     auto * src = reinterpret_cast<const uint4 *>(p.host[k] + e*bytes);
-    if (slot >= 0) {
+    if (tail && e >= slots) {
+        src = reinterpret_cast<const uint4 *>(tail + (e - slots)*bytes);
+    } else if (slot >= 0) {
         src = reinterpret_cast<const uint4 *>(p.device[k] + slot*bytes);
+    } else if (tail && !blockIdx.x && !threadIdx.x) {
+        // Decode can evict an expert below the fixed prefetch range.
+        atomicAdd(&s->bulk_bytes, (unsigned long long) bytes);
     }
     for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < bytes/16; i += blockDim.x*gridDim.x) {
         dst[i] = src[i];
@@ -212,10 +217,53 @@ struct expert_store {
     std::unordered_map<const void *, location> index;
     std::atomic<cudaStream_t> owner{nullptr};
     cudaEvent_t edge = nullptr;
+    cudaStream_t copies = nullptr;
+    cudaEvent_t ready[3] = {};
+    char * tail[3] = {};
+    int queued[3] = {-1, -1, -1};
+    size_t prefetched = 0;
+    size_t used = 0;
     size_t size = 0;
+
+    void enqueue(int l, int k) {
+        const auto & p = data[l];
+        const size_t bytes = (experts - slots)*p.bytes[k];
+        CUDA_CHECK(cudaMemcpyAsync(tail[k], p.host[k] + slots*p.bytes[k], bytes, cudaMemcpyHostToDevice, copies));
+        CUDA_CHECK(cudaEventRecord(ready[k], copies));
+        queued[k] = l;
+        prefetched += bytes;
+    }
+
+    void stage(cudaStream_t stream, int l, int k, char * dst, bool ahead) {
+        if (ahead) {
+            if (queued[k] != l) {
+                enqueue(l, k);
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(stream, ready[k], 0));
+            used += (experts - slots)*data[l].bytes[k];
+        }
+        stage_plane<<<dim3(16, experts), 256, 0, stream>>>(states + l, data[l], k, dst, ahead ? tail[k] : nullptr);
+        if (ahead) {
+            // Reuse the plane only after the gather has finished reading it.
+            CUDA_CHECK(cudaEventRecord(ready[k], stream));
+            CUDA_CHECK(cudaStreamWaitEvent(copies, ready[k], 0));
+            queued[k] = -1;
+            if (l + 1 < layers) {
+                enqueue(l + 1, k);
+            }
+        }
+    }
 
     ~expert_store() {
         ggml_cuda_set_device(device);
+        if (copies) {
+            cudaStreamSynchronize(copies);
+            cudaStreamDestroy(copies);
+            for (auto event : ready) {
+                cudaEventDestroy(event);
+            }
+            cudaFree(tail[0]);
+        }
         if (edge) {
             cudaEventDestroy(edge);
         }
@@ -235,6 +283,8 @@ struct expert_store {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaMemset(states, 0, layers*sizeof(route_state)));
             CUDA_CHECK(cudaDeviceSynchronize());
+            std::fill_n(queued, 3, -1);
+            prefetched = used = 0;
         }
     }
 };
@@ -274,8 +324,11 @@ void ggml_cuda_expert_cache_stats() {
             bytes += s.bytes;
             bulk += s.bulk_bytes;
         }
+        bulk += store->prefetched - store->used;
         GGML_LOG_INFO("CUDA%d expert cache cumulative: %llu small dispatches, %llu split, %llu fills, %.2f MiB small, %.2f MiB bulk\n",
                 store->device, calls, splits, misses, bytes/1048576.0, bulk/1048576.0);
+        GGML_LOG_INFO("CUDA%d expert prefill copies %.2f MiB, consumed %.2f MiB\n",
+                store->device, store->prefetched/1048576.0, store->used/1048576.0);
     }
     ggml_cuda_set_device(previous);
 }
@@ -346,7 +399,31 @@ ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_b
         s->invalidate();
         memset(s->host, value, s->size);
     };
-    auto * buffer = ggml_backend_buffer_init(buft, iface, store.get(), capacity + layers*sizeof(route_state));
+    size_t staging = 0;
+    const char * ahead = getenv("GGML_CUDA_EXPERT_PREFETCH");
+    if (ahead && atoi(ahead)) {
+        size_t offsets[3] = {};
+        for (int k = 0; k < 3; ++k) {
+            offsets[k] = staging;
+            size_t largest = 0;
+            for (auto & row : tensors) {
+                largest = std::max(largest, row[k]->nb[2]);
+            }
+            staging += largest*(experts - slots);
+        }
+        if (cudaMalloc(&store->tail[0], staging) == cudaSuccess) {
+            CUDA_CHECK(cudaStreamCreateWithFlags(&store->copies, cudaStreamNonBlocking));
+            for (int k = 0; k < 3; ++k) {
+                store->tail[k] = store->tail[0] + offsets[k];
+                CUDA_CHECK(cudaEventCreateWithFlags(&store->ready[k], cudaEventDisableTiming));
+            }
+        } else {
+            (void) cudaGetLastError();
+            staging = 0;
+            GGML_LOG_WARN("CUDA%d prefill staging unavailable, using mapped gather\n", device);
+        }
+    }
+    auto * buffer = ggml_backend_buffer_init(buft, iface, store.get(), capacity + layers*sizeof(route_state) + staging);
     size_t offset = 0;
     for (int l = 0; l < layers; ++l) {
         auto & p = store->data[l];
@@ -362,7 +439,7 @@ ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_b
         }
     }
     GGML_LOG_INFO("CUDA%d expert cache: %d layers, %d slots, %.2f MiB device, %.2f MiB mapped\n",
-            device, layers, slots, capacity/1048576.0, bytes/1048576.0);
+            device, layers, slots, (capacity + staging)/1048576.0, bytes/1048576.0);
     CUDA_CHECK(cudaEventCreateWithFlags(&store->edge, cudaEventDisableTiming));
     std::lock_guard<std::mutex> lock(stores_mutex);
     stores.push_back(store.release());
@@ -414,10 +491,15 @@ bool ggml_cuda_cached_experts(ggml_cuda_expert_mm mm, ggml_backend_cuda_context 
         weight.data = bulk.alloc(ctx.pool(), bytes*(args.gate ? 2 : 1));
         const dim3 grid(16, experts);
         seed_slots<<<grid, 256, 0, ctx.stream()>>>(s, p);
-        stage_plane<<<grid, 256, 0, ctx.stream()>>>(s, p, plane, static_cast<char *>(weight.data));
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (store.copies) {
+            CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
+        }
+        const bool ahead = store.copies && capture == cudaStreamCaptureStatusNone && ids->ne[1] >= 256;
+        store.stage(ctx.stream(), layer, plane, static_cast<char *>(weight.data), ahead);
         if (args.gate) {
             gate.data = bulk.get() + bytes;
-            stage_plane<<<grid, 256, 0, ctx.stream()>>>(s, p, 0, static_cast<char *>(gate.data));
+            store.stage(ctx.stream(), layer, 0, static_cast<char *>(gate.data), ahead);
         }
         finish_batch<<<1, experts, 0, ctx.stream()>>>(s, static_cast<const int *>(ids->data), stride,
                 ids->ne[1], p.bytes[plane]*(args.gate ? 2 : 1), total);
