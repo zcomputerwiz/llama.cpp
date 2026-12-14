@@ -1157,3 +1157,19 @@ Unprofiled 122,083 prompt / 8,192 forced generation, loop 2 with tail 2048, new 
 | 131604 | Shared branch | 3402.35 | 164.97 | 9.6% |
 | 132159 | Shared branch | 3367.34 | 164.50 | 12.3% |
 | 132345 | Serial | 3396.99 | 160.21 | 8.8% |
+
+### 2026-12-14 - Live two-rank expert placement
+
+See tools/qwen4-experts/README.md for settings. Full residency remains the default. Use a fresh build configuration to pick up expert-cache.cu. The opt-in path requires the exact Qwen4 UD-Q4_K_XL rank-local tensor shapes and quantization mix, two equal tensor ranks and Windows GA10x. It leaves MTP alone. Each rank maps 10,200 MiB of pinned host shards and allocates 7,650 MiB of device weights plus the route map. Confirm both placement messages before measuring. The original quantized kernels consume either a gathered full plane or remapped small-batch IDs. The device policy maintains one 192-slot pool, protects the current selection and evicts by decayed counts. The predictor remains offline. The live map can evict between loop passes and fetch an expert again if necessary.
+
+The first small test (144825) matched all 192 tokens and 123/465 accepted drafts. The first long run (145154) overlaps down refills with gate/up. It staged large batches from the current device map and mapped host weights. Small-batch counters reported 175,248 dispatches per GPU, 47,050 and 47,046 fills, and 46,838 and 46,834 MiB respectively. Bulk staging requested 161,661 MiB per GPU including initialization. Replaced atomic ordering of misses with a ballot prefix to make tied eviction order reproducible. The hot-first option splits grouped gate/up into two complementary sets. The quantizer must preserve skipped output rows for both sets. A stream event protects each consumer and joins the down transfer before reusing the routing state.
+
+Live tests of 31be2201d and its initial prototype. Same 122,083/8,192 forced workload as above, shared branch enabled throughout. Every token ID matched the original 131419 control, including all validation labels. Acceptance was 6,628/10,937 throughout. System CPU includes background tasks. Memory figures are median total used MiB per GPU from nvidia-smi during decode, sampled about every two seconds.
+
+| Run | Placement | Prompt t/s | Decode t/s | Prompt / decode CPU | Decode MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 145154 | Initial cache with down overlap | 1301.98 | 122.26 | 37.6% / 32.9% | not sampled |
+| 145637 | Cache with hot-first split | 1311.53 | 123.90 | 32.5% / 23.8% | 17268 |
+| 145953 | Fully resident | 3292.78 | 156.34 | 41.0% / 25.4% | 19746 |
+
+Hot-first reported 87,584 splits, 47,045 fills and 46,833.70 MiB of small-dispatch traffic on each rank. Counters are cumulative and include warmup. The 2,478 MiB per rank saved during decode costs 20.8% of decode throughput and 60.2% of prompt throughput here. The initial run differs in CPU load and tie handling. Keep hot-first experimental. Prefer full residency when it fits. The next high-value work is reducing bulk staging time, measuring the exposed transfer intervals with Nsight, and comparing the two schedules on identical builds with alternating order. Validate multiple requests and larger context sizes before deployment. The 325K Q4/Q4 setup is untested. The new build passed all 470 scheduler cases, argument tests and three offline replay tests.
