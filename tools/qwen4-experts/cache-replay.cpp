@@ -44,7 +44,11 @@ struct shard {
     byte * host = nullptr;
     byte * device = nullptr;
     std::array<int, experts> slot;
-    std::vector<int> free_slots;
+    struct spare_slot {
+        int id;
+        int expert;
+    };
+    std::vector<spare_slot> free_slots;
 
     void init(size_t size, int resident) {
         bytes = size;
@@ -52,25 +56,38 @@ struct shard {
         check(cudaMalloc((void **) &device, (resident + spare)*bytes));
         slot.fill(-1);
         for (int i = 0; i < resident + spare; ++i) {
-            free_slots.push_back(i);
+            free_slots.push_back({i, -1});
         }
     }
 
-    void upload(int e, cudaStream_t stream) {
+    bool upload(int e, cudaStream_t stream, bool reuse = false) {
         if (free_slots.empty() || slot[e] >= 0) {
             throw std::runtime_error("invalid admission or spare budget exceeded");
         }
-        const int id = free_slots.back();
-        free_slots.pop_back();
+        // Reclaim a matching spare before overwriting the oldest unused slot.
+        auto it = free_slots.end() - 1;
+        if (reuse) {
+            it = std::find_if(free_slots.begin(), free_slots.end(), [e](const spare_slot & s) { return s.expert == e; });
+            if (it == free_slots.end()) {
+                it = free_slots.begin();
+            }
+        }
+        const int id = it->id;
+        const bool hit = it->expert == e && reuse;
+        free_slots.erase(it);
         slot[e] = id;
+        if (hit) {
+            return false;
+        }
         check(cudaMemcpyAsync(device + bytes*id, host + bytes*e, bytes, cudaMemcpyHostToDevice, stream));
+        return true;
     }
 
     void commit(const mask & after) {
         // Current consumers must finish before a freed slot can be written again.
         for (int e = 0; e < experts; ++e) {
             if (slot[e] >= 0 && !has(after, e)) {
-                free_slots.push_back(slot[e]);
+                free_slots.push_back({slot[e], e});
                 slot[e] = -1;
             }
             if (has(after, e) != (slot[e] >= 0)) {
@@ -121,9 +138,17 @@ struct rank_cache {
         check(cudaSetDevice(rank));
         std::vector<byte> copy;
         for (auto & w : weights) {
-            const int last = *std::max_element(w.slot.begin(), w.slot.end());
+            int last = *std::max_element(w.slot.begin(), w.slot.end());
+            for (auto s : w.free_slots) {
+                last = std::max(last, s.id);
+            }
             copy.resize((last + 1)*w.bytes);
             check(cudaMemcpy(copy.data(), w.device, copy.size(), cudaMemcpyDeviceToHost));
+            for (auto s : w.free_slots) {
+                if (s.expert >= 0 && memcmp(copy.data() + s.id*w.bytes, w.host + s.expert*w.bytes, w.bytes) != 0) {
+                    throw std::runtime_error("spare shard mismatch");
+                }
+            }
             for (int e = 0; e < experts; ++e) {
                 if (w.slot[e] >= 0) {
                     if (memcmp(copy.data() + w.slot[e]*w.bytes, w.host + e*w.bytes, w.bytes) != 0) {
@@ -187,7 +212,7 @@ static void load(const char * file, rank_cache (&ranks)[2], int resident) {
     printf("Allocated %.1f MiB/rank including %d spare slots per layer\n", allocated/1048576.0, spare);
 }
 
-static void run(const char * file, const char * schedule, bool parallel) {
+static void run(const char * file, const char * schedule, bool parallel, bool reuse) {
     std::ifstream in(schedule, std::ios::binary);
     uint32_t hdr[3];
     if (!in.read((char *) hdr, sizeof(hdr)) || memcmp(hdr, "Q4EC", 4) ||
@@ -217,6 +242,7 @@ static void run(const char * file, const char * schedule, bool parallel) {
         check(cudaStreamSynchronize(r.transfer));
     }
     size_t bytes[2] = {};
+    size_t saved[2] = {};
     auto start = std::chrono::steady_clock::now();
     for (auto & r : ranks) {
         check(cudaSetDevice(r.rank));
@@ -230,8 +256,11 @@ static void run(const char * file, const char * schedule, bool parallel) {
                     throw std::runtime_error("cache state mismatch");
                 }
                 if (has(step.cold[l], e)) {
-                    w.upload(e, r.transfer);
-                    bytes[r.rank] += w.bytes;
+                    if (w.upload(e, r.transfer, reuse)) {
+                        bytes[r.rank] += w.bytes;
+                    } else {
+                        saved[r.rank] += w.bytes;
+                    }
                 }
             }
             w.commit(step.after[l]);
@@ -273,17 +302,30 @@ static void run(const char * file, const char * schedule, bool parallel) {
     for (auto & r : ranks) {
         r.verify();
     }
-    printf("Final resident bytes matched on both ranks\n");
+    printf("Spare reuse saved %.2f MiB/rank/round. Final resident and spare bytes matched on both ranks\n",
+            (saved[0]+saved[1])/2097152.0/steps.size());
 }
 } // namespace
 
 int main(int argc, char ** argv) {
-    if (argc != 3 && !(argc == 4 && strcmp(argv[3], "--parallel") == 0)) {
-        fprintf(stderr, "usage: %s UD-Q4_K_XL-shard1.gguf schedule.bin [--parallel] (pins 20 GiB of RAM)\n", argv[0]);
+    bool parallel = false;
+    bool reuse = false;
+    for (int i = 3; i < argc; ++i) {
+        if (!strcmp(argv[i], "--parallel")) {
+            parallel = true;
+        } else if (!strcmp(argv[i], "--reuse-spares")) {
+            reuse = true;
+        } else {
+            fprintf(stderr, "unknown option: %s\n", argv[i]);
+            return 1;
+        }
+    }
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s UD-Q4_K_XL-shard1.gguf schedule.bin [--parallel] [--reuse-spares] (pins 20 GiB of RAM)\n", argv[0]);
         return 1;
     }
     try {
-        run(argv[1], argv[2], argc == 4);
+        run(argv[1], argv[2], parallel, reuse);
     } catch (const std::exception & e) {
         fprintf(stderr, "%s\n", e.what());
         return 1;
