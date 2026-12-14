@@ -3923,6 +3923,108 @@ static bool ggml_cuda_ar_storage_overlaps(const ggml_tensor * a, const ggml_tens
     return pa < pb ? pb - pa < ggml_nbytes(a) : pa - pb < ggml_nbytes(b);
 }
 
+// Keep shared expert temporaries out of the routed branch's allocation lifetimes.
+struct ggml_cuda_shared_branch {
+    cudaEvent_t edge = nullptr;
+    std::unique_ptr<ggml_cuda_pool_alloc<char>> scratch;
+    ggml_tensor output = {};
+    int forks = 0;
+
+    bool matches(const ggml_cgraph * cg, int start, const ggml_cgraph * next) const {
+        if (!next || next->n_nodes < 8 || cg->nodes[start]->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        auto ** n = next->nodes;
+        const auto * x = cg->nodes[start]->src[1];
+        if (n[0]->op != GGML_OP_MUL_MAT || n[0]->src[1] != x || x->type != GGML_TYPE_F32 ||
+                !strstr(cg->nodes[start]->src[0]->name, "ffn_gate_inp.weight") ||
+                x->ne[0] != 2048 || x->ne[1] != 8 || !ggml_is_matrix(x) || !ggml_is_contiguous(x)) {
+            return false;
+        }
+
+        const ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT,
+                                GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+        for (int k = 0; k < 8; ++k) {
+            if (n[k]->op != ops[k] || n[k]->type != GGML_TYPE_F32 || !ggml_is_contiguous(n[k]) ||
+                    !(n[k]->flags & GGML_TENSOR_FLAG_COMPUTE) || n[k]->src[2] || n[k]->view_src ||
+                    (k < 7 && ((n[k]->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(next, k) != 1))) {
+                return false;
+            }
+            if (ops[k] == GGML_OP_MUL_MAT) {
+                const auto * w = n[k]->src[0];
+                if (w->op != GGML_OP_NONE || !strstr(w->name, "_shexp.weight") || !ggml_is_contiguous(w) ||
+                        (k != 4 && w->type != GGML_TYPE_Q8_0) || ggml_get_src_scale(n[k], 0) || ggml_get_src_scale(n[k], 1)) {
+                    return false;
+                }
+            }
+        }
+        if (n[1]->src[1] != x || n[2]->src[0] != n[0] || n[2]->src[1] != n[1] ||
+                n[3]->src[1] != n[2] || n[4]->src[1] != x || n[5]->src[0] != n[4] ||
+                ggml_get_unary_op(n[5]) != GGML_UNARY_OP_SIGMOID || n[6]->src[0] != n[3] || n[6]->src[1] != n[5] ||
+                n[7]->src[0] != cg->nodes[cg->n_nodes - 1] || n[7]->src[1] != n[6]) {
+            return false;
+        }
+        for (int k = start; k < cg->n_nodes; ++k) {
+            const auto * t = cg->nodes[k];
+            if (!ggml_cuda_is_view_or_noop(t) && ggml_cuda_ar_storage_overlaps(t, x)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void launch(ggml_backend_cuda_context & ctx, const ggml_cgraph * next) {
+        if (!edge) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&edge, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventRecord(edge, ctx.stream()));
+        ctx.curr_stream_no = 1;
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), edge, 0));
+        ggml_tensor tmp[7];
+        size_t bytes = 0;
+        for (int k = 0; k < 7; ++k) {
+            bytes += GGML_PAD(ggml_nbytes(next->nodes[k]), 256);
+        }
+        scratch = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), bytes);
+        char * ptr = scratch->get();
+        for (int k = 0; k < 7; ++k) {
+            tmp[k] = *next->nodes[k];
+            tmp[k].data = ptr;
+            ptr += GGML_PAD(ggml_nbytes(&tmp[k]), 256);
+            for (int j = 0; j < k; ++j) {
+                for (auto & src : tmp[k].src) {
+                    if (src == next->nodes[j]) {
+                        src = &tmp[j];
+                    }
+                }
+            }
+            GGML_ASSERT(ggml_cuda_compute_forward(ctx, &tmp[k]));
+        }
+        output = tmp[6];
+        output.src[0] = output.src[1] = nullptr;
+        CUDA_CHECK(cudaEventRecord(edge, ctx.stream()));
+        ctx.curr_stream_no = 0;
+        ++forks;
+    }
+
+    void eval(ggml_backend_cuda_context & ctx, ggml_cgraph * cg, int first, const ggml_cgraph * next) {
+        if (scratch) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), edge, 0));
+            ggml_tensor add = *cg->nodes[7];
+            add.src[1] = &output;
+            GGML_ASSERT(ggml_cuda_compute_forward(ctx, &add));
+            scratch.reset();
+            first = 8;
+        }
+        for (int i = first; i < cg->n_nodes; ++i) {
+            if (!scratch && matches(cg, i, next)) {
+                launch(ctx, next);
+            }
+            ggml_cuda_eval_node(&ctx, cg, i, false);
+        }
+    }
+};
+
 static int ggml_cuda_ar_match_post(const ggml_cgraph * prev, const ggml_cgraph * next, bool last) {
     const int i = prev->n_nodes - 1;
     const ggml_tensor * partial = prev->nodes[i];
@@ -4467,6 +4569,10 @@ static bool ggml_backend_cuda_comm_graph_compute(
         const int64_t started = prep_stats ? ggml_time_us() : 0;
         ggml_cuda_set_device(root_device);
         cudaGraph_t graph = nullptr;
+        ggml_cuda_shared_branch branches[2];
+        static const bool overlap = ggml_cuda_env_int("GGML_CUDA_META_SHARED_BRANCH", 0) != 0;
+        const bool fork_shared = overlap && warmup_default &&
+            cuda_ctxs[0]->curr_stream_no == 0 && cuda_ctxs[1]->curr_stream_no == 0;
         cudaError_t status = cudaStreamBeginCapture(streams[0], cudaStreamCaptureModeRelaxed);
         if (status == cudaSuccess) {
             {
@@ -4482,7 +4588,13 @@ static bool ggml_backend_cuda_comm_graph_compute(
                 for (int j = 0; j < 2; ++j) {
                     ggml_cgraph * cg = subgraphs[(size_t) j * n_subgraphs + i];
                     ggml_cuda_set_device(cuda_ctxs[j]->device);
-                    ggml_cuda_eval_subgraph_nodes(cuda_ctxs[j], cg, i > 0 ? fused_at(i - 1) : 0);
+                    const int first = i > 0 ? fused_at(i - 1) : 0;
+                    if (fork_shared) {
+                        auto * next = i + 1 < n_subgraphs && !fused ? subgraphs[j*n_subgraphs + i + 1] : nullptr;
+                        branches[j].eval(*cuda_ctxs[j], cg, first, next);
+                    } else {
+                        ggml_cuda_eval_subgraph_nodes(cuda_ctxs[j], cg, first);
+                    }
                     if (i + 1 < n_subgraphs) {
                         ar_nodes[j] = cg->nodes[cg->n_nodes - 1];
                         if (fused) {
@@ -4502,6 +4614,14 @@ static bool ggml_backend_cuda_comm_graph_compute(
             }
             ggml_cuda_set_device(root_device);
             const cudaError_t ended = cudaStreamEndCapture(streams[0], &graph);
+            for (auto & branch : branches) {
+                if (branch.edge) {
+                    CUDA_CHECK(cudaEventDestroy(branch.edge));
+                }
+            }
+            if (branches[0].forks || branches[1].forks) {
+                GGML_LOG_INFO("CUDA shared expert forks %d/%d in %zu subgraphs\n", branches[0].forks, branches[1].forks, n_subgraphs);
+            }
             if (status == cudaSuccess) {
                 status = ended;
             }
