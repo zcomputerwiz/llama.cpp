@@ -912,7 +912,8 @@ static __global__ void quantize_mmq_few_id_q8_1(
     const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
     const int     it = blockIdx.x / n_expert_used;
     const int     is = blockIdx.x % n_expert_used;
-    if (e < 0 && blockIdx.y == 0) {
+    // A partial expert dispatch leaves the other group's rows intact.
+    if (e < 0 && blockIdx.y == 0 && dst) {
         float * dst_row = dst + it*stride_col_dst + is*stride_channel_dst;
         for (int i = threadIdx.x; i < nrows_dst; i += blockDim.x) {
             dst_row[i] = 0.0f;

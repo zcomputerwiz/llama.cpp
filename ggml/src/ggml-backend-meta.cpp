@@ -2515,7 +2515,20 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
             }
         }
         if (any_nonzero_slice) {
+            ggml_backend_buffer_ptr placed;
+            if (n_simple_bufts == 2 && getenv("GGML_CUDA_QWEN4_EXPERT_CACHE")) {
+                auto * reg = ggml_backend_dev_backend_reg(ggml_backend_buft_get_device(simple_buft));
+                using place_fn = ggml_backend_buffer_t (*)(ggml_context *, ggml_backend_buffer_type_t);
+                auto place = reinterpret_cast<place_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_place_experts"));
+                if (place) {
+                    placed.reset(place(ctx, simple_buft));
+                }
+            }
             meta_buf_ctx->bufs[i].reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx, simple_buft));
+            if (placed && meta_buf_ctx->bufs[i]) {
+                ggml_backend_buffer_t parts[] = { meta_buf_ctx->bufs[i].release(), placed.release() };
+                meta_buf_ctx->bufs[i].reset(ggml_backend_multi_buffer_alloc_buffer(parts, 2));
+            }
         } else {
             meta_buf_ctx->bufs[i].reset(ggml_backend_buft_alloc_buffer(simple_buft, 0));
             for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {

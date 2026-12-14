@@ -2429,6 +2429,13 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
+        if (slots.size() == 1 && std::getenv("GGML_CUDA_EXPERT_STATS")) {
+            if (auto reg = ggml_backend_reg_by_name("CUDA")) {
+                if (auto stats = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_expert_cache_stats")) {
+                    stats();
+                }
+            }
+        }
         if (slots.size() == 1 && std::getenv("GGML_CUDA_EXPERT_TRACE")) {
             if (auto reg = ggml_backend_reg_by_name("CUDA")) {
                 if (auto save = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_expert_trace_save")) {

@@ -1,8 +1,29 @@
 # Qwen4 tensor-split expert replay
 
-This experiment models the Unsloth Qwen4-35B-A3B UD-Q4_K_XL split equally across two GPUs. It does not change live weight placement. The server trace is opt-in. The other two executables are excluded from normal builds.
+These experiments target the Unsloth Qwen4-35B-A3B UD-Q4_K_XL split equally across two GPUs. Live placement, tracing and standalone replay are independent. The two replay executables are excluded from normal builds.
 
 The predictor and vector checker are adapted from [Lanilen/llama.cpp polaris](https://github.com/Lanilen/llama.cpp/tree/d98bc501e48227c91a604fc7137ce5287a4aa8c7) under the same MIT license (copyright 2023-2026 The ggml authors, see [LICENSE](../../LICENSE)). The offline admission policy and CUDA transfer replay are specific to this fork. The upstream hot-spare CPU branch is not used.
+
+## Experimental server placement
+
+For a single-slot process on two Windows RTX 3090s, set the following before launching with `-sm tensor -np 1`. Leave the cache unset for full residency and maximum speed.
+
+```powershell
+$env:GGML_CUDA_QWEN4_EXPERT_CACHE = "160"
+$env:GGML_CUDA_META_SHARED_BRANCH = "1"
+```
+
+The only accepted cache setting is 160. It selects the 160 + 32 budget. The live policy uses all 192 slots as one adaptive pool. It pins about 20 GiB of host RAM for the exact quantized weights. Allow additional RAM for the model mapping, server and other applications. Check for a 40-layer placement message on each rank. Incompatible shapes or allocation failures can leave one or both ranks fully resident. The Meta buffer reports the larger rank. Full-plane staging also requires temporary VRAM.
+
+Each small dispatch protects all selected experts, including repeated IDs, before replacing the lowest scoring unused entries. A single dispatch needs at most 64 distinct IDs. The GPU updates decayed route counts, copies missing gate, up and down shards from mapped memory, and remaps the IDs for the original quantized kernels. The offline predictor is separate. Another stream that cannot own the map can read the original mapped weights directly. Larger batches assemble complete weight planes from resident and host shards. The first large batch seeds 192 slots per layer in ID order. Prefill and decode both incur transfer costs.
+
+Optional diagnostic settings:
+
+- `GGML_CUDA_EXPERT_STATS=1` synchronizes at the final response of a single-slot server and logs cumulative counters per GPU. They include warmup. Transfer totals count requested weight bytes, excluding any direct mapped fallback.
+- `GGML_CUDA_EXPERT_SERIAL=1` disables the second transfer stream. Otherwise eligible fused gate/up dispatches can overlap down-weight refills with computation.
+- `GGML_CUDA_EXPERT_HOT_FIRST=1` splits grouped gate/up into resident and cold dispatches. The resident group can run during refills. The second group preserves the first group's output rows. This experiment adds launches even on an all-hit batch.
+
+Unset the cache and restart to restore full placement.
 
 ## Collect a trace
 
