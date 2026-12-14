@@ -51,6 +51,7 @@
 #include "ggml-cuda/scale.cuh"
 #include "ggml-cuda/sleep.cuh"
 #include "ggml-cuda/softmax.cuh"
+#include "ggml-cuda/topk-moe.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
@@ -671,6 +672,9 @@ static ggml_cuda_device_info ggml_cuda_init() {
         }
     }
 
+    if (info.device_count > 0 && std::getenv("GGML_CUDA_EXPERT_TRACE")) {
+        ggml_cuda_expert_trace_init();
+    }
     return info;
 }
 
@@ -3581,6 +3585,9 @@ static bool ggml_cuda_eval_node(
         return false;
     }
 
+    if (node->op == GGML_OP_RMS_NORM && node->name[0] == 'e') {
+        ggml_cuda_expert_trace_node(*cuda_ctx, node);
+    }
     int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
     if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
@@ -3610,6 +3617,9 @@ static bool ggml_cuda_eval_node(
 #endif  // NDEBUG
 
     bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+    if (ok && node->op == GGML_OP_ARGSORT) {
+        ggml_cuda_expert_trace_node(*cuda_ctx, node);
+    }
     if (!ok) {
         GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
     }
@@ -6083,6 +6093,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_set_qwen4_hc_options") == 0) {
         return (void *)ggml_backend_cuda_set_qwen4_hc_options_legacy;
+    }
+    if (strcmp(name, "ggml_backend_cuda_expert_trace_save") == 0) {
+        return (void *) ggml_cuda_expert_trace_save;
     }
     if (strcmp(name, "ggml_backend_cuda_set_qwen4_hc_options_v2") == 0) {
         return (void *)ggml_backend_cuda_set_qwen4_hc_options;

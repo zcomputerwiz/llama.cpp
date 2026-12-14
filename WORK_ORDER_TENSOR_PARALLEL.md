@@ -1103,3 +1103,13 @@ The old loop adapter (looped-qwen4-loop_old.gguf) was used for both runs. Keep -
 | Profile disabled, previous explicit settings | 3286.64 | 138.96 | 47.9% / 47.0% |
 
 All 8,192 token IDs matched, including the previous reference hash. Both runs accepted 6582/11258 drafts. CPU loads differed too much to infer a throughput improvement. Argument tests, 470 scheduler tests and help checks for the 17 added negative flags passed. Logs in %TEMP%/llama-event-graph-20261207/defaults-1212.
+
+### 2026-12-14 - 128-resident Qwen4 expert cache plan
+
+Scope: opt-in, exact 40 physical target layers x 256 experts x top 8, 128 resident per layer across both ranks. MTP, shared experts and dense weights stay fully resident. Loop slots 40..55 alias layers 12..27, with 56..71 for pass 3. The current CUDA tensor split shards every projection. Lanilen/llama.cpp polaris d98bc501e uses a host-expert cache and scheduler copies with CPU miss computation. Reuse its answer-frequency prior and predictor format, but do not put a synchronous host lookup into every captured split.
+
+1. Capture the rank-0 fused top-k output on device, preserving batched token order, virtual layer and verifier rows including rejected drafts. Read once after completion. Check completeness against the graph and compare generated token IDs to the uninstrumented control. Profiled timing includes instrumentation.
+2. Replay real batches against Lanilen's prior and adaptive 128-entry rankings. Count distinct cold experts per layer batch, recurring misses, loop-pass overlap and bytes per rank using actual Q4_K/Q5_K/Q6_K widths. Compare prediction against both fixed residency and a future-aware upper bound. Report prefill separately. No data-dependent pruning.
+3. Validate the v2 predictor against held-out vectors before consuming live hidden states. Schedule prediction ahead of time, off the verifier thread. Track prediction completion, refill bytes, ready-before-use, spare exhaustion and wait time. No lookahead into rejected rows for quality-sensitive predictions.
+4. For residency, separate bulk prefill streaming from decode. Stage cold gate/up before down, with separate upload and compute streams. Publish a replacement only after its copy finishes and reuse a slot only after both its prior consumers finish. Keep the previous map usable during refill. Budget spare slots separately from 128 resident slots. A missing route must always have an exact backing path. Require a fallback for unsupported graphs and shapes. Do not enable model placement until every dispatch can safely read all experts.
+5. Gate on full token parity, acceptance, VRAM, CPU, H2D and uncovered transfer time in the usual 122K/8192 run. A simulator does not establish real latency or memory savings.

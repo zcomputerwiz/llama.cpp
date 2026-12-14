@@ -3,6 +3,10 @@
 
 #include <initializer_list>
 
+void ggml_cuda_expert_trace_init();
+void ggml_cuda_expert_trace_save();
+void ggml_cuda_expert_trace_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+
 // Rows that one CUDA block handles.
 #define TOPK_MOE_ROWS_PER_BLOCK 8
 
