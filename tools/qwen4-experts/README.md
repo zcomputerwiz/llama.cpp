@@ -1,0 +1,42 @@
+# Qwen4 tensor-split expert replay
+
+This experiment models the Unsloth Qwen4-35B-A3B UD-Q4_K_XL split equally across two GPUs. It does not change live weight placement. The server trace is opt-in. The other two executables are excluded from normal builds.
+
+The predictor and vector checker are adapted from [Lanilen/llama.cpp polaris](https://github.com/Lanilen/llama.cpp/tree/d98bc501e48227c91a604fc7137ce5287a4aa8c7) under the same MIT license (copyright 2023-2026 The ggml authors, see [LICENSE](../../LICENSE)). The offline admission policy and CUDA transfer replay are specific to this fork. The upstream hot-spare CPU branch is not used.
+
+## Collect a trace
+
+Use a new private file path in the server process environment, for example:
+
+```powershell
+$env:GGML_CUDA_EXPERT_TRACE = "$env:TEMP/routes.bin"
+```
+
+Start a fresh llama-server with the tensor-split target, loop 2 (layers 12 through 27), DFlash2 depth 7, single slot (`-np 1`) and no prompt reuse. Send one long request. Clear the variable before normal use. Recording allocates 96 MiB on CUDA0 and adds replayed kernels. It writes once before the first final response. Use a dedicated process. The trace contains sensitive intermediate activations. Do not publish it. No file is written on device buffer overflow.
+
+Each little-endian record starts with two uint32 values (virtual layer, rows). The ordinary payload is eight uint8 expert IDs per row, including rejected draft rows. If bit 31 of the layer is set the payload is instead 2048 float32 values, the mean over the four incoming streams at physical layer 13 or 26. The tap uses row zero for batches up to eight and the last row otherwise. The reader uses verifier taps only. The first two-token warmup batch is excluded. MTP is slot 56 and is used to infer the accepted prefix of the preceding verifier. It is never cached. Pass two uses virtual slots 40..55 but shares physical experts with 12..27.
+
+## Check and replay
+
+Build with CUDA and tools enabled. Use the [published predictor and test vectors](https://huggingface.co/Lanilen/Qwen4-35B-A3B-Expert-Predictor/tree/80dc97e59b259e7140beed376a212cf3089c20ed), Python 3 and NumPy. For the Windows build, from the repo root:
+
+```powershell
+cmake --build build-p2p --target llama-server llama-moe-predictor-check llama-qwen4-cache-replay
+$tool = ".\build-p2p\bin\llama-moe-predictor-check.exe"
+& $tool qwen4-35b-pred-v2.moepred qwen4-35b-pred-v2.vec
+python tools/qwen4-experts/replay.py "$env:TEMP/routes.bin" qwen4-35b-pred-v2.moepred --tool $tool --prompt-tokens 122083 --slots 128 --schedule "$env:TEMP/cache.bin"
+```
+
+Use the actual prompt length including template tokens. The reader assumes a fresh prompt beginning with a batch larger than 8, followed by an eight-row first verifier and deferred MTP catch-up. Do not use other layouts. The predictor sees physical first-pass selections through the last accepted prefix plus the current anchor. Predictions can affect the next round at the earliest. The first prediction uses the first verifier anchor. It is refreshed after at least 16 accepted rows. The previous-answer map is empty. These assumptions differ from training without the loop adapter. The adaptation score can use every already-evaluated row for estimating future traffic, including rejected drafts.
+
+The static policy uses the predictor's stored frequency prior. The fixed oracle sees the entire answer. The recent policy uses decayed route counts. Predict128 and predict512 replace the resident set on each forecast. Capped limits this to 32 exchanges across all layers. Admit policies promote only experts already uploaded on demand. Hybrid adds the 128-token forecast to decayed counts. Simulated hit rate counts all router decisions. Cold transfers count distinct misses once across both passes of a verifier. Refill transfers are reported separately. The schedule stores 40 x 256 bits per mask in physical layer order, least significant bit first, with before, cold, and after masks per round.
+
+## Transfer-only benchmark
+
+This tool pins approximately 20 GiB of system RAM and allocates the requested cache plus 32 spare slots per layer on each GPU. Check capacity before running. Supply the first shard containing all routed experts. It validates the actual tensor types and dimensions and packs two equal shards (gate/up by rows and down by quant blocks).
+
+```powershell
+.\build-p2p\bin\llama-qwen4-cache-replay.exe $shard1 "$env:TEMP/cache.bin" --parallel
+```
+
+Omit `--parallel` for one submission thread. Copies are ordered on a nonblocking stream per rank, and surviving cold slots are promoted by changing their indices. The initial fill and final byte comparison are outside the timed interval. CUDA events measure each rank's replay intervals. The slower-rank percentiles use the larger interval for each round. Wall time covers both ranks together. The benchmark has advance knowledge of all misses and no concurrent inference. It cannot measure how much latency is hidden in a real graph. Insufficient spare space fails the replay. Live integration would need a bounded spill path, stream dependencies before map publication and eviction, and separate handling of prefill.
