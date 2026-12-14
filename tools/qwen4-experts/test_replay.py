@@ -7,10 +7,28 @@ from pathlib import Path
 
 import numpy as np
 
-from replay import ORDER, hot, records, replay
+from replay import ORDER, hot, records, replay, reuse_spares
 
 
 class ReplayTest(unittest.TestCase):
+    def test_spare_leases(self):
+        free = [[-1]*3 for _ in range(40)]
+        free[12] = [200, 201, 202]
+        old = np.zeros((40, 256), dtype=bool)
+        old[:, 0] = True
+        active = np.zeros((56, 256), dtype=bool)
+        active[ORDER.index(12), [100, 200]] = True
+        active[ORDER.index(40), [100, 201]] = True
+        # Reserve 200 before overwriting 201. Pass two can reuse 100 but must reload 201.
+        after = old.copy()
+        after[12, [0, 100]] = [False, True]
+        sent = reuse_spares(free, old, active, after)
+        self.assertEqual(np.flatnonzero(sent[12]).tolist(), [100, 201])
+        self.assertEqual(free[12], [0, 200, 201])
+        active[ORDER.index(40), 203] = True
+        with self.assertRaisesRegex(ValueError, "spare budget"):
+            reuse_spares(free, old, active, after)
+
     def test_route_format(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)/"trace"

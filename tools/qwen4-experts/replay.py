@@ -118,7 +118,31 @@ def histogram(b, order):
     return np.array([np.bincount(b["ids"][i].ravel(), minlength=256) for i in order], dtype=np.int32)
 
 
-def replay(decode, prior, forecasts, k, schedule=None):
+def reuse_spares(free, old, active, resident):
+    # Lease first-pass hits before selecting victims. Keep leases until both passes finish.
+    leased = old.copy()
+    transfers = np.zeros_like(old)
+    for i, virtual in enumerate(ORDER):
+        layer = virtual if virtual < 40 else virtual - 28
+        demand = np.flatnonzero(active[i] & ~leased[layer])
+        slots = free[layer]
+        if len(demand) > len(slots):
+            raise ValueError("spare budget exceeded at virtual layer %d" % virtual)
+        for e in demand:
+            if e in slots:
+                slots.remove(e)
+            else:
+                transfers[layer, e] = True
+        del slots[:int(transfers[layer, demand].sum())]
+        leased[layer, demand] = True
+    if (resident & ~leased).any():
+        raise ValueError("admission needs unavailable expert")
+    for layer, e in zip(*np.nonzero(leased & ~resident)):
+        free[layer].append(e)
+    return transfers
+
+
+def replay(decode, prior, forecasts, k, schedule=None, spares=0):
     counts = np.stack([histogram(b, ORDER) for b in decode])
     active = counts != 0
     total = counts.sum()
@@ -130,6 +154,9 @@ def replay(decode, prior, forecasts, k, schedule=None):
     print("Decode distinct physical experts:", np.count_nonzero(merged.sum(0)))
     print("Fixed slots/layer %d, resident GiB/rank %.3f" % (k, k*SIZE.sum()/2**30))
     print("Policy                     hit%  cold MiB/rank/round  refill MiB/rank/round   p95 total MiB")
+    free = [[-1]*spares for _ in range(40)]
+    uploads = []
+    lost = 0
     for mode in ("static", "recent", "predict128", "predict512", "predict128 capped", "admit recent", "admit hybrid", "oracle fixed"):
         resident = hot(merged.sum(0) if mode == "oracle fixed" else prior, k)
         score = prior.copy()
@@ -169,6 +196,10 @@ def replay(decode, prior, forecasts, k, schedule=None):
                     prediction = forecasts[i][0]
                 rank = score if mode == "admit recent" else score + 8*prediction
                 resident = hot(np.where(old | cold, rank, -np.inf), k)
+                if spares and mode == "admit hybrid":
+                    sent = reuse_spares(free, old, active[i], resident)
+                    uploads.append(sent.sum(1))
+                    lost += (sent * batch).sum()
                 if schedule and mode == "admit hybrid":
                     for mask in (old, cold, resident):
                         schedule.write(np.packbits(mask, bitorder="little").tobytes())
@@ -179,6 +210,11 @@ def replay(decode, prior, forecasts, k, schedule=None):
             updates.append((resident & ~old).sum(1) @ SIZE / 2**20)
         print("%-23s %7.2f %17.2f %22.2f %19.2f" %
               (mode, 100*hits/total, np.mean(misses), np.mean(updates), np.percentile(np.add(misses, updates), 95)))
+    if uploads:
+        transfers = np.array(uploads)
+        mib = transfers @ SIZE / 2**20
+        print("Hybrid + %d spares in pass order: %.2f%% hits, %.2f MiB/rank/round, p95 %.2f MiB, %.2f layers with uploads/round" %
+              (spares, 100*(1-lost/total), mib.mean(), np.percentile(mib, 95), (transfers > 0).sum(1).mean()))
 
 
 def main():
@@ -187,9 +223,12 @@ def main():
     parser.add_argument("predictor")
     parser.add_argument("--tool", default="llama-moe-predictor-check")
     parser.add_argument("--slots", type=int, default=[128], nargs="+")
+    parser.add_argument("--spares", type=int, default=0, help="simulate spare reuse in router order for hybrid admission")
     parser.add_argument("--prompt-tokens", type=int, default=122083)
     parser.add_argument("--schedule", type=Path, help="emit hybrid cache transitions for dual-rank transfer replay")
     args = parser.parse_args()
+    if not 0 <= args.spares <= 256:
+        parser.error("spares must be in 0..256")
     data = list(batches(Path(args.trace)))
     start = next(i for i, b in enumerate(data) if b["n"] > 8)
     split = next(i for i in range(start, len(data)) if data[i]["n"] == 8)
@@ -216,9 +255,9 @@ def main():
                 parser.error("schedule requires one slot count")
             with args.schedule.open("xb") as f:
                 f.write(struct.pack("<4sII", b"Q4EC", k, len(decode)))
-                replay(decode, prior, forecasts, k, f)
+                replay(decode, prior, forecasts, k, f, args.spares)
         else:
-            replay(decode, prior, forecasts, k)
+            replay(decode, prior, forecasts, k, spares=args.spares)
 
 
 if __name__ == "__main__":
