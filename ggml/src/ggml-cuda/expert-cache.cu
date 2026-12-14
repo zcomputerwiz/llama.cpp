@@ -33,6 +33,7 @@ struct route_state {
     unsigned long long bytes;
     unsigned long long bulk_bytes;
     unsigned long long bulk_calls;
+    unsigned long long restored_at;
 };
 
 struct planes {
@@ -160,6 +161,33 @@ static __global__ void seed_slots(route_state * s, planes p) {
             }
         }
     }
+}
+
+// Restore evicted prefix weights once per long prompt instead of once per batch.
+static __global__ void restore_prefix(route_state * s, int bytes) {
+    s->count = 0;
+    if (s->restored_at == s->calls) {
+        return;
+    }
+    s->restored_at = s->calls;
+    int next = 0;
+    for (int e = 0; e < slots; ++e) {
+        if (s->slot_plus_one[e]) {
+            continue;
+        }
+        while (next < slots && s->owner_plus_one[next] <= slots) {
+            ++next;
+        }
+        if (next == slots || s->count == routes) {
+            break; // The gather can still read any missing weights from host memory.
+        }
+        const int victim = s->owner_plus_one[next] - 1;
+        s->slot_plus_one[victim] = 0;
+        s->slot_plus_one[e] = next + 1;
+        s->owner_plus_one[next++] = e + 1;
+        s->load[s->count++] = e;
+    }
+    s->bulk_bytes += s->count*bytes;
 }
 
 static __global__ void stage_plane(route_state * s, planes p, int k, char * out, const char * tail) {
@@ -401,7 +429,7 @@ ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_b
     };
     size_t staging = 0;
     const char * ahead = getenv("GGML_CUDA_EXPERT_PREFETCH");
-    if (ahead && atoi(ahead)) {
+    if (!ahead || atoi(ahead)) {
         size_t offsets[3] = {};
         for (int k = 0; k < 3; ++k) {
             offsets[k] = staging;
@@ -496,6 +524,10 @@ bool ggml_cuda_cached_experts(ggml_cuda_expert_mm mm, ggml_backend_cuda_context 
             CUDA_CHECK(cudaStreamIsCapturing(ctx.stream(), &capture));
         }
         const bool ahead = store.copies && capture == cudaStreamCaptureStatusNone && ids->ne[1] >= 256;
+        if (ahead && ids->ne[1] >= 2048) {
+            restore_prefix<<<1, 1, 0, ctx.stream()>>>(s, total);
+            fill_routes<<<128, 128, 0, ctx.stream()>>>(s, p, 0, 3);
+        }
         store.stage(ctx.stream(), layer, plane, static_cast<char *>(weight.data), ahead);
         if (args.gate) {
             gate.data = bulk.get() + bytes;
