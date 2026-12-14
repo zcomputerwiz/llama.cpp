@@ -1129,3 +1129,31 @@ See tools/qwen4-experts/README.md. Commits 9a6610a61 and 9c2da26fd. The live ser
 Separate CUDA benchmark, actual quantized shards, known schedules, one nonblocking stream and host worker per rank. Machine CPU sampled at 100% during parallel replays. All final resident shards matched the packed host bytes on both ranks. Single-thread submission at 128 averaged 17.54 ms, slower rank p95 37.22 ms. No inference ran alongside these transfers. Do not subtract these numbers from decode time. Each 128-slot round touched cold experts in 33.3 layers on average (26.1 at 160), peak 30 cold in one layer (22 at 160). Whole-layer miss barriers are a poor fit.
 
 Next integration target: 160 + 32 and a 128 + 32 comparison. Keep gate/up and down separately schedulable, reuse first-pass misses in the second, run ready expert groups before waiting on cold groups, and avoid host reads between layers. A CUDA graph-safe fallback for cold misses and spare exhaustion is required. Verify prefill separately: the transfer prototype only replays decode. Profile times from router to ready, ready to first cold use, and free-slot waits. The extra forecast work contributed just 0.14 percentage point at 128, so keep a recent-only control. Logs under %TEMP%/llama-event-graph-20261207/defaults-1212, run 091000. Do not publish the trace.
+
+### 2026-12-14 - Shared branch scheduling and 160 + 32 cache plan
+
+1. Measure the fully resident model first. On Windows GA10x capture, fork the seven shared-expert operations on each rank when the router input is ready. Join at the add after the routed AllReduce. Require exact dependencies, single-use intermediates and no concurrent writes to the activation. Use stream-local scratch because the serial graph reuses allocations. Leave generic concurrent events, grouped kernels, peer ordering, prefill and smaller verifier shapes alone. Count matches at capture, then measure overlap and elapsed verifier time with Nsight Systems. Check unprofiled output and acceptance separately.
+2. Retain IDs for released spares. Keep the 160 primary slots and 32 temporary slots. Before uploading a primary miss, reclaim a matching spare or overwrite the oldest free slot. Score primary admission independently of spare hits. Use stream dependencies to protect leases and publish completed shards before consumption. Count actual upload bytes, overwritten spares, and exposed waits separately.
+3. For live placement, handle 2,048-row prefill separately. Decode must preserve exact grouped dispatch on both ranks, allow hot rows to launch before a cold group and reuse pass-one shards through pass two. Provide a bounded fallback for excess demand. Measure router-to-dispatch, first cold access, copy completion, slot reuse and per-rank stalls. The pinned host store and device map lifetime must outlive all captured graphs. Keep the server fully resident until these paths are validated.
+
+Transfer-only comparison using `llama-qwen4-cache-replay --parallel` and the 1,563-round 160-slot schedule. Same allocation of 7,650 MiB per GPU. Baseline 62.97 MiB/rank/round, 5.68 ms wall/round, slower-rank p95 11.56 ms, CPU 18.3%. With `--reuse-spares`, 27.90 MiB/rank/round, 2.60 ms wall/round, p95 5.68 ms, CPU 19.3%. All populated resident and spare shards verified on both ranks. The tool knows each round's merged misses and processes them in ID order. Measure again with live routing before estimating decode latency.
+
+Separate pass-ordered simulation with `replay.py --slots 160 --spares 32` reserves matching spare IDs at each router before replacing the oldest unused spares. It does not look ahead to pass two. The same trace yielded 98.84% hits, 27.37 MiB per GPU per round (p95 59.44 MiB), 16.45 physical layers needing an upload on average and no overflow. This estimate uses the actual loop order. It needs a fallback for other workloads.
+
+The fully resident path in bca76af95 is off by default. Set `GGML_CUDA_META_SHARED_BRANCH=1` before startup and look for `CUDA shared expert forks 55/55 in 114 subgraphs` on eight-row verification. Layer zero has intervening PLE operations. This path neither enables the generic graph optimizer nor changes cross-device synchronization. With Nsight Systems node tracing after token 400, 122,083 prompt tokens and 2,048 generated tokens, both outputs matched with 1,555/3,430 accepted. Logs in %TEMP%/llama-event-graph-20261207/branch-profile-1214.
+
+| Schedule | Full verifier replays | Median / p95 ms | Kernel overlap ms GPU 0 / 1 | Median both-idle ms within verifier | Both idle across trace |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Serial 132033 | 136 | 26.617 / 28.195 | 0.011 / 0.011 | 2.900 | 23.05% |
+| Shared branch 131907 | 144 | 25.530 / 27.205 | 2.038 / 2.018 | 3.036 | 23.06% |
+
+Kernel overlap is summed kernel duration minus the union of kernel intervals on each rank. Median kernel count stayed at 4,251 per GPU. The overlap saved less than its full duration because concurrent kernels took longer. The 32 KiB peer copy to reduction add still dominated both-idle gaps inside graphs. This trial improved GPU scheduling without reducing that gap.
+
+Unprofiled 122,083 prompt / 8,192 forced generation, loop 2 with tail 2048, new adapter, depth 7, 256K Q4/Q8. First pair used the prototype. Reverse pair used the final router and view guards and scratch lifetime through the join. All four token hashes matched a588cc14d4cc9f43 (prefix) with all three labels and 6,628/10,937 drafts accepted. The CPU replay tool ran briefly during 132159. Mean decode improved from 159.88 to 164.73 t/s (+3.04%). Keep opt-in pending wider workload coverage.
+
+| Run | Schedule | Prompt t/s | Decode t/s | Decode CPU |
+| --- | --- | ---: | ---: | ---: |
+| 131419 | Serial | 3414.16 | 159.54 | 11.2% |
+| 131604 | Shared branch | 3402.35 | 164.97 | 9.6% |
+| 132159 | Shared branch | 3367.34 | 164.50 | 12.3% |
+| 132345 | Serial | 3396.99 | 160.21 | 8.8% |
