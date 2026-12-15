@@ -54,6 +54,7 @@ void live_expert_predictor::begin() {
     result.clear();
     tokens = due = 0;
     applied = 0;
+    digest = 14695981039346656037ULL;
     std::fill(counts.begin(), counts.end(), 0.0f);
     *io = {};
 }
@@ -110,6 +111,16 @@ void live_expert_predictor::update(int first, int end) {
 void live_expert_predictor::accept(size_t rows) {
     if (rows == 0 || rows > 8) {
         return;
+    }
+    static const bool stats = std::getenv("GGML_CUDA_EXPERT_STATS") != nullptr;
+    if (stats) {
+        for (const auto & layer : io->ids) {
+            for (size_t r = 0; r < rows; ++r) {
+                for (uint8_t e : layer[r]) {
+                    digest = (digest ^ e)*1099511628211ULL;
+                }
+            }
+        }
     }
     if (tokens == 0) {
         for (int l = 0; l < 40; ++l) {

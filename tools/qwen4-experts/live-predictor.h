@@ -14,6 +14,7 @@ public:
     void begin();
     void accept(size_t rows);
     int forecasts() const { return applied; }
+    uint64_t route_hash() const { return digest; }
 
 private:
     void run();
@@ -25,6 +26,7 @@ private:
     float hidden[2][2048];
     int64_t tokens = 0, due = 0, step = 0;
     int applied = 0;
+    uint64_t digest = 0;
 
     std::mutex mutex;
     std::condition_variable wake;

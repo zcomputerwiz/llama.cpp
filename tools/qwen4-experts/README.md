@@ -47,6 +47,8 @@ $env:LLAMA_META_MTP_CACHE_MIB = "3072"
 
 ## Live prediction
 
+Set `GGML_CUDA_EXPERT_FUSE_FEEDBACK=1` before launch to write the eight selected IDs directly from CUDA0's Qwen4 top-k kernel for batches of one to eight rows. Unset or 0 keeps the separate feedback kernel. Larger batches still collect prompt histograms separately. The unfused argsort path and optional route trace remain available. With `GGML_CUDA_EXPERT_STATS=1`, check the log for coverage of all 40 layers and compare the accepted route hash between runs with identical verifier batches.
+
 Use the predictor checked against the reference vectors below. A CPU worker predicts from physical layer taps 13 and 26 and route counts. The GPU adds 512 times the 128-token forecast probability to each eviction score. Forecasts cannot override current selections. Disable by unsetting the variable and restarting the server.
 
 The model reads the verifier anchor and previously accepted rows. Completed results are published after target synchronization. There is no wait for the worker during decode. A new request drains pending work and resets the exchange. Bulk prompt counts cover only processed batches larger than eight rows. Cached prefixes, previous answers and prompt decay history are omitted. This is an approximation of the offline input. With stats enabled, check both ranks for the selected policy and the server for applied forecasts. One CUDA process shares one mapped exchange.

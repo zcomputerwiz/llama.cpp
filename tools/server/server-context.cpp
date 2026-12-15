@@ -2445,7 +2445,7 @@ private:
         if (slots.size() == 1 && std::getenv("GGML_CUDA_EXPERT_STATS")) {
 #ifdef LLAMA_SERVER_EXPERT_PREDICTOR
             if (forecast) {
-                SRV_INF("expert forecasts applied: %d\n", forecast->forecasts());
+                SRV_INF("expert forecasts applied: %d, accepted route hash: %016" PRIx64 "\n", forecast->forecasts(), forecast->route_hash());
             }
 #endif
             if (auto reg = ggml_backend_reg_by_name("CUDA")) {

@@ -1261,3 +1261,20 @@ Run 081413 used 3072 MiB and --qwen4-reclaim-prefill --qwen4-reclaim-mtp. MTP gr
 On the updated expert build, 081249 combined the predictor and history at 192 with a 1704-token coding prompt, a short math prompt and the same coding prompt again. Both 256-token coding outputs matched the baseline IDs and accepted 178/534 drafts. These short requests test reset behavior only.
 
 Run 081828 isolated the growth target with the same 314553-token prompt and without either reclamation option. It grew to four slots and passed the earlier failure point. All 512 requested output IDs matched the prefix of 081413. Peak dedicated memory reached 22114 / 20849 MiB. Prefill 2589.03 tok/s, decode 73.55 tok/s, CPU 20.0% / 12.0%, acceptance 356/1079. Use both reclamation options for extra headroom. The short test does not measure steady state over 8192 tokens. The final build passed 470/470 scheduler tests, argument parsing and three offline replay tests.
+
+### Fused predictor feedback
+
+The 256-expert top-k kernel on CUDA0 can publish the eight selected IDs for each verifier row directly to mapped memory. The first eight lanes retain one ID each during selection and publish a contiguous row. Only the physical first pass contributes. A complete eight-row verifier no longer needs 40 separate route collection kernels. The two hidden taps, bulk prompt histograms, standalone argsort fallback, optional route trace, CPU predictor and eviction policy are unchanged.
+
+A temporary SM86 test captured 40 softmax top-k calls per CUDA graph with mapped feedback and replayed each graph 500 times per sample, alternating order. The no-bias medians for separate / fused in microseconds per graph were 252.48 / 198.58 (1 row), 257.56 / 204.12 (4 rows), and 279.06 / 226.17 (8 rows). It checked the published IDs against device selections for every layer and compared IDs and weights across variants for rows 1 through 8, both with and without bias. Synthetic inputs included tied logits. At 1564 verifier rounds, 53 us per round would save about 83 ms if fully exposed in a 61-second decode. The isolated result does not measure the critical path of tensor-parallel inference.
+
+Full server A/B, two RTX 3090s, 160 setting (192 actual slots), shared branch, learned predictor, statistics, 256K Q4_0/Q8_0, loop 2 with tail 2048, seven DFlash2 proposals, 1704 / 256 warmup then 122083 / 8192 forced greedy generation. Exclude the interrupted 125500 launch because the harness selected a different prefill mode. The second pair includes only a compiler warning annotation on the route variable.
+
+| Run | Feedback | Prefill tok/s | Decode tok/s | System CPU prefill / decode |
+| --- | --- | ---: | ---: | --- |
+| 125735 | Fused | 2965.88 | 125.92 | 42.7% / 41.7% |
+| 130002 | Separate | 3026.13 | 132.13 | 27.8% / 32.8% |
+| 130301 | Separate | 3045.86 | 134.67 | 20.7% / 31.8% |
+| 130517 | Fused | 3023.50 | 131.80 | 27.0% / 41.7% |
+
+All four long runs matched token IDs, accepted route hash 309aa0996b52d3ab, 458 forecasts, 6628/10937 drafts accepted, and 41405 fills for 41207.05 MiB small weight transfers per GPU after subtracting warmup. Both fused runs logged coverage of all 40 layers. System CPU utilization was higher in both fused runs. No full-model speedup was established. Leave GGML_CUDA_EXPERT_FUSE_FEEDBACK unset by default. Set it to 1 to experiment with the learned predictor. The 192 budget and full residency without prediction do not need this setting.

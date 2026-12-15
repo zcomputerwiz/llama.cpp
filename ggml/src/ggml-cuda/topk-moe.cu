@@ -13,6 +13,7 @@
 static constexpr unsigned int trace_words = 96*1024*1024/sizeof(unsigned int);
 static unsigned int * expert_trace = nullptr;
 static ggml_cuda_expert_feedback * feedback = nullptr;
+static bool fuse_feedback = false;
 
 ggml_cuda_expert_feedback * ggml_cuda_expert_feedback_get() {
     return feedback;
@@ -32,6 +33,8 @@ void ggml_cuda_expert_trace_init() {
         if (cudaHostAlloc(&feedback, sizeof(*feedback), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
                 cudaHostGetDevicePointer(&mapped, feedback, 0) == cudaSuccess && mapped == feedback) {
             *feedback = {};
+            const char * fuse = std::getenv("GGML_CUDA_EXPERT_FUSE_FEEDBACK");
+            fuse_feedback = fuse && std::atoi(fuse);
         } else {
             (void) cudaGetLastError();
             if (feedback) {
@@ -103,8 +106,8 @@ static __global__ void forecast_hidden(float * out, const float * x) {
     out[i] = (x[i] + x[i+2048] + x[i+4096] + x[i+6144])*0.25f;
 }
 
-static void record_routes(ggml_backend_cuda_context & ctx, const int * ids, int layer, int rows) {
-    if (feedback && unsigned(layer) < 40) {
+static void record_routes(ggml_backend_cuda_context & ctx, const int * ids, int layer, int rows, bool fused = false) {
+    if (!fused && feedback && unsigned(layer) < 40) {
         forecast_routes<<<1, 256, 0, ctx.stream()>>>(feedback, ids, layer, rows);
     }
     if (expert_trace) {
@@ -176,6 +179,7 @@ struct topk_moe_config {
     int   n_groups;
     int   n_group_used;
     float norm_bias;
+    uint8_t (*routes)[8] = nullptr;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -314,7 +318,7 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
 
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
-template <int n_experts, bool has_bias>
+template <int n_experts, bool has_bias, bool emit_routes = false>
 __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
 __global__ void topk_moe_cuda(const float *         logits,
                               float *               weights,
@@ -419,6 +423,7 @@ __global__ void topk_moe_cuda(const float *         logits,
     float wt_sum = 0.f;
 
     float output_weights[experts_per_thread];
+    [[maybe_unused]] uint8_t route = 0;
 
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
@@ -485,6 +490,9 @@ __global__ void topk_moe_cuda(const float *         logits,
 
         if ((k & (warp_size - 1)) == threadIdx.x) {
             output_weights[k / warp_size] = max_val;
+            if constexpr (emit_routes) {
+                route = uint8_t(max_expert);
+            }
         }
 
         if ((max_expert & (warp_size - 1)) == threadIdx.x) {
@@ -492,6 +500,13 @@ __global__ void topk_moe_cuda(const float *         logits,
             if (config.with_norm) {
                 wt_sum += max_val;
             }
+        }
+    }
+
+    if constexpr (emit_routes) {
+        // The first eight lanes publish one contiguous row after the warp finishes selection.
+        if (threadIdx.x < 8) {
+            config.routes[row][threadIdx.x] = route;
         }
     }
 
@@ -573,6 +588,11 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 256:
+            if (config.routes) {
+                ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias, true>, launch_params,
+                    logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                break;
+            }
             ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
@@ -643,6 +663,22 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_group_used      = args.n_group_used;
     config.norm_bias         = norm_bias;
 
+    int layer = -1;
+    const bool record = (expert_trace || feedback) && ctx.device == 0 && n_experts == 256 && n_expert_used == 8 &&
+                        n_rows > 0 && n_rows <= 65536 && sscanf(logits->name, "ffn_moe_logits-%d", &layer) == 1;
+    if (record && fuse_feedback && n_rows <= 8 && unsigned(layer) < 40) {
+        config.routes = feedback->ids[layer];
+        static const bool stats = std::getenv("GGML_CUDA_EXPERT_STATS") != nullptr;
+        if (stats) {
+            static std::atomic<uint64_t> seen{0};
+            const uint64_t bit = uint64_t(1) << layer;
+            const uint64_t prior = seen.fetch_or(bit, std::memory_order_relaxed);
+            if (!(prior & bit) && (prior | bit) == (uint64_t(1) << 40) - 1) {
+                GGML_LOG_INFO("CUDA0 expert feedback fused into top-k for all 40 layers\n");
+            }
+        }
+    }
+
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
                              scale_val, config);
@@ -650,11 +686,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
         launch_topk_moe_cuda<false>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
                              scale_val, config);
     }
-    if ((expert_trace || feedback) && ctx.device == 0 && n_experts == 256 && n_expert_used == 8 && n_rows > 0 && n_rows <= 65536) {
-        int layer;
-        if (sscanf(logits->name, "ffn_moe_logits-%d", &layer) == 1) {
-            record_routes(ctx, ids_d, layer, n_rows);
-        }
+    if (record) {
+        record_routes(ctx, ids_d, layer, n_rows, config.routes != nullptr);
     }
 }
 
