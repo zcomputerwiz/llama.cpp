@@ -1198,3 +1198,18 @@ The MTP head pairs each token with the preceding target hidden state. On a reuse
 Regression procedure: run the 122,083-token coding prompt on a fresh server and again after a 1,704-token prompt with 256 forced outputs, using one slot, no prompt cache, greedy DFlash2 depth 7 and loop 2 with a 2,048-token tail. Compare actual token IDs and draft counts. In the 320-token diagnostic replay, the first MTP route differed at prompt position zero. The target routes and hidden taps matched through prefill and 13 verifier rounds. The second proposal in round 14 changed after 52 emitted tokens. The first emitted difference was token 164 (" Capacity" vs " Tested"). With the reset, all 42,894,992 bytes of routing and hidden-tap records for the long request matched the fresh run. Diagnostic logging was removed before the full runs.
 
 After the reset, reused-slot runs 195844 (fully resident) and 200034 (160 + 32 cache, both ranks confirmed) matched all 8,192 fresh-server token IDs and accepted 6,628/10,937 drafts. Prompt / decode rates were 3,475.91 / 166.37 and 3,062.01 / 136.92 tok/s respectively. System CPU during prefill / decode was 19.3% / 10.1% and 19.5% / 11.1%. These are single correctness runs with different CPU load from the original warm check. Do not attribute the timing changes to the reset.
+
+### Loop state and reasoning on reused slots
+
+Greedy seed 42, reasoning on, natural EOS allowed up to 12,288 generated tokens, DFlash2 depth 7, 256K Q4/Q8, 2,048-token full-depth tail. Each server received the 122,082-token coding prompt, a short modular arithmetic prompt and the coding prompt again with prompt caching off. Counts below are streamed IDs before the closing think marker (248069). Streamed ID counts can be slightly lower than server generation counts. See %TEMP%/llama-event-graph-20261207/loop-reason-1214.
+
+| Passes | LoopCD | First | Repeat | Common output prefix | First / repeat decode tok/s | System CPU during decode |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| 2 | 0.20 | 5,921 | 12,169 | 708 | 127.3 / 107.6 | 12.7% / 10.1% |
+| 3 | 0.15 | 7,066 | 6,954 | 5,317 | 92.6 / 93.3 | 14.3% / 15.6% |
+
+Only the first loop 2 coding answer reached EOS. All four exited reasoning. No identical 32-token reasoning span appeared more than three times. This checks exact repetition only. With LoopCD off, fresh loop 2 and 3 reasoning lengths were 10,089 and 11,725. The latter repeated one 32-token span six times. All four math answers ended naturally and returned 649. One prompt cannot establish a quality ranking.
+
+Temporary per-rank comparisons after 120,034 prefix tokens checked distinct addresses and identical bytes at each copy. Each extra pass covered 144 copies across both ranks (569,627,392 bytes), covering K, V, indexer K, recurrent state, conv history and replay inputs. Slots 40-55 and 56-71 mapped to layers 12-27. Both depths passed. This checks the handoff, not numerical parity with full-depth prefill.
+
+Loop 2 runs 204129 and 204338 varied the initial coding generation (1,024 vs 12,258 tokens), then ran the same math request and 1,024-token coding replay. The two replay traces matched in routing and hidden taps through prefill and 225 verifier rounds. The fourth proposal changed at n_gen=691. The accepted IDs still matched that round. Expert IDs changed for earlier rows by layer 5, before the loop, and output diverged at streamed token 709. The long initial trace exceeded the capture buffer, so comparisons use the replay traces and round logs. The specific source of the changed proposal remains open. Compare DFlash2 selector margins and verifier batch sensitivity before changing loop state handling.

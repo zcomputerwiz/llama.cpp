@@ -3028,7 +3028,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_LOOP_FILE"));
     add_opt(common_arg(
         {"--loop-cd"}, "W",
-        "Qwen4 loop: LoopCD strength, extrapolates between the last two passes (default from the loop file:\n0.20 at --loop 2, 0.15 at --loop 3; 0 = off)",
+        "Qwen4 loop: extrapolate the final hidden state away from the first pass on every token (default from model or loop file, 0 = off)",
         [](common_params & params, const std::string & value) {
             string_parse_kv_override(string_format("qwen4exp.loop.cd_omega=float:%s", value.c_str()).c_str(), params.kv_overrides);
         }
