@@ -33,6 +33,18 @@ Optional settings:
 
 Unset the cache and restart to restore full placement.
 
+## Large context with DFlash2
+
+For a single slot with a 325000 context, Q4_0 target and draft K/V, loop 2 and seven proposals, the following combination completed a 314553-token prompt and 8192 generated tokens on two RTX 3090s. Add `--qwen4-reclaim-prefill --qwen4-reclaim-mtp` to the server arguments.
+
+```powershell
+$env:GGML_CUDA_QWEN4_EXPERT_CACHE = "192"
+$env:GGML_CUDA_META_SHARED_BRANCH = "1"
+$env:LLAMA_META_MTP_CACHE_MIB = "3072"
+```
+
+`LLAMA_META_MTP_CACHE_MIB` independently controls the growth of the Meta MTP graph cache. The default (unset or 0) keeps the original 12-slot maximum. A positive value targets the combined non-CPU scheduler buffers in MiB, counting Meta allocations at their reported rank size. On a miss, estimate the next slot from the largest existing slot. If the estimate would exceed the target, reuse the least recently used slot. One slot is always allowed. Existing buffers can grow and other allocations are outside this estimate. Enable `GGML_CUDA_EXPERT_STATS=1` for growth logs. Changing graph reuse can change token choices.
+
 ## Live prediction
 
 Use the predictor checked against the reference vectors below. A CPU worker predicts from physical layer taps 13 and 26 and route counts. The GPU adds 512 times the 128-token forecast probability to each eviction score. Forecasts cannot override current selections. Disable by unsetting the variable and restarting the server.

@@ -2063,7 +2063,34 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             res           = hit->res.get();
             n_reused++;
         } else {
-            const size_t max_cache_slots = gf_cache_meta_mtp ? 12 : 6;
+            size_t max_cache_slots = gf_cache_meta_mtp ? 12 : 6;
+            if (gf_cache_meta_mtp && !gf_cache.empty() && gf_cache.size() < max_cache_slots) {
+                static const size_t budget = []() -> size_t {
+                    const char * mib = std::getenv("LLAMA_META_MTP_CACHE_MIB");
+                    return mib ? size_t(std::max(0, std::atoi(mib)))*1024*1024 : 0;
+                }();
+                if (budget) {
+                    // Estimate the next scheduler from the largest live allocation. Keep at least one slot.
+                    size_t used = 0, largest = 0;
+                    for (const auto & slot : gf_cache) {
+                        size_t bytes = 0;
+                        for (auto * backend : backend_ptrs) {
+                            if (ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                                bytes += ggml_backend_sched_get_buffer_size(slot.sched.get(), backend);
+                            }
+                        }
+                        used += bytes;
+                        largest = std::max(largest, bytes);
+                    }
+                    if (used + largest > budget) {
+                        max_cache_slots = gf_cache.size();
+                    }
+                    if (max_cache_slots > gf_cache.size() && std::getenv("GGML_CUDA_EXPERT_STATS")) {
+                        LLAMA_LOG_INFO("%s: Meta MTP growing from %zu slots, %.2f MiB used, %.2f MiB largest\n",
+                                __func__, gf_cache.size(), used/1048576.0, largest/1048576.0);
+                    }
+                }
+            }
             graph_cache_slot * target = nullptr;
             if (gf_cache.size() < max_cache_slots) {
                 const bool need_own_sched = gf_cache_meta_mtp || !gf_cache.empty();

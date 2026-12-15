@@ -1230,3 +1230,34 @@ Final build, same reasoning workload and request order as above, graph cache on.
 | 212501 | 3 | 12,288 (limit) | 7,066 | 8,857 / 24,005 | 94.60 / 94.84 | 6.9% / 7.0% |
 
 Both math responses matched the previous correct answers. Scheduler tests passed 470/470, including cached Meta views, and the argument parser passed. Temporary capture and replay code was removed. No new CLI flags are required.
+
+### Qwen4 live residency and prediction experiments
+
+Two RTX 3090s, equal tensor split, shared branch enabled, one slot, loop 2 with 2048-token prefill tail, DFlash2 n_max 7, greedy, reasoning off. Each fresh server received an uncached 1704 / 256 warmup followed by 122083 / 8192 forced generation at 256000 context and Q4_0/Q8_0 KV. See tools/qwen4-experts/README.md for controls. The environment budget includes 32 additional slots, so setting 160 means 192 actual slots. Memory for the full host backing remains 10200 MiB per GPU.
+
+| Run | Policy | Prefill tok/s | Decode tok/s | CPU prefill / decode % | Small plans | Fills | Small MiB per GPU |
+| --- | --- | ---: | ---: | --- | ---: | ---: | ---: |
+| 074613 | 160 separate plans | 2986.86 | 132.03 | 19.6 / 9.1 | 175168 | 46508 | 46302.37 |
+| 074948 | 160 reuse | 3016.62 | 133.85 | 26.8 / 14.4 | 87584 | 46508 | 46302.37 |
+| 075425 | 192 reuse | 3159.61 | 148.32 | 20.8 / 21.5 | 87584 | 12028 | 11972.17 |
+| 080250 | 160 reuse + predictor | 3014.99 | 134.44 | 39.1 / 41.5 | 87584 | 41405 | 41207.05 |
+| 080507 | 160 reuse + longer history | 3009.73 | 136.99 | 39.2 / 25.7 | 87584 | 43366 | 43134.12 |
+| 080722 | 160 reuse + early down | 2992.15 | 130.91 | 41.2 / 28.4 | 87584 | 46508 | 46302.37 |
+
+Counters subtract the first request. MiB represents requested weight payload, excluding other PCIe traffic. All output token hashes matched (a588cc14d4cc9f43 prefix), including all three validation labels. All accepted 6628/10937 drafts. Exclude runs 075209, 075738 and 080022 from policy comparisons because a harness conditional skipped overrides. The corrected experiments logged both ranks' settings. System CPU utilization includes unrelated workloads. Single runs cannot establish small speed differences.
+
+Use full residency for speed when it fits. The 192 setting saves about 1240 MiB per GPU relative to the 10200 MiB of routed experts, after 35.13 MiB staging. It cut small transfer bytes by 74% compared with 160 and halved bulk traffic. The two ranks need different quantized shards, so copying a rank's cached bytes across NVLink cannot satisfy the other rank's miss. The route map persists across loop passes. Down reuse only applies to identical router and activation tensors in the same graph scope and stream.
+
+The asynchronous CPU predictor applied 458 forecasts on the long request. Its checker matched all top-128 sets on 24 reference vectors, max absolute difference 1.79e-7. Prediction changes eviction order only. Earlier speculative upload simulations incurred excessive refill traffic. Keep prediction, longer history and concurrent down and gate/up refills optional. Separate the latency of collecting features and reading mapped scores from transfer savings in future profiles.
+
+### 325K context and Meta MTP slot growth
+
+Same hardware, expert budget 192, no predictor, -c 325000 (rounded to 325120), target and draft K/V Q4_0, -b 2048 -ub 2048, text only. Each process handled a warmup and then a fresh 314553-token prompt. Run 080940 finished prefill but hit cudaMalloc failure on CUDA0 about 35 tokens into decode. Meta requested 623.93 MiB for a new graph buffer. A subsequent 619.27 MiB request also failed. The server returned HTTP 500. The expert cache had already allocated its weight pool during model loading. Windows dedicated-memory counters are preferable to nvidia-smi on this machine.
+
+The Meta MTP cache can retain up to 12 schedulers. LLAMA_META_MTP_CACHE_MIB is an opt-in growth target. Read the allocated device buffer sizes on a miss and reuse the LRU slot when another slot of the largest observed size would exceed the target. This does not evict existing slots when they grow. Unset or 0 retains the original policy.
+
+Run 081413 used 3072 MiB and --qwen4-reclaim-prefill --qwen4-reclaim-mtp. MTP grew to nine slots on the warmup and four on the large prompt (619-623 MiB observed per scheduler). All 8192 generated IDs streamed, no truncation. All three labels appeared in order. Prefill 2261.03 tok/s, decode 112.06 tok/s, system CPU 32.8% / 14.2%, draft acceptance 6532/11606. Peak sampled dedicated memory 19363 / 18207 MiB across the run, sampled every three seconds. Forced generation with ignore_eos repeated the phrase "End of implementation" 24 times. This is a capacity stress test. Throughput includes the repeated tail.
+
+On the updated expert build, 081249 combined the predictor and history at 192 with a 1704-token coding prompt, a short math prompt and the same coding prompt again. Both 256-token coding outputs matched the baseline IDs and accepted 178/534 drafts. These short requests test reset behavior only.
+
+Run 081828 isolated the growth target with the same 314553-token prompt and without either reclamation option. It grew to four slots and passed the earlier failure point. All 512 requested output IDs matched the prefix of 081413. Peak dedicated memory reached 22114 / 20849 MiB. Prefill 2589.03 tok/s, decode 73.55 tok/s, CPU 20.0% / 12.0%, acceptance 356/1079. Use both reclamation options for extra headroom. The short test does not measure steady state over 8192 tokens. The final build passed 470/470 scheduler tests, argument parsing and three offline replay tests.
