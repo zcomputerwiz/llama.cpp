@@ -1278,3 +1278,47 @@ Full server A/B, two RTX 3090s, 160 setting (192 actual slots), shared branch, l
 | 130517 | Fused | 3023.50 | 131.80 | 27.0% / 41.7% |
 
 All four long runs matched token IDs, accepted route hash 309aa0996b52d3ab, 458 forecasts, 6628/10937 drafts accepted, and 41405 fills for 41207.05 MiB small weight transfers per GPU after subtracting warmup. Both fused runs logged coverage of all 40 layers. System CPU utilization was higher in both fused runs. No full-model speedup was established. Leave GGML_CUDA_EXPERT_FUSE_FEEDBACK unset by default. Set it to 1 to experiment with the learned predictor. The 192 budget and full residency without prediction do not need this setting.
+
+### Layer budgets and one-layer lookahead
+
+Replayed routes-1214-091000.bin (122083 prompt tokens, 1563 verifier rounds, loop 2). tools/qwen4-experts/lookahead.py estimates next-layer transfers before reading the next router. It charges at most one predicted expert per transition, gives every successful prediction perfect overlap and does not let speculative traffic evict demand hits. Only the first layer lacks a predecessor in each round. Highest score picks the highest decayed count among absent experts. The other two probes look up the last observed successor for each previous-layer route signature and select the highest-scoring absent candidate.
+
+| Budget | Demand fills | Highest score useful / sent | First three IDs useful / sent | First three plus equal set useful / sent |
+| --- | ---: | ---: | ---: | ---: |
+| 160 | 46489 | 1493 / 85965 | 1883 / 13487 | 189 / 291 |
+| 192 | 12037 | 683 / 85965 | 352 / 3186 | 25 / 46 |
+
+The most selective policy could hide only 0.41% and 0.21% of fills. The less selective policies would add substantial traffic. Keep these probes offline. No speculative decode transfers were enabled. The existing next-layer bulk prefetch now uses each layer's actual tail size.
+
+Physical layer miss frequencies were skewed. Fit per-layer slot counts to the first 350 rounds only. The remaining 1213 rounds cost 36301.93 -> 32008.29 MiB per GPU at 160 and 8743.18 -> 7428.13 MiB at 192 in simulation. The tool estimates slot ties using expert order. Actual CUDA eviction uses slot order. For a new workload use layout.py on one uniform server log. See tools/qwen4-experts/README.md. The following are the exact tested layouts, one per budget. Use only the line matching GGML_CUDA_QWEN4_EXPERT_CACHE.
+
+```powershell
+# 160
+$env:GGML_CUDA_EXPERT_LAYOUT = "224,210,216,161,185,194,160,160,166,193,160,170,180,204,224,160,166,189,224,160,160,199,222,217,160,182,219,181,164,187,201,187,167,212,199,216,220,199,207,224"
+# 192
+$env:GGML_CUDA_EXPERT_LAYOUT = "229,228,232,214,226,230,201,211,220,225,202,219,228,231,238,203,213,222,236,192,212,224,236,232,213,223,233,219,214,219,224,229,222,237,228,230,235,222,231,241"
+```
+
+RTX 3090 pair, equal TP, shared branch, one slot, DFlash2 n_max 7, loop 2 with tail 2048, reasoning off, 256K Q4_0/Q8_0. Learned predictor off. Warmup excluded. The live benchmark reuses the same coding prompt as the trace, so these are whole-workload results. The 160 uniform control used the previous binary. All other runs used the revised binary.
+
+| Run | Budget | Layout | Device MiB per GPU excluding map | Prefill tok/s | Decode tok/s | System CPU prefill / decode | Fills | Small MiB | Bulk MiB |
+| --- | ---: | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| 155950 | 160 | Uniform | 7720.25 | 2359.50 | 109.89 | 80.8% / 70.8% | 46508 | 46302.37 | 155861.01 |
+| 160340 | 160 | Profiled | 7719.37 | 2524.87 | 117.33 | 79.4% / 68.0% | 40361 | 39880.18 | 158055.02 |
+| 160631 | 192 | Profiled | 8959.86 | 2922.84 | 133.80 | 76.1% / 70.6% | 10409 | 10273.74 | 79614.93 |
+| 160905 | 192 | Uniform | 8960.12 | 3014.47 | 139.70 | 54.8% / 54.3% | 12028 | 11972.17 | 77941.80 |
+
+All four runs generated the same 8192 token IDs with 6628/10937 accepted drafts. Small-dispatch bytes fell by 13.9% and 14.2% at 160 and 192. The larger maximum prefetch tails cost some resident capacity. Bulk traffic rose by 1.4% and 2.1%. The decode throughput differences were +6.8% and -4.2% in single pairs. System CPU load varied substantially. Uniform placement remains the default. The existing fused predictor feedback experiment also stays opt-in because prior full runs did not establish throughput neutrality.
+
+Two unrelated requests with reasoning enabled, 192 budget and the same fitted layout. Both hit the 4096-generation limit with normal EOS behavior. These test parity, not solution quality. The math stream contained 4046 reported IDs, and the coding stream contained 4096. Streamed IDs and text matched exactly within each pair.
+
+| Request | Uniform / fitted tok/s | Uniform / fitted small MiB | Uniform / fitted CPU | Accepted / drafted |
+| --- | --- | --- | --- | --- |
+| Last digits and CRT | 134.51 / 136.16 | 4035.66 / 3520.70 | 15.7% / 17.7% | 3108 / 6905 |
+| CSV to SQLite importer | 98.41 / 100.88 | 4564.95 / 3722.57 | 12.2% / 14.2% | 2735 / 9513 |
+
+The two runs were 161131 (uniform) and 161316 (profiled). The controller moved no weights between layers at runtime. Each layer's cache capacity was fixed at model load. The fitted layout retained more requested experts in the most active layers while the existing copy stream handled bulk prefetch.
+
+Lower load reverse order repeat at 192. Uniform run 161511 reached 3168.10 prefill and 151.61 decode tok/s at 18.5% / 14.1% CPU. Profiled run 161717 reached 3167.33 and 152.13 at 21.8% / 13.3% CPU. The 0.34% decode difference is too small to claim a speedup. Both repeated their exact earlier fill counts and byte totals. All six long runs matched streamed IDs and text. The two ranks agreed on all counters. Keep placement opt-in. This setting helps reduce on-demand transfers. It can increase bulk traffic enough to offset those savings over a whole request.
+
+Regression check: test_meta_failed_reserve originally hit GGML_ASSERT(reg) when the expert environment was inherited. Skip the optional CUDA placement hook for a device with no backend registry. After rebuilding, 470/470 scheduler tests passed both with layout and expert cache enabled and with them unset. Argument parsing and six Python tests passed. The benchmark runs predate this null-registry guard. The CUDA devices in those runs have registries.

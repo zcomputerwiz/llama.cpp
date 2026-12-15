@@ -13,12 +13,14 @@ thread_local ggml_cuda_expert_batch * ggml_cuda_expert_batch::current = nullptr;
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 namespace {
 constexpr int layers = 40;
 constexpr int experts = 256;
-constexpr int max_slots = 192 + 32;
+constexpr int min_slots = 160;
+constexpr int max_slots = 252;
 constexpr int routes = 64;
 
 struct expert_policy {
@@ -31,7 +33,7 @@ struct route_state {
     int slot_plus_one[experts];
     int owner_plus_one[max_slots];
     float score[experts];
-    int load[routes];
+    int load[experts - min_slots];
     int count;
     alignas(16) int ids[routes];
     int hot[routes];
@@ -204,7 +206,7 @@ static __global__ void restore_prefix(route_state * s, int bytes, int slots) {
         while (next < slots && s->owner_plus_one[next] <= slots) {
             ++next;
         }
-        if (next == slots || s->count == routes) {
+        if (next == slots || s->count == experts - min_slots) {
             break; // The gather can still read any missing weights from host memory.
         }
         const int victim = s->owner_plus_one[next] - 1;
@@ -266,7 +268,6 @@ struct location {
 struct expert_store {
     expert_policy policy;
     int device;
-    int slots;
     char * host = nullptr;
     char * weights = nullptr;
     route_state * states = nullptr;
@@ -284,8 +285,8 @@ struct expert_store {
 
     void enqueue(int l, int k) {
         const auto & p = data[l];
-        const size_t bytes = (experts - slots)*p.bytes[k];
-        CUDA_CHECK(cudaMemcpyAsync(tail[k], p.host[k] + slots*p.bytes[k], bytes, cudaMemcpyHostToDevice, copies));
+        const size_t bytes = (experts - p.slots)*p.bytes[k];
+        CUDA_CHECK(cudaMemcpyAsync(tail[k], p.host[k] + p.slots*p.bytes[k], bytes, cudaMemcpyHostToDevice, copies));
         CUDA_CHECK(cudaEventRecord(ready[k], copies));
         queued[k] = l;
         prefetched += bytes;
@@ -297,7 +298,7 @@ struct expert_store {
                 enqueue(l, k);
             }
             CUDA_CHECK(cudaStreamWaitEvent(stream, ready[k], 0));
-            used += (experts - slots)*data[l].bytes[k];
+            used += (experts - data[l].slots)*data[l].bytes[k];
         }
         stage_plane<<<dim3(16, experts), 256, 0, stream>>>(states + l, data[l], k, dst, ahead ? tail[k] : nullptr);
         if (ahead) {
@@ -374,7 +375,12 @@ void ggml_cuda_expert_cache_stats() {
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaMemcpy(stats, store->states, sizeof(stats), cudaMemcpyDeviceToHost));
         unsigned long long calls = 0, misses = 0, bytes = 0, bulk = 0, splits = 0;
+        std::string fills;
         for (const auto & s : stats) {
+            if (!fills.empty()) {
+                fills += ',';
+            }
+            fills += std::to_string(s.misses);
             calls += s.calls;
             splits += s.splits;
             misses += s.misses;
@@ -382,6 +388,7 @@ void ggml_cuda_expert_cache_stats() {
             bulk += s.bulk_bytes;
         }
         bulk += store->prefetched - store->used;
+        GGML_LOG_INFO("CUDA%d expert layer fills: %s\n", store->device, fills.c_str());
         GGML_LOG_INFO("CUDA%d expert cache cumulative: %llu small dispatches, %llu split, %llu fills, %.2f MiB small, %.2f MiB bulk\n",
                 store->device, calls, splits, misses, bytes/1048576.0, bulk/1048576.0);
         GGML_LOG_INFO("CUDA%d expert prefill copies %.2f MiB, consumed %.2f MiB\n",
@@ -429,9 +436,44 @@ ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_b
     ggml_cuda_set_device(device);
     std::unique_ptr<expert_store> store(new expert_store);
     store->device = device;
-    store->slots = slots;
     store->size = bytes;
-    const size_t capacity = bytes/experts*slots;
+    const char * ahead = getenv("GGML_CUDA_EXPERT_PREFETCH");
+    const bool prefetch = !ahead || atoi(ahead);
+    size_t capacity;
+    size_t tail_bytes[3];
+    auto configure = [&](const char * layout) {
+        capacity = 0;
+        std::fill_n(tail_bytes, 3, size_t(0));
+        for (int l = 0; l < layers; ++l) {
+            int n = slots;
+            if (layout) {
+                char * end;
+                const long value = strtol(layout, &end, 10);
+                if (value < min_slots || value > max_slots || *end != (l + 1 == layers ? '\0' : ',')) {
+                    return false;
+                }
+                layout = end + 1;
+                n = int(value);
+            }
+            store->data[l].slots = n;
+            for (int k = 0; k < 3; ++k) {
+                const size_t stride = tensors[l][k]->nb[2];
+                capacity += n*stride;
+                if (prefetch) {
+                    tail_bytes[k] = std::max(tail_bytes[k], (experts - n)*stride);
+                }
+            }
+        }
+        return true;
+    };
+    configure(nullptr);
+    const size_t budget = capacity + tail_bytes[0] + tail_bytes[1] + tail_bytes[2];
+    const char * layout = getenv("GGML_CUDA_EXPERT_LAYOUT");
+    if (layout && (!configure(layout) || capacity + tail_bytes[0] + tail_bytes[1] + tail_bytes[2] > budget)) {
+        GGML_LOG_WARN("CUDA%d invalid or oversized expert layout, using uniform placement\n", device);
+        configure(nullptr);
+        layout = nullptr;
+    }
     void * mapped = nullptr;
     if (cudaHostAlloc(&store->host, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
             cudaHostGetDevicePointer(&mapped, store->host, 0) != cudaSuccess || mapped != store->host ||
@@ -459,16 +501,11 @@ ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_b
         memset(s->host, value, s->size);
     };
     size_t staging = 0;
-    const char * ahead = getenv("GGML_CUDA_EXPERT_PREFETCH");
-    if (!ahead || atoi(ahead)) {
+    if (prefetch) {
         size_t offsets[3] = {};
         for (int k = 0; k < 3; ++k) {
             offsets[k] = staging;
-            size_t largest = 0;
-            for (auto & row : tensors) {
-                largest = std::max(largest, row[k]->nb[2]);
-            }
-            staging += largest*(experts - slots);
+            staging += tail_bytes[k];
         }
         if (cudaMalloc(&store->tail[0], staging) == cudaSuccess) {
             CUDA_CHECK(cudaStreamCreateWithFlags(&store->copies, cudaStreamNonBlocking));
@@ -484,19 +521,24 @@ ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_b
     }
     auto * buffer = ggml_backend_buffer_init(buft, iface, store.get(), capacity + layers*sizeof(route_state) + staging);
     size_t offset = 0;
+    size_t device_offset = 0;
     for (int l = 0; l < layers; ++l) {
         auto & p = store->data[l];
-        p.slots = slots;
         for (int k = 0; k < 3; ++k) {
             auto * t = tensors[l][k];
             p.host[k] = store->host + offset;
-            p.device[k] = store->weights + offset/experts*slots;
+            p.device[k] = store->weights + device_offset;
+            device_offset += p.slots*t->nb[2];
             p.bytes[k] = int(t->nb[2]);
             t->buffer = buffer;
             t->data = store->host + offset;
             store->index.emplace(t->data, location{l, k});
             offset += ggml_nbytes(t);
         }
+    }
+    GGML_ASSERT(device_offset == capacity);
+    if (layout) {
+        GGML_LOG_INFO("CUDA%d expert layout: %s\n", device, layout);
     }
     GGML_LOG_INFO("CUDA%d expert cache: %d layers, %d slots, %.2f MiB device, %.2f MiB mapped\n",
             device, layers, slots, (capacity + staging)/1048576.0, bytes/1048576.0);
@@ -525,7 +567,7 @@ bool ggml_cuda_cached_experts(ggml_cuda_expert_mm mm, ggml_backend_cuda_context 
     }
     const int layer = it->second.layer;
     const auto & p = store.data[layer];
-    const int slots = store.slots;
+    const int slots = p.slots;
     ggml_tensor weight = *w, gate = {}, mapped = *ids;
     ggml_cuda_mm_fusion_args_host args = {};
     if (fusion) {

@@ -33,6 +33,25 @@ Optional settings:
 
 Unset the cache and restart to restore full placement.
 
+## Fit the layer sizes to a workload
+
+The default placement gives every physical layer the same capacity. To move slots from layers with fewer misses to those with more, start with a uniform run and `GGML_CUDA_EXPERT_STATS=1`. Capture the server log from a single process and use representative requests. With Python and NumPy, run the following from the repository root. Use `--skip 1` only if the first completed request was a warmup.
+
+```powershell
+$layout = python tools/qwen4-experts/layout.py .\server.log --skip 1
+if ($LASTEXITCODE -eq 0) { $env:GGML_CUDA_EXPERT_LAYOUT = $layout }
+```
+
+Restart with the same `GGML_CUDA_QWEN4_EXPERT_CACHE` setting. Check for matching `expert layout` lines on both GPUs. The setting takes 40 comma-separated actual slot counts in physical layer order (160 through 252 each). Each layer still chooses which experts occupy its slots on the GPU. The runtime checks the combined quantized shard sizes and the largest tail of each staged projection against the uniform allocation. Invalid or oversized layouts fall back to uniform placement. Clear the variable to return to uniform placement or before changing budgets.
+
+The fit assumes miss counts vary roughly with the square of the number of absent experts. It can overfit a single workload. Compare demand bytes, prefill speed and decode speed on different requests before keeping a layout. Stats counters include all completed requests since model load, and layer fills count small dispatches only. Use the same prefetch setting for comparisons. A layout can need more staging space than uniform placement.
+
+For a saved loop-2 trace, `lookahead.py` simulates the default decayed counts without the learned predictor. It measures one speculative transfer at most per next layer using the highest-scoring absent expert, a previous match on the ordered top three router IDs, or that match plus the same unordered set of eight IDs. Predictions have no effect on the cache. Results assume every useful copy finishes in time and omit eviction costs. The script also fits slot counts on the first N verifier rounds, replays from the start with those sizes and reports transfer bytes on the remaining rounds. The last line is a layout suitable for the same budget. Ties in the simulation use expert IDs, while CUDA uses slot order.
+
+```powershell
+python tools/qwen4-experts/lookahead.py "$env:TEMP/routes.bin" --budget 192 --train 350 --prompt-tokens 122083
+```
+
 ## Large context with DFlash2
 
 For a single slot with a 325000 context, Q4_0 target and draft K/V, loop 2 and seven proposals, the following combination completed a 314553-token prompt and 8192 generated tokens on two RTX 3090s. Add `--qwen4-reclaim-prefill --qwen4-reclaim-mtp` to the server arguments.

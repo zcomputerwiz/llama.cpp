@@ -8,9 +8,39 @@ from pathlib import Path
 import numpy as np
 
 from replay import ORDER, hot, records, replay, reuse_spares
+from layout import allocate, cost
+from lookahead import simulate
 
 
 class ReplayTest(unittest.TestCase):
+    def test_causal_lookahead(self):
+        # The middle batch forces eviction so the last batch can use the first prediction.
+        anchor = np.arange(8, dtype=np.uint8)[None, :]
+        match = {"ids": {0: anchor, 1: anchor + 8}}
+        other = {"ids": {0: anchor + 1, 1: anchor}}
+        fills, attempts = simulate([], [match, other, match], np.full(40, 8), True)
+        np.testing.assert_array_equal(fills[:, 1], [8, 8, 8])
+        np.testing.assert_array_equal(attempts[1:], [[0, 1], [0, 1]])
+        control, _ = simulate([], [match, other, match], np.full(40, 8))
+        np.testing.assert_array_equal(fills, control)
+
+    def test_layer_layout(self):
+        for slots in (192, 224):
+            uniform = np.full(40, slots)
+            np.testing.assert_array_equal(allocate(np.ones(40), slots), uniform)
+            for fills in (np.arange(40), np.eye(40)[0], np.arange(40)[::-1]):
+                result = allocate(fills, slots)
+                self.assertTrue(((result >= 160) & (result <= 252)).all())
+                self.assertLessEqual(cost(result), cost(uniform))
+                self.assertGreater(result[fills.argmax()], result[fills.argmin()])
+
+    def test_invalid_layout_input(self):
+        for fills in (np.zeros(40), np.ones(39), np.full(40, -1), np.full(40, np.nan)):
+            with self.assertRaises(ValueError):
+                allocate(fills, 192)
+        with self.assertRaises(ValueError):
+            allocate(np.ones(40), 256)
+
     def test_spare_leases(self):
         free = [[-1]*3 for _ in range(40)]
         free[12] = [200, 201, 202]
