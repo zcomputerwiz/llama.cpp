@@ -2519,7 +2519,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
             if (n_simple_bufts == 2 && getenv("GGML_CUDA_QWEN4_EXPERT_CACHE")) {
                 auto * reg = ggml_backend_dev_backend_reg(ggml_backend_buft_get_device(simple_buft));
                 using place_fn = ggml_backend_buffer_t (*)(ggml_context *, ggml_backend_buffer_type_t);
-                auto place = reinterpret_cast<place_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_place_experts"));
+                auto place = reg ? reinterpret_cast<place_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_place_experts")) : nullptr;
                 if (place) {
                     placed.reset(place(ctx, simple_buft));
                 }
