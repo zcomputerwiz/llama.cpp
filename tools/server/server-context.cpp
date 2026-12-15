@@ -1,4 +1,7 @@
 #include "server-context.h"
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+#include "../qwen4-experts/live-predictor.h"
+#endif
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -1051,6 +1054,9 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 //
 
 struct server_context_impl {
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+    std::unique_ptr<live_expert_predictor> forecast;
+#endif
     friend struct server_context;
 
 public:
@@ -1578,6 +1584,13 @@ private:
             model_dft = nullptr;
         }
 
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+        forecast.reset();
+        if (slots.size() == 1 && ctx_dft && model_dft && params_base.speculative.draft.n_max <= 7 &&
+                llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+            forecast = live_expert_predictor::create();
+        }
+#endif
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
@@ -2430,6 +2443,11 @@ private:
 
     void send_final_response(server_slot & slot) {
         if (slots.size() == 1 && std::getenv("GGML_CUDA_EXPERT_STATS")) {
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+            if (forecast) {
+                SRV_INF("expert forecasts applied: %d\n", forecast->forecasts());
+            }
+#endif
             if (auto reg = ggml_backend_reg_by_name("CUDA")) {
                 if (auto stats = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_expert_cache_stats")) {
                     stats();
@@ -4349,6 +4367,12 @@ private:
                         }
 
                         slot.stats.n_prompt_cached    = n_past;
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+                        if (forecast) {
+                            llama_synchronize(ctx_tgt);
+                            forecast->begin();
+                        }
+#endif
                         slot.stats.n_prompt_processed = 0;
 
                         metrics.add_prompt_cached(n_past);
@@ -5065,6 +5089,11 @@ private:
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+                if (forecast) {
+                    forecast->accept(accepted.size());
+                }
+#endif
 
                 slot.spec_draft = std::move(accepted);
             }

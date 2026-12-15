@@ -2,8 +2,11 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"
 
+thread_local ggml_cuda_expert_batch * ggml_cuda_expert_batch::current = nullptr;
+
 #if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "mmq-few.cuh"
+#include "topk-moe.cuh"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -15,12 +18,18 @@
 namespace {
 constexpr int layers = 40;
 constexpr int experts = 256;
-constexpr int slots = 160 + 32;
+constexpr int max_slots = 192 + 32;
 constexpr int routes = 64;
+
+struct expert_policy {
+    bool reuse = !getenv("GGML_CUDA_EXPERT_REUSE") || atoi(getenv("GGML_CUDA_EXPERT_REUSE"));
+    bool early = getenv("GGML_CUDA_EXPERT_EARLY") && atoi(getenv("GGML_CUDA_EXPERT_EARLY"));
+    bool history = getenv("GGML_CUDA_EXPERT_HISTORY") && atoi(getenv("GGML_CUDA_EXPERT_HISTORY"));
+};
 
 struct route_state {
     int slot_plus_one[experts];
-    int owner_plus_one[slots];
+    int owner_plus_one[max_slots];
     float score[experts];
     int load[routes];
     int count;
@@ -37,13 +46,14 @@ struct route_state {
 };
 
 struct planes {
+    int slots;
     const char * host[3];
     char * device[3];
     int bytes[3];
 };
 
 // Slots referenced by this batch cannot be victims, even when all 64 routes differ.
-static __global__ void plan_routes(route_state * state, const int * ids, int stride, int n, int bytes, bool split) {
+static __global__ void plan_routes(route_state * state, const int * ids, int stride, int n, int bytes, bool split, int slots, bool paired, float decay, const float * forecast) {
     __shared__ int hits[experts];
     __shared__ unsigned missing[experts/32];
     __shared__ float priority[experts];
@@ -67,7 +77,11 @@ static __global__ void plan_routes(route_state * state, const int * ids, int str
     if (i%32 == 0) {
         missing[i/32] = mask;
     }
-    state->score[i] = 0.93f*state->score[i] + hits[i];
+    state->score[i] = decay*state->score[i] + hits[i];
+    if (paired) {
+        // Preserve the decay of two dispatches when down reuses this plan.
+        state->score[i] = decay*state->score[i] + hits[i];
+    }
     __syncthreads();
     if ((hits[i] && !previous) || i == experts - 1) {
         int pos = __popc(mask & ((1u << (i%32)) - 1));
@@ -81,11 +95,22 @@ static __global__ void plan_routes(route_state * state, const int * ids, int str
             state->count = pos;
         }
     }
-    priority[i] = 1e10f;
+    if (forecast) {
+        __syncthreads();
+        if (state->count) {
+            priority[i] = forecast[i]*512.0f;
+        }
+        __syncthreads();
+    }
+    float score = 1e10f;
     if (i < slots) {
         int e = state->owner_plus_one[i] - 1;
-        priority[i] = e < 0 ? -1.0f : hits[e] ? 1e10f : state->score[e];
+        score = e < 0 ? -1.0f : hits[e] ? 1e10f : state->score[e] + (forecast && state->count ? priority[e] : 0.0f);
     }
+    if (forecast) {
+        __syncthreads();
+    }
+    priority[i] = score;
     __syncthreads();
     // Compute the eviction order only on misses. The slot ID breaks ties.
     if (state->count && i < slots && priority[i] < 1e10f) {
@@ -141,6 +166,7 @@ static __global__ void fill_routes(route_state * state, planes data, int first, 
 
 // The first full batch seeds all slots. Later batches read the current map, including after decode.
 static __global__ void seed_slots(route_state * s, planes p) {
+    const int slots = p.slots;
     if (s->bulk_calls) {
         return;
     }
@@ -164,7 +190,7 @@ static __global__ void seed_slots(route_state * s, planes p) {
 }
 
 // Restore evicted prefix weights once per long prompt instead of once per batch.
-static __global__ void restore_prefix(route_state * s, int bytes) {
+static __global__ void restore_prefix(route_state * s, int bytes, int slots) {
     s->count = 0;
     if (s->restored_at == s->calls) {
         return;
@@ -191,6 +217,7 @@ static __global__ void restore_prefix(route_state * s, int bytes) {
 }
 
 static __global__ void stage_plane(route_state * s, planes p, int k, char * out, const char * tail) {
+    const int slots = p.slots;
     const int e = blockIdx.y;
     const int slot = s->slot_plus_one[e] - 1;
     const int bytes = p.bytes[k];
@@ -209,7 +236,7 @@ static __global__ void stage_plane(route_state * s, planes p, int k, char * out,
     }
 }
 
-static __global__ void finish_batch(route_state * s, const int * ids, int stride, int n, int bytes, int seed_bytes) {
+static __global__ void finish_batch(route_state * s, const int * ids, int stride, int n, int bytes, int seed_bytes, int slots) {
     __shared__ int hits[experts];
     const int i = threadIdx.x;
     hits[i] = 0;
@@ -237,7 +264,9 @@ struct location {
 };
 
 struct expert_store {
+    expert_policy policy;
     int device;
+    int slots;
     char * host = nullptr;
     char * weights = nullptr;
     route_state * states = nullptr;
@@ -363,9 +392,10 @@ void ggml_cuda_expert_cache_stats() {
 
 ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_buffer_type_t buft) {
     const char * option = getenv("GGML_CUDA_QWEN4_EXPERT_CACHE");
-    if (!option || strcmp(option, "160")) {
+    if (!option || (strcmp(option, "160") && strcmp(option, "192"))) {
         return nullptr;
     }
+    const int slots = atoi(option) + 32;
     int device = 0;
     while (device < ggml_backend_cuda_get_device_count() && ggml_backend_cuda_buffer_type(device) != buft) {
         ++device;
@@ -399,6 +429,7 @@ ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_b
     ggml_cuda_set_device(device);
     std::unique_ptr<expert_store> store(new expert_store);
     store->device = device;
+    store->slots = slots;
     store->size = bytes;
     const size_t capacity = bytes/experts*slots;
     void * mapped = nullptr;
@@ -455,6 +486,7 @@ ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_b
     size_t offset = 0;
     for (int l = 0; l < layers; ++l) {
         auto & p = store->data[l];
+        p.slots = slots;
         for (int k = 0; k < 3; ++k) {
             auto * t = tensors[l][k];
             p.host[k] = store->host + offset;
@@ -468,6 +500,11 @@ ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_b
     }
     GGML_LOG_INFO("CUDA%d expert cache: %d layers, %d slots, %.2f MiB device, %.2f MiB mapped\n",
             device, layers, slots, (capacity + staging)/1048576.0, bytes/1048576.0);
+    if (getenv("GGML_CUDA_EXPERT_STATS")) {
+        GGML_LOG_INFO("CUDA%d expert policy: reuse=%d early=%d history=%d forecast=%d\n", device,
+            store->policy.reuse, store->policy.early, store->policy.history,
+            ggml_cuda_expert_feedback_get() != nullptr);
+    }
     CUDA_CHECK(cudaEventCreateWithFlags(&store->edge, cudaEventDisableTiming));
     std::lock_guard<std::mutex> lock(stores_mutex);
     stores.push_back(store.release());
@@ -488,6 +525,7 @@ bool ggml_cuda_cached_experts(ggml_cuda_expert_mm mm, ggml_backend_cuda_context 
     }
     const int layer = it->second.layer;
     const auto & p = store.data[layer];
+    const int slots = store.slots;
     ggml_tensor weight = *w, gate = {}, mapped = *ids;
     ggml_cuda_mm_fusion_args_host args = {};
     if (fusion) {
@@ -513,6 +551,17 @@ bool ggml_cuda_cached_experts(ggml_cuda_expert_mm mm, ggml_backend_cuda_context 
     static const bool hot_first = getenv("GGML_CUDA_EXPERT_HOT_FIRST") && atoi(getenv("GGML_CUDA_EXPERT_HOT_FIRST"));
     const bool fork = overlap && args.gate && ids->ne[1] <= 8 && ctx.curr_stream_no == 0;
     const bool split = fork && hot_first && mm == ggml_cuda_mul_mat_q_few;
+    const bool early = store.policy.early;
+    auto * batch = ggml_cuda_expert_batch::current;
+    const bool paired = store.policy.reuse && batch && args.gate && ids->ne[1] <= 8;
+    const bool down = batch && plane == 2 && batch->state == s && batch->ids == ids &&
+                      batch->activation == x && batch->stream == ctx.stream();
+    if (batch) {
+        batch->state = paired ? s : nullptr;
+        batch->ids = ids;
+        batch->activation = dst;
+        batch->stream = ctx.stream();
+    }
     if (ids->ne[1] > 8) {
         // Large batches can select all experts. Stage complete planes in stream-local scratch.
         const size_t bytes = ggml_nbytes(w);
@@ -525,7 +574,7 @@ bool ggml_cuda_cached_experts(ggml_cuda_expert_mm mm, ggml_backend_cuda_context 
         }
         const bool ahead = store.copies && capture == cudaStreamCaptureStatusNone && ids->ne[1] >= 256;
         if (ahead && ids->ne[1] >= 2048) {
-            restore_prefix<<<1, 1, 0, ctx.stream()>>>(s, total);
+            restore_prefix<<<1, 1, 0, ctx.stream()>>>(s, total, slots);
             fill_routes<<<128, 128, 0, ctx.stream()>>>(s, p, 0, 3);
         }
         store.stage(ctx.stream(), layer, plane, static_cast<char *>(weight.data), ahead);
@@ -534,9 +583,13 @@ bool ggml_cuda_cached_experts(ggml_cuda_expert_mm mm, ggml_backend_cuda_context 
             store.stage(ctx.stream(), layer, 0, static_cast<char *>(gate.data), ahead);
         }
         finish_batch<<<1, experts, 0, ctx.stream()>>>(s, static_cast<const int *>(ids->data), stride,
-                ids->ne[1], p.bytes[plane]*(args.gate ? 2 : 1), total);
+                ids->ne[1], p.bytes[plane]*(args.gate ? 2 : 1), total, slots);
     } else {
-        plan_routes<<<1, experts, 0, ctx.stream()>>>(s, static_cast<const int *>(ids->data), stride, ids->ne[1]*8, total, split);
+        if (!down) {
+            const float decay = store.policy.history ? 0.99f : 0.93f;
+            const auto * feedback = ggml_cuda_expert_feedback_get();
+            plan_routes<<<1, experts, 0, ctx.stream()>>>(s, static_cast<const int *>(ids->data), stride, ids->ne[1]*8, total, split, slots, paired, decay, feedback ? feedback->forecast[layer] : nullptr);
+        }
         mapped.data = s->ids;
         mapped.nb[1] = 8*sizeof(int);
         mapped.nb[2] = mapped.nb[3] = mapped.nb[1]*ids->ne[1];
@@ -548,7 +601,7 @@ bool ggml_cuda_cached_experts(ggml_cuda_expert_mm mm, ggml_backend_cuda_context 
             gate.ne[2] = slots;
             gate.nb[3] = slots*gate.nb[2];
         }
-        if (!split) {
+        if (!down && !split && !(fork && early)) {
             fill_routes<<<128, 128, 0, ctx.stream()>>>(s, p, 0, fork ? 2 : 3);
         }
         if (fork) {
@@ -565,6 +618,9 @@ bool ggml_cuda_cached_experts(ggml_cuda_expert_mm mm, ggml_backend_cuda_context 
             }
             fill_routes<<<128, 128, 0, stream>>>(s, p, 2, 3);
             CUDA_CHECK(cudaEventRecord(store.edge, stream));
+            if (early && !split) {
+                fill_routes<<<128, 128, 0, ctx.stream()>>>(s, p, 0, 2);
+            }
         }
     }
     if (split) {

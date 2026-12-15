@@ -13,18 +13,31 @@ $env:GGML_CUDA_QWEN4_EXPERT_CACHE = "160"
 $env:GGML_CUDA_META_SHARED_BRANCH = "1"
 ```
 
-The only accepted cache setting is 160. It selects the 160 + 32 budget. The live policy uses all 192 slots as one adaptive pool. It pins about 20 GiB of host RAM for the exact quantized weights. Allow additional RAM for the model mapping, server and other applications. Check for a 40-layer placement message on each rank. Incompatible shapes or allocation failures can leave one or both ranks fully resident. The Meta buffer reports the larger rank. Full-plane staging also requires temporary VRAM.
+Use 160 for 192 slots or 192 for 224 slots per layer. Each budget includes 32 extra slots in a single adaptive pool. With prefetch, these allocations use 7,720.25 or 8,960.12 MiB per GPU respectively, plus a small route map. It pins about 20 GiB of host RAM for the exact quantized weights. Allow additional RAM for the model mapping, server and other applications. Check for a 40-layer placement message on each rank. Incompatible shapes or allocation failures can leave one or both ranks fully resident. The Meta buffer reports the larger rank. Full-plane staging also requires temporary VRAM.
 
-Each small dispatch protects all selected experts, including repeated IDs, before replacing the lowest scoring unused entries. A single dispatch needs at most 64 distinct IDs. The GPU updates decayed route counts, copies missing gate, up and down shards from mapped memory, and remaps the IDs for the original quantized kernels. The offline predictor is separate. Another stream that cannot own the map can read the original mapped weights directly. Larger batches assemble complete weight planes from resident and host shards. The first large batch seeds 192 slots per layer in ID order. Prefill and decode both incur transfer costs.
+Each small dispatch protects all selected experts, including repeated IDs, before replacing the lowest scoring unused entries. A single dispatch needs at most 64 distinct IDs. The GPU updates decayed route counts, copies missing gate, up and down shards from mapped memory, and remaps the IDs for the original quantized kernels. Another stream that cannot own the map can read the original mapped weights directly. Larger batches assemble complete weight planes from resident and host shards. The first large batch seeds all slots per layer in ID order. Prefill and decode both incur transfer costs.
 
-Optional diagnostic settings:
+Matching gate/up and down projections share a route plan within a graph. The check requires the same cache, router tensor, activation and CUDA stream. Each layer retains its map across loop passes. Only requested experts are transferred during small dispatches.
+
+Optional settings:
+
+- `GGML_CUDA_EXPERT_REUSE=0` restores separate gate/up and down planning.
+- `GGML_CUDA_EXPERT_EARLY=1` starts the down refill alongside gate/up refills on eligible dispatches. Serial and hot-first modes take precedence.
+- `GGML_CUDA_EXPERT_HISTORY=1` increases the retention factor from 0.93 to 0.99 per projection.
+- `GGML_CUDA_EXPERT_PREDICTOR` takes an absolute path to a trusted Qwen4 predictor file. Use only with a single DFlash2 server slot and at most seven proposals. See below.
 
 - `GGML_CUDA_EXPERT_STATS=1` synchronizes at the final response of a single-slot server and logs cumulative counters per GPU. They include warmup. Transfer totals count requested weight bytes, excluding any direct mapped fallback.
 - `GGML_CUDA_EXPERT_SERIAL=1` disables the second transfer stream. Otherwise eligible fused gate/up dispatches can overlap down-weight refills with computation.
 - `GGML_CUDA_EXPERT_HOT_FIRST=1` splits grouped gate/up into resident and cold dispatches. The resident group can run during refills. The second group preserves the first group's output rows. This experiment adds launches even on an all-hit batch.
-- Prefetch is enabled within the optional cache. Set `GGML_CUDA_EXPERT_PREFETCH=0` to save 70.25 MiB per GPU and use mapped reads for all misses. A copy stream stages the next layer's last 64 experts during bulk prefill. Each projection has a separate staging area and event. An unexpected layer, including a loop restart, triggers a corrected copy before the gather. Captured batches and batches below 256 rows use the original paths. After decode, a batch of at least 2,048 rows restores missing lower IDs once. This avoids repeated host reads on long prompts but can increase misses at the start of the next generation. Smaller batches can still gather missing weights directly. With stats enabled, compare copied and consumed bytes to measure unused prefetch traffic.
+- Prefetch is enabled within the optional cache. Set `GGML_CUDA_EXPERT_PREFETCH=0` to save 70.25 or 35.13 MiB per GPU and use mapped reads for all misses. A copy stream stages the next layer's last 64 or 32 experts during bulk prefill. Each projection has a separate staging area and event. An unexpected layer, including a loop restart, triggers a corrected copy before the gather. Captured batches and batches below 256 rows use the original paths. After decode, a batch of at least 2,048 rows restores missing lower IDs once. This avoids repeated host reads on long prompts but can increase misses at the start of the next generation. Smaller batches can still gather missing weights directly. With stats enabled, compare copied and consumed bytes to measure unused prefetch traffic.
 
 Unset the cache and restart to restore full placement.
+
+## Live prediction
+
+Use the predictor checked against the reference vectors below. A CPU worker predicts from physical layer taps 13 and 26 and route counts. The GPU adds 512 times the 128-token forecast probability to each eviction score. Forecasts cannot override current selections. Disable by unsetting the variable and restarting the server.
+
+The model reads the verifier anchor and previously accepted rows. Completed results are published after target synchronization. There is no wait for the worker during decode. A new request drains pending work and resets the exchange. Bulk prompt counts cover only processed batches larger than eight rows. Cached prefixes, previous answers and prompt decay history are omitted. This is an approximation of the offline input. With stats enabled, check both ranks for the selected policy and the server for applied forecasts. One CUDA process shares one mapped exchange.
 
 ## Collect a trace
 

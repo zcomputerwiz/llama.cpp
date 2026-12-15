@@ -31,6 +31,11 @@ add_library(${TARGET} STATIC
     server-slot-sched.h
 )
 
+if (WIN32 AND GGML_CUDA)
+    target_sources(${TARGET} PRIVATE ../qwen4-experts/live-predictor.cpp ../qwen4-experts/llama-moe-predictor.cpp)
+    target_compile_definitions(${TARGET} PRIVATE LLAMA_SERVER_EXPERT_PREDICTOR)
+endif()
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()

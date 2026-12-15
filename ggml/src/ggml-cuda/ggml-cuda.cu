@@ -673,7 +673,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         }
     }
 
-    if (info.device_count > 0 && std::getenv("GGML_CUDA_EXPERT_TRACE")) {
+    if (info.device_count > 0 && (std::getenv("GGML_CUDA_EXPERT_TRACE") || std::getenv("GGML_CUDA_EXPERT_PREDICTOR"))) {
         ggml_cuda_expert_trace_init();
     }
     return info;
@@ -3733,6 +3733,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            ggml_cuda_expert_batch expert_batch;
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3912,6 +3913,7 @@ static bool ggml_cuda_meta_graph_enabled() {
 }
 
 static void ggml_cuda_eval_subgraph_nodes(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int first = 0) {
+    ggml_cuda_expert_batch expert_batch;
     const bool integrated = ggml_cuda_info().devices[cuda_ctx->device].integrated;
     for (int i = first; i < cgraph->n_nodes; ++i) {
         ggml_cuda_eval_node(cuda_ctx, cgraph, i, integrated);
@@ -4009,6 +4011,7 @@ struct ggml_cuda_shared_branch {
     }
 
     void eval(ggml_backend_cuda_context & ctx, ggml_cgraph * cg, int first, const ggml_cgraph * next) {
+        ggml_cuda_expert_batch expert_batch;
         if (scratch) {
             CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), edge, 0));
             ggml_tensor add = *cg->nodes[7];
@@ -6191,6 +6194,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_place_experts") == 0) {
         return (void *)ggml_cuda_place_experts;
+    }
+    if (strcmp(name, "ggml_backend_cuda_expert_feedback") == 0) {
+        return (void *)ggml_cuda_expert_feedback_get;
     }
     if (strcmp(name, "ggml_backend_cuda_expert_cache_stats") == 0) {
         return (void *)ggml_cuda_expert_cache_stats;

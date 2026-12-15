@@ -12,13 +12,36 @@
 // Process-lifetime storage: captured graphs retain the pointer across replays.
 static constexpr unsigned int trace_words = 96*1024*1024/sizeof(unsigned int);
 static unsigned int * expert_trace = nullptr;
+static ggml_cuda_expert_feedback * feedback = nullptr;
+
+ggml_cuda_expert_feedback * ggml_cuda_expert_feedback_get() {
+    return feedback;
+}
 
 void ggml_cuda_expert_trace_init() {
     int device;
     CUDA_CHECK(cudaGetDevice(&device));
     CUDA_CHECK(cudaSetDevice(0));
-    CUDA_CHECK(cudaMalloc((void **) &expert_trace, trace_words*sizeof(unsigned int)));
-    CUDA_CHECK(cudaMemset(expert_trace, 0, sizeof(unsigned int)));
+    if (std::getenv("GGML_CUDA_EXPERT_TRACE")) {
+        CUDA_CHECK(cudaMalloc((void **) &expert_trace, trace_words*sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemset(expert_trace, 0, sizeof(unsigned int)));
+    }
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (std::getenv("GGML_CUDA_EXPERT_PREDICTOR") && std::getenv("GGML_CUDA_QWEN4_EXPERT_CACHE")) {
+        void * mapped = nullptr;
+        if (cudaHostAlloc(&feedback, sizeof(*feedback), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostGetDevicePointer(&mapped, feedback, 0) == cudaSuccess && mapped == feedback) {
+            *feedback = {};
+        } else {
+            (void) cudaGetLastError();
+            if (feedback) {
+                cudaFreeHost(feedback);
+                feedback = nullptr;
+            }
+            GGML_LOG_WARN("CUDA expert forecast allocation failed\n");
+        }
+    }
+#endif
     CUDA_CHECK(cudaSetDevice(device));
 }
 
@@ -54,20 +77,60 @@ static __global__ void trace_routes(unsigned int * buf, const int * ids, int lay
     }
 }
 
+static __global__ void forecast_routes(ggml_cuda_expert_feedback * out, const int * ids, int layer, int rows) {
+    const int i = threadIdx.x;
+    if (rows <= 8) {
+        if (i < rows*8) {
+            out->ids[layer][i/8][i%8] = ids[(i/8)*256 + i%8];
+        }
+        return;
+    }
+    __shared__ unsigned hits[256];
+    hits[i] = 0;
+    __syncthreads();
+    for (int j = i; j < rows*8; j += 256) {
+        const unsigned e = ids[(j/8)*256 + j%8];
+        if (e < 256) {
+            atomicAdd(hits + e, 1u);
+        }
+    }
+    __syncthreads();
+    out->prompt[layer][i] += hits[i];
+}
+
+static __global__ void forecast_hidden(float * out, const float * x) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    out[i] = (x[i] + x[i+2048] + x[i+4096] + x[i+6144])*0.25f;
+}
+
+static void record_routes(ggml_backend_cuda_context & ctx, const int * ids, int layer, int rows) {
+    if (feedback && unsigned(layer) < 40) {
+        forecast_routes<<<1, 256, 0, ctx.stream()>>>(feedback, ids, layer, rows);
+    }
+    if (expert_trace) {
+        trace_routes<<<1, 128, 0, ctx.stream()>>>(expert_trace, ids, layer, rows);
+    }
+}
+
 void ggml_cuda_expert_trace_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
-    if (!expert_trace || ctx.device != 0) {
+    if ((!expert_trace && !feedback) || ctx.device != 0) {
         return;
     }
     int layer;
     if (node->op == GGML_OP_ARGSORT && node->ne[0] == 256 && node->ne[1] > 0 && node->ne[1] <= 65536 && ggml_is_contiguous(node) &&
             sscanf(node->name, "ffn_moe_argsort-%d", &layer) == 1) {
-        trace_routes<<<1, 128, 0, ctx.stream()>>>(expert_trace, (const int *) node->data, layer, node->ne[1]);
+        record_routes(ctx, (const int *) node->data, layer, node->ne[1]);
     } else if (node->op == GGML_OP_RMS_NORM && sscanf(node->name, "expert_hidden-%d", &layer) == 1) {
         const auto * x = node->src[0];
         if (x->type == GGML_TYPE_F32 && x->ne[0] == 2048 && x->ne[1] == 4 && ggml_is_contiguous(x)) {
             // The last prompt row or the verifier anchor, never a speculative future row.
             const auto * h = (const float *) x->data + (x->ne[2] > 8 ? x->ne[2] - 1 : 0)*8192;
-            trace_routes<<<1, 128, 0, ctx.stream()>>>(expert_trace, nullptr, layer, x->ne[2], h);
+            if (feedback && (layer == 13 || layer == 26) && x->ne[2] <= 8) {
+                forecast_hidden<<<8, 256, 0, ctx.stream()>>>(feedback->hidden[layer == 26], h);
+            }
+            if (expert_trace) {
+                trace_routes<<<1, 128, 0, ctx.stream()>>>(expert_trace, nullptr, layer, x->ne[2], h);
+            }
         }
     }
 }
@@ -587,10 +650,10 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
         launch_topk_moe_cuda<false>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
                              scale_val, config);
     }
-    if (expert_trace && ctx.device == 0 && n_experts == 256 && n_expert_used == 8 && n_rows > 0 && n_rows <= 65536) {
+    if ((expert_trace || feedback) && ctx.device == 0 && n_experts == 256 && n_expert_used == 8 && n_rows > 0 && n_rows <= 65536) {
         int layer;
         if (sscanf(logits->name, "ffn_moe_logits-%d", &layer) == 1) {
-            trace_routes<<<1, 128, 0, ctx.stream()>>>(expert_trace, ids_d, layer, n_rows);
+            record_routes(ctx, ids_d, layer, n_rows);
         }
     }
 }
