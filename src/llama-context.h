@@ -492,6 +492,7 @@ private:
     ggml_backend_sched_t          sched_active     = nullptr;
     uint64_t                      gf_cache_tick    = 0;
     bool                          gf_cache_enabled = false;
+    bool                          gf_cache_meta = false;
     bool                          gf_cache_meta_mtp = false;
 
     // host buffer for the model output (logits and embeddings)

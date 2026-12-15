@@ -1212,4 +1212,21 @@ Only the first loop 2 coding answer reached EOS. All four exited reasoning. No i
 
 Temporary per-rank comparisons after 120,034 prefix tokens checked distinct addresses and identical bytes at each copy. Each extra pass covered 144 copies across both ranks (569,627,392 bytes), covering K, V, indexer K, recurrent state, conv history and replay inputs. Slots 40-55 and 56-71 mapped to layers 12-27. Both depths passed. This checks the handoff, not numerical parity with full-depth prefill.
 
-Loop 2 runs 204129 and 204338 varied the initial coding generation (1,024 vs 12,258 tokens), then ran the same math request and 1,024-token coding replay. The two replay traces matched in routing and hidden taps through prefill and 225 verifier rounds. The fourth proposal changed at n_gen=691. The accepted IDs still matched that round. Expert IDs changed for earlier rows by layer 5, before the loop, and output diverged at streamed token 709. The long initial trace exceeded the capture buffer, so comparisons use the replay traces and round logs. The specific source of the changed proposal remains open. Compare DFlash2 selector margins and verifier batch sensitivity before changing loop state handling.
+Loop 2 runs 204129 and 204338 varied the initial coding generation (1,024 vs 12,258 tokens), then ran the same math request and 1,024-token coding replay. The two replay traces matched in routing and hidden taps through prefill and 225 verifier rounds. The fourth proposal changed at n_gen=691. The accepted IDs still matched that round. Expert IDs changed for earlier rows by layer 5, before the loop, and output diverged at streamed token 709. The long initial trace exceeded the capture buffer, so comparisons use the replay traces and round logs.
+
+### MTP graph lifetime and DFlash2 handoff
+
+Run 205913 captured the MTP head vector and selector lattice. At position 122772 the target pending vector and first draft ID matched, but the MTP head differed by 0.046% in relative L2 norm. Scores for IDs 1510 and 198 changed from 20.0833 / 20.0051 to 20.0030 / 20.0295. The selector chose the higher score both times. Replaying just the second vector in a fresh process (210325) reproduced the entire disputed lattice and all 1,024 streamed IDs of the divergent replay.
+
+In 210444, all 122,772 live MTP K, V and indexer rows matched. Clearing even the stale padding did not restore the original output. Resetting the Meta MTP graph slots at position zero (211219) restored the sampled hidden vectors, scores and output. Keep graph reuse within a request and on nonzero continuations. The exact operation responsible for the small numerical difference inside MTP remains unidentified.
+
+With --no-meta-mtp-cache, two controls failed during the 256 KiB MTP prefix copy into DFlash2. The Meta view mapping was missing on readback. Give cached DFlash graphs their own Meta mappings so that rebuilding the producer cannot invalidate the view. The patched cache-off control (211602) completed 12,288 coding tokens, the math request and a 1,024-token repeat without the assertion. Different cache settings can still produce different text.
+
+Final build, same reasoning workload and request order as above, graph cache on. Both repeated coding requests matched their original fresh-server token IDs, reasoning lengths and draft counts. CPU columns are system utilization during decode.
+
+| Run | Passes | Streamed IDs per request | Reasoning IDs | Accepted / drafted | First / repeat tok/s | First / repeat CPU |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| 212011 | 2 | 12,258 (EOS) | 5,921 | 9,221 / 21,252 | 128.11 / 130.70 | 13.1% / 7.6% |
+| 212501 | 3 | 12,288 (limit) | 7,066 | 8,857 / 24,005 | 94.60 / 94.84 | 6.9% / 7.0% |
+
+Both math responses matched the previous correct answers. Scheduler tests passed 470/470, including cached Meta views, and the argument parser passed. Temporary capture and replay code was removed. No new CLI flags are required.

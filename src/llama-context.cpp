@@ -982,6 +982,7 @@ void llama_context::sched_reserve() {
         gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel &&
                            (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp) &&
                            (gf_cache_meta_mtp || total_compute_bytes <= (size_t) 96 * 1024 * 1024);
+        gf_cache_meta = gf_cache_enabled && has_meta;
     }
 
     const int64_t t_end_us = ggml_time_us();
@@ -2108,7 +2109,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 return nullptr;
             }
 
-            target->meta_storage.reset(gf_cache_meta_mtp ? ggml_backend_meta_graph_storage_new() : nullptr);
+            // A cached DFlash view of the MTP state must survive graph rebuilds on the producer.
+            target->meta_storage.reset(gf_cache_meta ? ggml_backend_meta_graph_storage_new() : nullptr);
             const bool alloc_ok = target->meta_storage ? ggml_backend_meta_sched_alloc_graph(target_sched, gf, target->meta_storage.get()) :
                                                         ggml_backend_sched_alloc_graph(target_sched, gf);
             if (!alloc_ok) {
@@ -2585,6 +2587,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
     }
     embd_seq.clear();
     embd_span.clear();
+
+    // A new sequence must not inherit the previous prompt's Meta MTP graph slots.
+    if (gf_cache_meta_mtp && n_tokens_all > 0 && balloc->get_batch().pos[0] == 0) {
+        gf_cache_reset();
+    }
 
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
