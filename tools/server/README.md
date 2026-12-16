@@ -29,7 +29,9 @@ On Windows, standalone `llama-server` requests Above Normal process priority at 
 
 - `--loop-prefill-tail N` runs one loop pass on the prefix of a fresh single-slot text prompt and the full depth on its last `N` tokens and during generation. The prefix cache seeds the later loops, so this option can change the output. Cached, shared, multimodal, and embedding requests use full-depth prefill.
 - `--qwen4-kv-bucket N` accepts 256, 512, 1024, or 2048 for tensor-split Qwen4. The default is 1024 for single-sequence caches of at least 128 Ki tokens and 512 otherwise. Larger buckets can reduce CUDA graph captures while processing more masked KV rows.
-- Eligible Ampere GA10x workloads use tiled sparse attention masks and selected-row Q8_0 V conversion by default. Set `GGML_CUDA_FA_LONG_MASK_TILES=0` or `GGML_CUDA_FA_Q8_SELECTED_ROWS=0` to disable the respective path for comparisons.
+- `--qwen4-qsa-rows MODE` selects `off`, `prefill`, or `all` (`LLAMA_QWEN4_QSA_ROWS`, default `off`) for QSA K/V row-list selection.
+- `--meta-mtp-cache-mib N` sets the target device scheduler MiB budget for Meta MTP graph cache growth (`LLAMA_META_MTP_CACHE_MIB`, `0` keeps the 12-slot cap).
+- Eligible Ampere GA10x workloads use tiled sparse attention masks and selected-row Q8_0 V conversion by default. Use `--no-cuda-fa-long-mask-tiles` or `--no-cuda-fa-q8-selected-rows` (or set `GGML_CUDA_FA_LONG_MASK_TILES=0` / `GGML_CUDA_FA_Q8_SELECTED_ROWS=0`) to disable the respective path for comparisons.
 
 ### Tensor-split DFlash2 defaults
 
@@ -45,12 +47,14 @@ Using `-sm tensor --spec-type draft-dflash2` selects the dual-GPU defaults. Use 
 
 CUDA runtime and graph environment switches apply to the process at startup. Restart the server to change them. Existing environment settings take precedence over automatic values. Explicit command-line switches override those settings. Peer access for model buffers and direct AllReduce transfers are separate options.
 
-For experimental Qwen4-35B-A3B scheduling on two Windows RTX 3090s, set `GGML_CUDA_META_SHARED_BRANCH=1` before launching the server. Eligible eight-row verifier graphs run the Q8_0 shared expert on a second stream alongside routing and the routed experts. The log reports the number of captured branches on each GPU. Other shapes retain the original schedule. Unset the variable or use `0` for the default serial schedule. This switch keeps all model weights resident.
+For experimental Qwen4-35B-A3B scheduling on two Windows RTX 3090s, pass `--cuda-meta-shared-branch` (or set `GGML_CUDA_META_SHARED_BRANCH=1` before launching the server). Eligible eight-row verifier graphs run the Q8_0 shared expert on a second stream alongside routing and the routed experts. The log reports the number of captured branches on each GPU. Other shapes retain the original schedule. Use `--no-cuda-meta-shared-branch` (or unset the variable / set `0`) for the default serial schedule. This switch keeps all model weights resident.
+
+Experimental adaptive Qwen4 expert residency controls (`--cuda-qwen4-expert-cache 160|192`, `--cuda-expert-layout`, `--cuda-expert-predictor`, `--cuda-expert-trace`, `--cuda-expert-stats`, and policy flags) are documented in [tools/qwen4-experts/README.md](../../tools/qwen4-experts/README.md).
 
 Other optimizations already enabled on eligible paths have individual controls:
 
-- Attention and packing: `--no-cuda-fa-long-mask-tiles`, `--no-cuda-fa-q8-selected-rows`, `--no-cuda-fa-stream-k-shared`, `--no-cuda-hc-norm-pack`, `--no-qwen4-hc-mmq`, `--no-qwen4-hc-fuse`.
-- CUDA scheduling and transfers: `--no-cuda-blocking-sync`, `--no-cuda-meta-graph`, `--no-cuda-meta-prepare-warmup`, `--no-cuda-meta-early-ready`, `--no-cuda-ar-p2p`, `--no-cuda-ar-pingpong`, `--no-cuda-ar-bf16`.
+- Attention, MMQ, and packing: `--no-cuda-fa-long-mask-tiles`, `--no-cuda-fa-q8-selected-rows`, `--no-cuda-fa-stream-k-shared`, `--no-cuda-hc-norm-pack`, `--no-qwen4-hc-mmq`, `--no-qwen4-hc-fuse`, `--no-cuda-mmq-few-single-stage`.
+- CUDA scheduling, allocator, and transfers: `--no-cuda-blocking-sync`, `--no-cuda-meta-graph`, `--no-cuda-meta-prepare-warmup`, `--no-cuda-meta-early-ready`, `--no-cuda-ar-p2p`, `--no-cuda-ar-pingpong`, `--no-cuda-ar-bf16`, `--no-sched-pinned-growth`, `--meta-sync-host-input`, `--no-meta-share-split-state`.
 - Speculation and indexing: `--no-batch-candidates`, `--no-mtp-batch-accept-readback`, `--no-qwen4-pool-input-delta`.
 
 <!-- HELP_START -->

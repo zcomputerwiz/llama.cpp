@@ -247,6 +247,136 @@ static void test(void) {
         common_set_env("CUDA_SCALE_LAUNCH_QUEUES", old_queues);
     }
 
+    {
+        const char * keys[] = {
+            "GGML_CUDA_META_SHARED_BRANCH",
+            "GGML_CUDA_MMQ_FEW_SINGLE_STAGE",
+            "GGML_SCHED_PINNED_GROWTH",
+            "GGML_META_SYNC_HOST_INPUT",
+            "GGML_META_SHARE_SPLIT_STATE",
+            "GGML_CUDA_QWEN4_EXPERT_CACHE",
+            "GGML_CUDA_EXPERT_LAYOUT",
+            "GGML_CUDA_EXPERT_REUSE",
+            "GGML_CUDA_EXPERT_PREFETCH",
+            "GGML_CUDA_EXPERT_HISTORY",
+            "GGML_CUDA_EXPERT_EARLY",
+            "GGML_CUDA_EXPERT_SERIAL",
+            "GGML_CUDA_EXPERT_HOT_FIRST",
+            "GGML_CUDA_EXPERT_PREDICTOR",
+            "GGML_CUDA_EXPERT_FUSE_FEEDBACK",
+            "LLAMA_MOE_PREDICTOR_THREADS",
+            "GGML_CUDA_EXPERT_STATS",
+            "GGML_CUDA_EXPERT_TRACE",
+            "LLAMA_META_MTP_CACHE_MIB",
+            "LLAMA_QWEN4_QSA_ROWS",
+        };
+        std::vector<std::pair<std::string, std::string>> saved;
+        for (const char * key : keys) {
+            saved.emplace_back(key, common_get_env(key));
+            common_set_env(key, "");
+        }
+
+        const std::string layout =
+            "224,210,216,161,185,194,160,160,166,193,"
+            "160,170,180,204,224,160,166,189,224,160,"
+            "160,199,222,217,160,182,219,181,164,187,"
+            "201,187,167,212,199,216,220,199,207,224";
+
+        argv = {
+            "binary_name", "-m", "model.gguf",
+            "--cuda-meta-shared-branch",
+            "--no-cuda-mmq-few-single-stage",
+            "--no-sched-pinned-growth",
+            "--meta-sync-host-input",
+            "--no-meta-share-split-state",
+            "--cuda-qwen4-expert-cache", "160",
+            "--cuda-expert-layout", layout,
+            "--no-cuda-expert-reuse",
+            "--no-cuda-expert-prefetch",
+            "--cuda-expert-history",
+            "--cuda-expert-early",
+            "--cuda-expert-serial",
+            "--cuda-expert-hot-first",
+            "--cuda-expert-predictor", "pred.moepred",
+            "--cuda-expert-fuse-feedback",
+            "--moe-predictor-threads", "6",
+            "--cuda-expert-stats",
+            "--cuda-expert-trace", "routes.bin",
+            "--meta-mtp-cache-mib", "3072",
+            "--qwen4-qsa-rows", "prefill",
+        };
+        common_params enabled;
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), enabled, LLAMA_EXAMPLE_SERVER));
+        assert(common_get_env("GGML_CUDA_META_SHARED_BRANCH") == "1");
+        assert(common_get_env("GGML_CUDA_MMQ_FEW_SINGLE_STAGE") == "0");
+        assert(common_get_env("GGML_SCHED_PINNED_GROWTH") == "0");
+        assert(common_get_env("GGML_META_SYNC_HOST_INPUT") == "1");
+        assert(common_get_env("GGML_META_SHARE_SPLIT_STATE") == "0");
+        assert(common_get_env("GGML_CUDA_QWEN4_EXPERT_CACHE") == "160");
+        assert(common_get_env("GGML_CUDA_EXPERT_LAYOUT") == layout);
+        assert(common_get_env("GGML_CUDA_EXPERT_REUSE") == "0");
+        assert(common_get_env("GGML_CUDA_EXPERT_PREFETCH") == "0");
+        assert(common_get_env("GGML_CUDA_EXPERT_HISTORY") == "1");
+        assert(common_get_env("GGML_CUDA_EXPERT_EARLY") == "1");
+        assert(common_get_env("GGML_CUDA_EXPERT_SERIAL") == "1");
+        assert(common_get_env("GGML_CUDA_EXPERT_HOT_FIRST") == "1");
+        assert(common_get_env("GGML_CUDA_EXPERT_PREDICTOR") == "pred.moepred");
+        assert(common_get_env("GGML_CUDA_EXPERT_FUSE_FEEDBACK") == "1");
+        assert(common_get_env("LLAMA_MOE_PREDICTOR_THREADS") == "6");
+        assert(common_get_env("GGML_CUDA_EXPERT_STATS") == "1");
+        assert(common_get_env("GGML_CUDA_EXPERT_TRACE") == "routes.bin");
+        assert(common_get_env("LLAMA_META_MTP_CACHE_MIB") == "3072");
+        assert(common_get_env("LLAMA_QWEN4_QSA_ROWS") == "prefill");
+
+        argv = {
+            "binary_name", "-m", "model.gguf",
+            "--no-cuda-meta-shared-branch",
+            "--cuda-mmq-few-single-stage",
+            "--sched-pinned-growth",
+            "--no-meta-sync-host-input",
+            "--meta-share-split-state",
+            "--cuda-qwen4-expert-cache", "0",
+            "--cuda-expert-layout", "",
+            "--cuda-expert-reuse",
+            "--cuda-expert-prefetch",
+            "--no-cuda-expert-history",
+            "--no-cuda-expert-early",
+            "--no-cuda-expert-serial",
+            "--no-cuda-expert-hot-first",
+            "--cuda-expert-predictor", "",
+            "--no-cuda-expert-fuse-feedback",
+            "--no-cuda-expert-stats",
+            "--cuda-expert-trace", "",
+            "--meta-mtp-cache-mib", "0",
+            "--qwen4-qsa-rows", "off",
+        };
+        common_params reset;
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), reset, LLAMA_EXAMPLE_SERVER));
+        assert(common_get_env("GGML_CUDA_META_SHARED_BRANCH") == "0");
+        assert(common_get_env("GGML_CUDA_MMQ_FEW_SINGLE_STAGE") == "1");
+        assert(common_get_env("GGML_SCHED_PINNED_GROWTH") == "1");
+        assert(common_get_env("GGML_META_SYNC_HOST_INPUT") == "0");
+        assert(common_get_env("GGML_META_SHARE_SPLIT_STATE") == "1");
+        assert(std::getenv("GGML_CUDA_QWEN4_EXPERT_CACHE") == nullptr);
+        assert(std::getenv("GGML_CUDA_EXPERT_LAYOUT") == nullptr);
+        assert(common_get_env("GGML_CUDA_EXPERT_REUSE") == "1");
+        assert(common_get_env("GGML_CUDA_EXPERT_PREFETCH") == "1");
+        assert(common_get_env("GGML_CUDA_EXPERT_HISTORY") == "0");
+        assert(common_get_env("GGML_CUDA_EXPERT_EARLY") == "0");
+        assert(common_get_env("GGML_CUDA_EXPERT_SERIAL") == "0");
+        assert(common_get_env("GGML_CUDA_EXPERT_HOT_FIRST") == "0");
+        assert(std::getenv("GGML_CUDA_EXPERT_PREDICTOR") == nullptr);
+        assert(common_get_env("GGML_CUDA_EXPERT_FUSE_FEEDBACK") == "0");
+        assert(std::getenv("GGML_CUDA_EXPERT_STATS") == nullptr);
+        assert(std::getenv("GGML_CUDA_EXPERT_TRACE") == nullptr);
+        assert(common_get_env("LLAMA_META_MTP_CACHE_MIB") == "0");
+        assert(std::getenv("LLAMA_QWEN4_QSA_ROWS") == nullptr);
+
+        for (const auto & entry : saved) {
+            common_set_env(entry.first, entry.second);
+        }
+    }
+
     printf("test-arg-parser: test invalid usage\n\n");
 
     // missing value
@@ -259,6 +389,21 @@ static void test(void) {
 
     // wrong value (enum)
     argv = {"binary_name", "-sm", "hello"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+
+    argv = {"binary_name", "--cuda-qwen4-expert-cache", "128"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+
+    argv = {"binary_name", "--cuda-expert-layout", "160,160"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+
+    argv = {"binary_name", "--meta-mtp-cache-mib", "-1"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+
+    argv = {"binary_name", "--moe-predictor-threads", "0"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
+
+    argv = {"binary_name", "--qwen4-qsa-rows", "invalid"};
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
 
     {

@@ -6,9 +6,12 @@ The predictor and vector checker are adapted from [Lanilen/llama.cpp polaris](ht
 
 ## Experimental server placement
 
-For a single-slot process on two Windows RTX 3090s, set the following before launching with `-sm tensor -np 1`. Leave the cache unset for full residency and maximum speed.
+For a single-slot process on two Windows RTX 3090s, pass the CLI options (or set the equivalent environment variables before launching) with `-sm tensor -np 1`. Pass `--cuda-qwen4-expert-cache 0` (or leave the cache unset) for full residency and maximum speed.
 
 ```powershell
+# CLI options:
+# --cuda-qwen4-expert-cache 160 --cuda-meta-shared-branch
+
 $env:GGML_CUDA_QWEN4_EXPERT_CACHE = "160"
 $env:GGML_CUDA_META_SHARED_BRANCH = "1"
 ```
@@ -19,17 +22,17 @@ Each small dispatch protects all selected experts, including repeated IDs, befor
 
 Matching gate/up and down projections share a route plan within a graph. The check requires the same cache, router tensor, activation and CUDA stream. Each layer retains its map across loop passes. Only requested experts are transferred during small dispatches.
 
-Optional settings:
+Optional settings (each has a matching `--no-...` or empty-string CLI form):
 
-- `GGML_CUDA_EXPERT_REUSE=0` restores separate gate/up and down planning.
-- `GGML_CUDA_EXPERT_EARLY=1` starts the down refill alongside gate/up refills on eligible dispatches. Serial and hot-first modes take precedence.
-- `GGML_CUDA_EXPERT_HISTORY=1` increases the retention factor from 0.93 to 0.99 per projection.
-- `GGML_CUDA_EXPERT_PREDICTOR` takes an absolute path to a trusted Qwen4 predictor file. Use only with a single DFlash2 server slot and at most seven proposals. See below.
+- `--no-cuda-expert-reuse` (`GGML_CUDA_EXPERT_REUSE=0`) restores separate gate/up and down planning.
+- `--cuda-expert-early` (`GGML_CUDA_EXPERT_EARLY=1`) starts the down refill alongside gate/up refills on eligible dispatches. Serial and hot-first modes take precedence.
+- `--cuda-expert-history` (`GGML_CUDA_EXPERT_HISTORY=1`) increases the retention factor from 0.93 to 0.99 per projection.
+- `--cuda-expert-predictor FNAME` (`GGML_CUDA_EXPERT_PREDICTOR`) takes a path to a trusted Qwen4 predictor file (`--moe-predictor-threads N` sets `LLAMA_MOE_PREDICTOR_THREADS`, default 4). Use only with a single DFlash2 server slot and at most seven proposals. See below.
 
-- `GGML_CUDA_EXPERT_STATS=1` synchronizes at the final response of a single-slot server and logs cumulative counters per GPU. They include warmup. Transfer totals count requested weight bytes, excluding any direct mapped fallback.
-- `GGML_CUDA_EXPERT_SERIAL=1` disables the second transfer stream. Otherwise eligible fused gate/up dispatches can overlap down-weight refills with computation.
-- `GGML_CUDA_EXPERT_HOT_FIRST=1` splits grouped gate/up into resident and cold dispatches. The resident group can run during refills. The second group preserves the first group's output rows. This experiment adds launches even on an all-hit batch.
-- Prefetch is enabled within the optional cache. Set `GGML_CUDA_EXPERT_PREFETCH=0` to save 70.25 or 35.13 MiB per GPU and use mapped reads for all misses. A copy stream stages the next layer's last 64 or 32 experts during bulk prefill. Each projection has a separate staging area and event. An unexpected layer, including a loop restart, triggers a corrected copy before the gather. Captured batches and batches below 256 rows use the original paths. After decode, a batch of at least 2,048 rows restores missing lower IDs once. This avoids repeated host reads on long prompts but can increase misses at the start of the next generation. Smaller batches can still gather missing weights directly. With stats enabled, compare copied and consumed bytes to measure unused prefetch traffic.
+- `--cuda-expert-stats` (`GGML_CUDA_EXPERT_STATS=1`) synchronizes at the final response of a single-slot server and logs cumulative counters per GPU. They include warmup. Transfer totals count requested weight bytes, excluding any direct mapped fallback.
+- `--cuda-expert-serial` (`GGML_CUDA_EXPERT_SERIAL=1`) disables the second transfer stream. Otherwise eligible fused gate/up dispatches can overlap down-weight refills with computation.
+- `--cuda-expert-hot-first` (`GGML_CUDA_EXPERT_HOT_FIRST=1`) splits grouped gate/up into resident and cold dispatches. The resident group can run during refills. The second group preserves the first group's output rows. This experiment adds launches even on an all-hit batch.
+- Prefetch is enabled within the optional cache. Pass `--no-cuda-expert-prefetch` (or set `GGML_CUDA_EXPERT_PREFETCH=0`) to save 70.25 or 35.13 MiB per GPU and use mapped reads for all misses. A copy stream stages the next layer's last 64 or 32 experts during bulk prefill. Each projection has a separate staging area and event. An unexpected layer, including a loop restart, triggers a corrected copy before the gather. Captured batches and batches below 256 rows use the original paths. After decode, a batch of at least 2,048 rows restores missing lower IDs once. This avoids repeated host reads on long prompts but can increase misses at the start of the next generation. Smaller batches can still gather missing weights directly. With stats enabled, compare copied and consumed bytes to measure unused prefetch traffic.
 
 Unset the cache and restart to restore full placement.
 
@@ -42,7 +45,7 @@ $layout = python tools/qwen4-experts/layout.py .\server.log --skip 1
 if ($LASTEXITCODE -eq 0) { $env:GGML_CUDA_EXPERT_LAYOUT = $layout }
 ```
 
-Restart with the same `GGML_CUDA_QWEN4_EXPERT_CACHE` setting. Check for matching `expert layout` lines on both GPUs. The setting takes 40 comma-separated actual slot counts in physical layer order (160 through 252 each). Each layer still chooses which experts occupy its slots on the GPU. The runtime checks the combined quantized shard sizes and the largest tail of each staged projection against the uniform allocation. Invalid or oversized layouts fall back to uniform placement. Clear the variable to return to uniform placement or before changing budgets.
+Restart with the same `--cuda-qwen4-expert-cache` / `GGML_CUDA_QWEN4_EXPERT_CACHE` setting, passing `--cuda-expert-layout $layout` (or `$env:GGML_CUDA_EXPERT_LAYOUT = $layout`). Check for matching `expert layout` lines on both GPUs. The setting takes 40 comma-separated actual slot counts in physical layer order (160 through 252 each). Each layer still chooses which experts occupy its slots on the GPU. The runtime checks the combined quantized shard sizes and the largest tail of each staged projection against the uniform allocation. Invalid or oversized layouts fall back to uniform placement. Pass `--cuda-expert-layout ""` (or clear the variable) to return to uniform placement or before changing budgets.
 
 The fit assumes miss counts vary roughly with the square of the number of absent experts. It can overfit a single workload. Compare demand bytes, prefill speed and decode speed on different requests before keeping a layout. Stats counters include all completed requests since model load, and layer fills count small dispatches only. Use the same prefetch setting for comparisons. A layout can need more staging space than uniform placement.
 
@@ -54,7 +57,7 @@ python tools/qwen4-experts/lookahead.py "$env:TEMP/routes.bin" --budget 192 --tr
 
 ## Large context with DFlash2
 
-For a single slot with a 325000 context, Q4_0 target and draft K/V, loop 2 and seven proposals, the following combination completed a 314553-token prompt and 8192 generated tokens on two RTX 3090s. Add `--qwen4-reclaim-prefill --qwen4-reclaim-mtp` to the server arguments.
+For a single slot with a 325000 context, Q4_0 target and draft K/V, loop 2 and seven proposals, the following combination completed a 314553-token prompt and 8192 generated tokens on two RTX 3090s. Add `--qwen4-reclaim-prefill --qwen4-reclaim-mtp` (and optionally `--cuda-qwen4-expert-cache 192 --cuda-meta-shared-branch --meta-mtp-cache-mib 3072`) to the server arguments, or set the environment variables below.
 
 ```powershell
 $env:GGML_CUDA_QWEN4_EXPERT_CACHE = "192"
@@ -62,11 +65,11 @@ $env:GGML_CUDA_META_SHARED_BRANCH = "1"
 $env:LLAMA_META_MTP_CACHE_MIB = "3072"
 ```
 
-`LLAMA_META_MTP_CACHE_MIB` independently controls the growth of the Meta MTP graph cache. The default (unset or 0) keeps the original 12-slot maximum. A positive value targets the combined non-CPU scheduler buffers in MiB, counting Meta allocations at their reported rank size. On a miss, estimate the next slot from the largest existing slot. If the estimate would exceed the target, reuse the least recently used slot. One slot is always allowed. Existing buffers can grow and other allocations are outside this estimate. Enable `GGML_CUDA_EXPERT_STATS=1` for growth logs. Changing graph reuse can change token choices.
+`--meta-mtp-cache-mib` (`LLAMA_META_MTP_CACHE_MIB`) independently controls the growth of the Meta MTP graph cache. The default (0 or unset) keeps the original 12-slot maximum. A positive value targets the combined non-CPU scheduler buffers in MiB, counting Meta allocations at their reported rank size. On a miss, estimate the next slot from the largest existing slot. If the estimate would exceed the target, reuse the least recently used slot. One slot is always allowed. Existing buffers can grow and other allocations are outside this estimate. Enable `--cuda-expert-stats` (`GGML_CUDA_EXPERT_STATS=1`) for growth logs. Changing graph reuse can change token choices.
 
 ## Live prediction
 
-Set `GGML_CUDA_EXPERT_FUSE_FEEDBACK=1` before launch to write the eight selected IDs directly from CUDA0's Qwen4 top-k kernel for batches of one to eight rows. Unset or 0 keeps the separate feedback kernel. Larger batches still collect prompt histograms separately. The unfused argsort path and optional route trace remain available. With `GGML_CUDA_EXPERT_STATS=1`, check the log for coverage of all 40 layers and compare the accepted route hash between runs with identical verifier batches.
+Pass `--cuda-expert-fuse-feedback` (or set `GGML_CUDA_EXPERT_FUSE_FEEDBACK=1`) before launch to write the eight selected IDs directly from CUDA0's Qwen4 top-k kernel for batches of one to eight rows. `--no-cuda-expert-fuse-feedback` (or unset / 0) keeps the separate feedback kernel. Larger batches still collect prompt histograms separately. The unfused argsort path and optional route trace remain available. With `--cuda-expert-stats` (`GGML_CUDA_EXPERT_STATS=1`), check the log for coverage of all 40 layers and compare the accepted route hash between runs with identical verifier batches.
 
 Use the predictor checked against the reference vectors below. A CPU worker predicts from physical layer taps 13 and 26 and route counts. The GPU adds 512 times the 128-token forecast probability to each eviction score. Forecasts cannot override current selections. Disable by unsetting the variable and restarting the server.
 
@@ -74,7 +77,7 @@ The model reads the verifier anchor and previously accepted rows. Completed resu
 
 ## Collect a trace
 
-Use a new private file path in the server process environment, for example:
+Use `--cuda-expert-trace "$env:TEMP/routes.bin"` (or set a new private file path in the server process environment), for example:
 
 ```powershell
 $env:GGML_CUDA_EXPERT_TRACE = "$env:TEMP/routes.bin"

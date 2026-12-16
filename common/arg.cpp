@@ -3105,6 +3105,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_GRAPH_EARLY_READY"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--cuda-meta-shared-branch"}, {"--no-cuda-meta-shared-branch"},
+        "fork Q8_0 shared expert projections onto a second CUDA stream during unified graph capture",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_SHARED_BRANCH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--sched-pinned-growth"}, {"--no-sched-pinned-growth"},
+        "align 1-8 MiB Windows pinned host scheduler buffers to 256 KiB",
+        [](common_params & params, bool value) { params.startup_env["GGML_SCHED_PINNED_GROWTH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--meta-sync-host-input"}, {"--no-meta-sync-host-input"},
+        "use synchronous host input copies on Meta devices",
+        [](common_params & params, bool value) { params.startup_env["GGML_META_SYNC_HOST_INPUT"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--meta-share-split-state"}, {"--no-meta-share-split-state"},
+        "share split state across compatible tensors on Meta devices",
+        [](common_params & params, bool value) { params.startup_env["GGML_META_SHARE_SPLIT_STATE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--cuda-fa-long-mask-tiles"}, {"--no-cuda-fa-long-mask-tiles"},
         "tile long CUDA attention masks",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_LONG_MASK_TILES"] = value ? "1" : "0"; }
@@ -3118,6 +3138,107 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cuda-hc-norm-pack"}, {"--no-cuda-hc-norm-pack"},
         "pack normalized Qwen4 hyper-connection activations",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_HC_NORM_PACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-mmq-few-single-stage"}, {"--no-cuda-mmq-few-single-stage"},
+        "use single-stage shared memory for eligible SM86 few-row MMQ kernels",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_MMQ_FEW_SINGLE_STAGE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-qwen4-expert-cache"}, "N",
+        "enable adaptive two-rank Qwen4 expert residency cache on Windows GA10x CUDA (0 = off, 160 or 192 primary slots plus 32 spare slots)",
+        [](common_params & params, int value) {
+            if (value != 0 && value != 160 && value != 192) {
+                throw std::invalid_argument("--cuda-qwen4-expert-cache must be 0, 160 or 192");
+            }
+            params.startup_env["GGML_CUDA_QWEN4_EXPERT_CACHE"] = value == 0 ? "" : std::to_string(value);
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-layout"}, "COUNTS",
+        "40 comma-separated Qwen4 expert cache slot counts (160..252 per layer, empty to reset to uniform)",
+        [](common_params & params, const std::string & value) {
+            if (!value.empty()) {
+                const auto parts = string_split<std::string>(value, ',');
+                bool valid = parts.size() == 40;
+                for (const auto & item : parts) {
+                    if (!valid || item.empty() || item[0] < '0' || item[0] > '9') {
+                        valid = false;
+                        break;
+                    }
+                    size_t pos = 0;
+                    const int slots = std::stoi(item, &pos);
+                    if (pos != item.size() || slots < 160 || slots > 252) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) {
+                    throw std::invalid_argument("--cuda-expert-layout must be 40 comma-separated slot counts between 160 and 252");
+                }
+            }
+            params.startup_env["GGML_CUDA_EXPERT_LAYOUT"] = value;
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-reuse"}, {"--no-cuda-expert-reuse"},
+        "reuse Qwen4 expert cache plans across matching gate/up and down projections",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_REUSE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-prefetch"}, {"--no-cuda-expert-prefetch"},
+        "prefetch next-layer Qwen4 expert tails during bulk prefill",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_PREFETCH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-history"}, {"--no-cuda-expert-history"},
+        "increase Qwen4 expert cache eviction decay retention from 0.93 to 0.99",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_HISTORY"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-early"}, {"--no-cuda-expert-early"},
+        "start down-projection expert refills alongside gate/up refills",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_EARLY"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-serial"}, {"--no-cuda-expert-serial"},
+        "disable second-stream down refill overlap in Qwen4 expert cache",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_SERIAL"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-hot-first"}, {"--no-cuda-expert-hot-first"},
+        "split grouped gate/up Qwen4 expert dispatches into resident and cold batches",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_HOT_FIRST"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-predictor"}, "FNAME",
+        "path to a Qwen4 expert predictor file for adaptive eviction scoring (empty to disable)",
+        [](common_params & params, const std::string & value) { params.startup_env["GGML_CUDA_EXPERT_PREDICTOR"] = value; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-fuse-feedback"}, {"--no-cuda-expert-fuse-feedback"},
+        "publish Qwen4 expert predictor routes directly from CUDA0 top-k",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_FUSE_FEEDBACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--moe-predictor-threads"}, "N",
+        "CPU threads for async Qwen4 expert prediction (default: 4)",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--moe-predictor-threads must be at least 1");
+            }
+            params.startup_env["LLAMA_MOE_PREDICTOR_THREADS"] = std::to_string(value);
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-stats"}, {"--no-cuda-expert-stats"},
+        "log cumulative Qwen4 expert cache, predictor, and Meta MTP growth statistics",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_STATS"] = value ? "1" : ""; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-trace"}, "FNAME",
+        "write a Qwen4 expert routing and hidden-tap trace to FNAME on single-slot completion (empty to disable)",
+        [](common_params & params, const std::string & value) { params.startup_env["GGML_CUDA_EXPERT_TRACE"] = value; }
     ).set_startup());
     add_opt(common_arg(
         {"--qwen4-pool-input-delta"}, {"--no-qwen4-pool-input-delta"},
@@ -3147,6 +3268,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.meta_mtp_cache = value;
         }
     ).set_env("LLAMA_ARG_META_MTP_CACHE"));
+    add_opt(common_arg(
+        {"--meta-mtp-cache-mib"}, "N",
+        "target device scheduler MiB budget for Meta MTP graph cache growth (0 = 12-slot cap)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--meta-mtp-cache-mib must be non-negative");
+            }
+            params.startup_env["LLAMA_META_MTP_CACHE_MIB"] = std::to_string(value);
+        }
+    ).set_startup());
     add_opt(common_arg(
         {"--batch-candidates"},
         {"--no-batch-candidates"},
@@ -3305,6 +3436,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.qwen4_kv_lookahead = value;
         }
     ).set_env("LLAMA_ARG_QWEN4_KV_LOOKAHEAD"));
+    add_opt(common_arg(
+        {"--qwen4-qsa-rows"}, "MODE",
+        "Qwen4 QSA K/V row-list selection mode (off, prefill, or all; default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value == "off" || value == "0") {
+                params.startup_env["LLAMA_QWEN4_QSA_ROWS"] = "";
+            } else if (value == "prefill") {
+                params.startup_env["LLAMA_QWEN4_QSA_ROWS"] = "prefill";
+            } else if (value == "all" || value == "1") {
+                params.startup_env["LLAMA_QWEN4_QSA_ROWS"] = "1";
+            } else {
+                throw std::invalid_argument("--qwen4-qsa-rows must be off, prefill or all");
+            }
+        }
+    ).set_startup());
     add_opt(common_arg(
         {"--lora"}, "FNAME",
         "path to LoRA adapter (use comma-separated values to load multiple adapters)",
