@@ -76,11 +76,16 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
-    // the target's temp, top_p, min_p and seed, read only when the drafter samples probabilistically
-    float    temp  = 1.0f;
-    uint32_t seed  = LLAMA_DEFAULT_SEED;
-    float    top_p = 1.0f;
-    float    min_p = 0.0f;
+    // target sampling params, read only when the drafter samples probabilistically
+    float    temp            = 1.0f;
+    uint32_t seed            = LLAMA_DEFAULT_SEED;
+    float    top_p           = 1.0f;
+    float    min_p           = 0.0f;
+    int32_t  top_k           = 0;
+    int32_t  penalty_last_n  = 0;
+    float    penalty_repeat  = 1.0f;
+    float    penalty_freq    = 0.0f;
+    float    penalty_present = 0.0f;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <numeric>
 #include <random>
 #include <cinttypes>
 
@@ -38,6 +39,7 @@ static void spec_retune(
         const llama_model * model,
         llama_seq_id seq_id,
         float temp,
+        int32_t top_k,
         float top_p,
         float min_p,
         uint32_t seed) {
@@ -51,20 +53,22 @@ static void spec_retune(
         }
     }
 
+    const int32_t eff_top_k = top_k > 0 ? std::min(top_k, 10) : 10;
     auto & cur = cfg[seq_id];
 
-    if (cur.temp == temp && cur.top_p == top_p && cur.min_p == min_p && cur.seed == seed) {
+    if (cur.temp == temp && cur.top_k == eff_top_k && cur.top_p == top_p && cur.min_p == min_p && cur.seed == seed) {
         return;
     }
 
     cur.temp  = temp;
+    cur.top_k = eff_top_k;
     cur.top_p = top_p;
     cur.min_p = min_p;
     cur.seed  = seed;
 
     common_params_sampling sparams;
     sparams.no_perf  = false;
-    sparams.top_k    = 10;
+    sparams.top_k    = cur.top_k;
     sparams.top_p    = cur.top_p;
     sparams.min_p    = cur.min_p;
     sparams.temp     = cur.temp;
@@ -80,6 +84,254 @@ static void spec_retune(
     sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TEMPERATURE);
 
     smpls[seq_id].reset(common_sampler_init(model, sparams));
+}
+
+// Sliding token-count window matching llama_sampler_penalties for probabilistic draft alignment.
+struct spec_penalty_window {
+    bool  enabled = false;
+    int32_t last_n  = 0;
+    float repeat  = 1.0f;
+    float freq    = 0.0f;
+    float present = 0.0f;
+    std::vector<llama_token> ring;
+    size_t head = 0;
+    size_t sz   = 0;
+    std::vector<llama_token> ht_keys;
+    std::vector<int32_t>     ht_vals;
+    size_t ht_mask = 0;
+
+    static bool is_enabled(const common_speculative_draft_params & dp) {
+        return dp.penalty_last_n > 0 &&
+            (dp.penalty_repeat != 1.0f || dp.penalty_freq != 0.0f || dp.penalty_present != 0.0f);
+    }
+
+    int32_t find_count(llama_token tok) const {
+        if (tok == LLAMA_TOKEN_NULL || ht_keys.empty()) {
+            return 0;
+        }
+        size_t slot = ((uint32_t) tok * 2654435761u) & ht_mask;
+        while (true) {
+            const llama_token k = ht_keys[slot];
+            if (k == tok) {
+                return ht_vals[slot];
+            }
+            if (k == LLAMA_TOKEN_NULL) {
+                return 0;
+            }
+            slot = (slot + 1) & ht_mask;
+        }
+    }
+
+    void add_count(llama_token tok, int32_t delta) {
+        if (tok == LLAMA_TOKEN_NULL || ht_keys.empty()) {
+            return;
+        }
+        size_t slot = ((uint32_t) tok * 2654435761u) & ht_mask;
+        while (ht_keys[slot] != LLAMA_TOKEN_NULL && ht_keys[slot] != tok) {
+            slot = (slot + 1) & ht_mask;
+        }
+        if (ht_keys[slot] == LLAMA_TOKEN_NULL) {
+            ht_keys[slot] = tok;
+            ht_vals[slot] = delta;
+        } else {
+            ht_vals[slot] += delta;
+        }
+    }
+
+    void init(const common_speculative_draft_params & dp) {
+        enabled = is_enabled(dp);
+        head = 0;
+        sz   = 0;
+        if (!enabled) {
+            return;
+        }
+        last_n  = dp.penalty_last_n;
+        repeat  = dp.penalty_repeat;
+        freq    = dp.penalty_freq;
+        present = dp.penalty_present;
+        ring.assign((size_t) last_n, LLAMA_TOKEN_NULL);
+
+        size_t cap = 16;
+        const size_t min_cap = (size_t) last_n * 2 + 1;
+        while (cap < min_cap) {
+            cap <<= 1;
+        }
+        ht_keys.assign(cap, LLAMA_TOKEN_NULL);
+        ht_vals.assign(cap, 0);
+        ht_mask = cap - 1;
+
+        const size_t n_prompt = dp.prompt ? dp.prompt->size() : 0;
+        const size_t n_res    = dp.result ? dp.result->size() : 0;
+        const size_t n_extra  = (dp.id_last != LLAMA_TOKEN_NULL ? 1 : 0) + n_res;
+        const size_t n_take_p = n_extra < (size_t) last_n ? std::min(n_prompt, (size_t) last_n - n_extra) : 0;
+
+        for (size_t i = n_prompt - n_take_p; i < n_prompt; ++i) {
+            push((*dp.prompt)[i]);
+        }
+        if (dp.id_last != LLAMA_TOKEN_NULL) {
+            push(dp.id_last);
+        }
+        for (size_t i = n_res > (size_t) last_n ? n_res - (size_t) last_n : 0; i < n_res; ++i) {
+            push((*dp.result)[i]);
+        }
+    }
+
+    void push(llama_token tok) {
+        if (!enabled || tok == LLAMA_TOKEN_NULL) {
+            return;
+        }
+        add_count(tok, 1);
+        if (sz >= (size_t) last_n) {
+            add_count(ring[head], -1);
+        } else {
+            sz++;
+        }
+        ring[head] = tok;
+        head = (head + 1) % (size_t) last_n;
+    }
+
+    float adjust(llama_token tok, float logit) const {
+        if (!enabled) {
+            return logit;
+        }
+        const int32_t cnt = find_count(tok);
+        if (cnt <= 0) {
+            return logit;
+        }
+        if (repeat != 1.0f) {
+            logit = logit <= 0.0f ? logit * repeat : logit / repeat;
+        }
+        return logit - (float) cnt * freq - present;
+    }
+};
+
+// Filter and sample over small candidate scores (used by both DFlash2 and penalty-aligned MTP).
+static int32_t spec_sample_candidates(
+        const llama_token * ids,
+        const float       * scores,
+        int32_t             n_cand,
+        const spec_penalty_window & win,
+        const common_speculative_draft_params & dp,
+        float               p_min,
+        bool                sample,
+        std::mt19937      & rng,
+        std::vector<float>   & probs,
+        std::vector<int32_t> & sorted_idx,
+        std::vector<llama_token_data> * out_q) {
+    probs.resize(n_cand);
+    int32_t best_idx = 0;
+    for (int32_t k = 0; k < n_cand; ++k) {
+        probs[k] = win.adjust(ids[k], scores[k]);
+        if (probs[k] > probs[best_idx]) {
+            best_idx = k;
+        }
+    }
+
+    if (p_min <= 0.0f && !sample) {
+        return best_idx;
+    }
+
+    const float temp = sample ? std::max(dp.temp, 1e-6f) : 1.0f;
+
+    sorted_idx.resize(n_cand);
+    for (int32_t k = 0; k < n_cand; ++k) {
+        sorted_idx[k] = k;
+    }
+
+    // shrink active set to dp.top_k before softmax/top_p/id-sort when n_cand exceeds target top_k
+    if (sample && dp.top_k > 0 && dp.top_k < n_cand) {
+        std::partial_sort(sorted_idx.begin(), sorted_idx.begin() + dp.top_k, sorted_idx.end(),
+                [&](int32_t a, int32_t b) { return probs[a] > probs[b]; });
+        sorted_idx.resize(dp.top_k);
+        best_idx = sorted_idx[0];
+    }
+
+    const float max_s = probs[best_idx];
+    float sum = 0.0f;
+    for (const int32_t k : sorted_idx) {
+        probs[k] = std::exp((probs[k] - max_s) / temp);
+        sum += probs[k];
+    }
+    if (1.0f / sum < p_min) {
+        return -1;
+    }
+    const float inv_sum = 1.0f / sum;
+    for (const int32_t k : sorted_idx) {
+        probs[k] *= inv_sum;
+    }
+
+    if (!sample) {
+        return best_idx;
+    }
+
+    if (dp.min_p > 0.0f) {
+        const float p_cut = dp.min_p * probs[best_idx];
+        for (const int32_t k : sorted_idx) {
+            if (k != best_idx && probs[k] < p_cut) {
+                probs[k] = 0.0f;
+            }
+        }
+    }
+    if (dp.top_p < 1.0f) {
+        std::sort(sorted_idx.begin(), sorted_idx.end(), [&](int32_t a, int32_t b) {
+            if (probs[a] != probs[b]) {
+                return probs[a] > probs[b];
+            }
+            return ids[a] < ids[b];
+        });
+        float cum = 0.0f;
+        bool cut = false;
+        for (const int32_t k : sorted_idx) {
+            if (cut || probs[k] <= 0.0f) {
+                probs[k] = 0.0f;
+            } else {
+                cum += probs[k];
+                if (cum >= dp.top_p) {
+                    cut = true;
+                }
+            }
+        }
+    }
+    if (dp.min_p > 0.0f || dp.top_p < 1.0f) {
+        float kept_sum = 0.0f;
+        for (const int32_t k : sorted_idx) {
+            kept_sum += probs[k];
+        }
+        if (kept_sum > 0.0f) {
+            const float inv = 1.0f / kept_sum;
+            for (const int32_t k : sorted_idx) {
+                probs[k] *= inv;
+            }
+        }
+    }
+
+    // walk candidates by token id so a seed's draft stays independent of unordered top-k order
+    std::sort(sorted_idx.begin(), sorted_idx.end(), [ids](int32_t a, int32_t b) { return ids[a] < ids[b]; });
+
+    int32_t picked = best_idx;
+    double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+    for (const int32_t k : sorted_idx) {
+        if (probs[k] <= 0.0f) {
+            continue;
+        }
+        u -= probs[k];
+        if (u < 0.0) {
+            picked = k;
+            break;
+        }
+    }
+
+    if (out_q) {
+        out_q->clear();
+        out_q->reserve(sorted_idx.size());
+        for (const int32_t k : sorted_idx) {
+            if (probs[k] > 0.0f) {
+                out_q->push_back({ ids[k], win.adjust(ids[k], scores[k]), probs[k] });
+            }
+        }
+    }
+
+    return picked;
 }
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
@@ -391,7 +643,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.top_p, dp.min_p, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.top_k, dp.top_p, dp.min_p, dp.seed);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -1662,6 +1914,10 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
+    std::vector<float>        dflash2_probs;
+    std::vector<int32_t>      dflash2_sorted_idx;
+    std::vector<llama_token>  dflash2_cand_ids;
+    spec_penalty_window       dflash2_pen_win;
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
@@ -1707,17 +1963,17 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
         const bool sample = params.probabilistic && dp.result_q;
 
-        // greedy keeps temperature 1, sampling uses the target's
-        const float temp = sample ? dp.temp : 1.0f;
-
         if (sample && dflash2_seed[seq_id] != dp.seed) {
             dflash2_seed[seq_id] = dp.seed;
             // the default seed means random; mixed so it differs from the target's, as in spec_retune
             dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
         }
 
-        std::vector<float>   probs;
-        std::vector<int32_t> sorted_idx;
+        if (sample) {
+            dflash2_pen_win.init(dp);
+        } else {
+            dflash2_pen_win.enabled = false;
+        }
 
         int32_t predecessor = initial_predecessor;
         for (int32_t i = i_start; i < i_end; ++i) {
@@ -1725,98 +1981,24 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             const int32_t top_k = selector_top_k;
             const float * scores = row + top_k + (size_t) predecessor * top_k;
 
-            predecessor = (int32_t) std::distance(scores,
-                    std::max_element(scores, scores + top_k));
-            if (params.p_min > 0.0f || sample) {
-                // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
-                probs.resize(top_k);
-                float sum = 0.0f;
-                for (int32_t k = 0; k < top_k; ++k) {
-                    probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
-                    sum += probs[k];
-                }
-                if (1.0f / sum < params.p_min) {
-                    break;
-                }
-                for (int32_t k = 0; k < top_k; ++k) {
-                    probs[k] /= sum;
-                }
+            dflash2_cand_ids.resize(top_k);
+            for (int32_t k = 0; k < top_k; ++k) {
+                dflash2_cand_ids[k] = (llama_token) row[k];
             }
-            if (sample) {
-                if (dp.min_p > 0.0f) {
-                    const float p_cut = dp.min_p * probs[predecessor];
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        if (k != predecessor && probs[k] < p_cut) {
-                            probs[k] = 0.0f;
-                        }
-                    }
-                }
-                if (dp.top_p < 1.0f) {
-                    sorted_idx.resize(top_k);
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        sorted_idx[k] = k;
-                    }
-                    std::sort(sorted_idx.begin(), sorted_idx.end(), [&](int32_t a, int32_t b) {
-                        if (probs[a] != probs[b]) {
-                            return probs[a] > probs[b];
-                        }
-                        return row[a] < row[b];
-                    });
-                    float cum = 0.0f;
-                    bool cut = false;
-                    for (const int32_t k : sorted_idx) {
-                        if (cut) {
-                            probs[k] = 0.0f;
-                        } else {
-                            cum += probs[k];
-                            if (cum >= dp.top_p) {
-                                cut = true;
-                            }
-                        }
-                    }
-                }
-                if (dp.min_p > 0.0f || dp.top_p < 1.0f) {
-                    float kept_sum = 0.0f;
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        kept_sum += probs[k];
-                    }
-                    if (kept_sum > 0.0f) {
-                        const float inv = 1.0f / kept_sum;
-                        for (int32_t k = 0; k < top_k; ++k) {
-                            probs[k] *= inv;
-                        }
-                    }
-                }
 
-                // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
-                sorted_idx.resize(top_k);
-                for (int32_t k = 0; k < top_k; ++k) {
-                    sorted_idx[k] = k;
+            std::vector<llama_token_data> * out_q = sample ? &dp.result_q->emplace_back() : nullptr;
+            predecessor = spec_sample_candidates(
+                    dflash2_cand_ids.data(), scores, top_k, dflash2_pen_win, dp, params.p_min, sample,
+                    dflash2_rng[seq_id], dflash2_probs, dflash2_sorted_idx, out_q);
+            if (predecessor < 0) {
+                if (sample) {
+                    dp.result_q->pop_back();
                 }
-                std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
-
-                // a round-off overshoot keeps the argmax, which has q > 0
-                double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
-                for (const int32_t k : sorted_idx) {
-                    if (probs[k] <= 0.0f) {
-                        continue;
-                    }
-                    u -= probs[k];
-                    if (u < 0.0) {
-                        predecessor = k;
-                        break;
-                    }
-                }
-
-                auto & q = dp.result_q->emplace_back();
-                q.reserve(top_k);
-                for (int32_t k = 0; k < top_k; ++k) {
-                    if (probs[k] > 0.0f) {
-                        q.push_back({ (llama_token) row[k], scores[k], probs[k] });
-                    }
-                }
+                break;
             }
-            result.push_back((llama_token) row[predecessor]);
+            const llama_token tok = dflash2_cand_ids[predecessor];
+            result.push_back(tok);
+            dflash2_pen_win.push(tok);
         }
     }
 
@@ -2039,6 +2221,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // backend sampler chain per seq, attached to ctx_dft
     std::vector<llama_sampler *> backend_chains;
+    std::vector<std::mt19937>    mtp_rng;
+    std::vector<int64_t>         mtp_seed;
+    std::vector<float>           mtp_probs;
+    std::vector<int32_t>         mtp_sorted_idx;
+    std::vector<llama_token>     mtp_all_ids;
+    spec_penalty_window          mtp_pen_win;
+    bool                         logged_raw_fallback = false;
 
     int32_t n_embd = 0;
 
@@ -2143,6 +2332,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // offload draft sampling to the backend
         backend_chains.assign(n_seq, nullptr);
+        mtp_rng.resize(n_seq);
+        mtp_seed.assign(n_seq, -1);
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
@@ -2278,6 +2469,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        mtp_seed[seq_id] = -1;
         reset_defer_state(seq_id);
 
         const int32_t N = (int32_t) prompt.size();
@@ -2534,7 +2726,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.top_p, dp.min_p, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.top_k, dp.top_p, dp.min_p, dp.seed);
+                if (mtp_seed[seq_id] != dp.seed) {
+                    mtp_seed[seq_id] = dp.seed;
+                    mtp_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+                }
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -2621,33 +2817,88 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
+                auto & dp = dparams.at(seq_id);
                 auto * smpl = smpls[seq_id].get();
-
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                llama_token id = LLAMA_TOKEN_NULL;
                 const float * h_row = (capture_mtp_head && mtp_head_dev)
                     ? nullptr
                     : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                if (dp.result_q && spec_penalty_window::is_enabled(dp)) {
+                    const float * s_logits = llama_get_sampled_logits_ith(ctx_dft, i_last[seq_id]);
+                    const llama_token * s_ids = llama_get_sampled_candidates_ith(ctx_dft, i_last[seq_id]);
+                    const uint32_t s_n = s_logits ? llama_get_sampled_logits_count_ith(ctx_dft, i_last[seq_id]) : 0;
 
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    mtp_pen_win.init(dp);
+                    common_speculative_draft_params dp_mtp = dp;
+                    dp_mtp.top_k = dp.top_k > 0 ? std::min(dp.top_k, 10) : 10;
+
+                    if (s_logits && s_ids && s_n > 0) {
+                        auto & q = dp.result_q->emplace_back();
+                        const int32_t pick = spec_sample_candidates(
+                                s_ids, s_logits, (int32_t) s_n, mtp_pen_win, dp_mtp, params.p_min, true,
+                                mtp_rng[seq_id], mtp_probs, mtp_sorted_idx, &q);
+                        if (pick < 0) {
+                            dp.result_q->pop_back();
+                            drafting[seq_id] = false;
+                            n_drafting--;
+                            continue;
+                        }
+                        id = s_ids[pick];
+                    } else {
+                        if (!logged_raw_fallback) {
+                            logged_raw_fallback = true;
+                            SPC_WRN("MTP penalty draft fell back to raw vocab logits (s_logits=%p s_n=%u)\n",
+                                    (const void *) s_logits, s_n);
+                        }
+                        const float * raw = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
+                        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+                        if ((int32_t) mtp_all_ids.size() != n_vocab) {
+                            mtp_all_ids.resize((size_t) n_vocab);
+                            std::iota(mtp_all_ids.begin(), mtp_all_ids.end(), 0);
+                        }
+                        auto & q = dp.result_q->emplace_back();
+                        const int32_t pick = spec_sample_candidates(
+                                mtp_all_ids.data(), raw, n_vocab, mtp_pen_win, dp_mtp, params.p_min, true,
+                                mtp_rng[seq_id], mtp_probs, mtp_sorted_idx, &q);
+                        if (pick < 0) {
+                            dp.result_q->pop_back();
+                            drafting[seq_id] = false;
+                            n_drafting--;
+                            continue;
+                        }
+                        id = mtp_all_ids[pick];
+                    }
+                    dp.result->push_back(id);
+                } else {
+                    const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
+
+                    // add drafted token for each sequence
+                    id = dp.result_q ? id_sampled : cur_p->data[0].id;
+
+                    // only collect very high-confidence draft tokens
+                    if (cur_p->data[0].p < params.p_min) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+
+                        continue;
+                    }
+
+                    common_sampler_accept(smpl, id, true);
+
+                    dp.result->push_back(id);
+
+                    if (dp.result_q) {
+                        dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                    }
                 }
-
-                // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
-
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
-                    drafting[seq_id] = false;
-                    n_drafting--;
-
-                    continue;
-                }
-
-                common_sampler_accept(smpl, id, true);
 
                 if (capture_mtp_head) {
                     if (mtp_head_dev) {
@@ -2659,14 +2910,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     last_t1_ready[seq_id] = true;
                 }
 
-                auto & dp = dparams.at(seq_id);
                 auto & result = *dp.result;
-
-                result.push_back(id);
-
-                if (dp.result_q) {
-                    dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
-                }
 
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
@@ -2838,6 +3082,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         reset_eval_state(seq_id);
         std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+        mtp_seed[seq_id] = -1;
     }
 
     bool enable_t1_hidden_dev(llama_context * ctx_consumer) {

@@ -2008,9 +2008,15 @@ llama_model_qwen4exp::graph_loop::graph_loop(const llm_graph_params & params) : 
     }
     ggml_tensor * anchor = res_hc;
 
-    // pass 0 on the physical slots (A/B test: emit taps on pass 0)
+    static const bool loop_final_taps = [] {
+        const char * val = std::getenv("LLAMA_QWEN4_LOOP_FINAL_TAPS");
+        return val && val[0] == '1' && val[1] == '\0';
+    }();
+    const bool use_final_taps = loop_final_taps && !params.skip_loop_pp && m.loop_passes > 1;
+
+    // pass 0 on the physical slots (emit taps here unless LLAMA_QWEN4_LOOP_FINAL_TAPS=1)
     for (int il = start; il < end; ++il) {
-        res_hc = block(res_hc, il, il);
+        res_hc = block(res_hc, il, use_final_taps ? -1 : il);
     }
 
     if (!params.skip_loop_pp) {
@@ -2035,6 +2041,7 @@ llama_model_qwen4exp::graph_loop::graph_loop(const llm_graph_params & params) : 
             cb(x, "loop_entry", p);
 
             const int base = n_phys + (p - 1)*width;
+            const bool emit_loop_taps = use_final_taps && p == (int) m.loop_passes - 1;
             for (int ip = start; ip < end; ++ip) {
                 for (const auto & mx : m.loop_mixers) {
                     if (mx.il != ip) {
@@ -2049,7 +2056,7 @@ llama_model_qwen4exp::graph_loop::graph_loop(const llm_graph_params & params) : 
                             ggml_mul(ctx0, d, qwen4exp_loop_pass(ctx0, mx.gamma, p)));
                     cb(x, "loop_mix", ip);
                 }
-                x = block(x, base + (ip - start), -1);
+                x = block(x, base + (ip - start), emit_loop_taps ? ip : -1);
             }
             s_prev = x;
         }
