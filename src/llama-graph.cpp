@@ -3032,7 +3032,7 @@ ggml_tensor * llm_graph_context::build_inp_embd_state(llm_graph_input_embd_h * i
         ggml_tensor * src = h_nextn_src;
         static const bool narrow = [] {
             const char * value = std::getenv("LLAMA_DFLASH_STATE_PREFIX");
-            return value && std::strcmp(value, "1") == 0;
+            return value == nullptr || std::strcmp(value, "1") == 0;
         }();
         const auto & ids = ubatch.data->embd_state_row;
         const int64_t limit = n_tokens;

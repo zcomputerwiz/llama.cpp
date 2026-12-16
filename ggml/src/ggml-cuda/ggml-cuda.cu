@@ -222,7 +222,7 @@ static bool ggml_cuda_meta_parallel_capture_enabled() {
     if (value >= 0) {
         return value != 0;
     }
-    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_META_PARALLEL_CAPTURE");
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_META_PARALLEL_CAPTURE", 1) != 0;
     return enabled;
 }
 
@@ -4574,7 +4574,7 @@ static bool ggml_backend_cuda_comm_graph_compute(
         ggml_cuda_set_device(root_device);
         cudaGraph_t graph = nullptr;
         ggml_cuda_shared_branch branches[2];
-        static const bool overlap = ggml_cuda_env_int("GGML_CUDA_META_SHARED_BRANCH", 0) != 0;
+        static const bool overlap = ggml_cuda_env_int("GGML_CUDA_META_SHARED_BRANCH", 1) != 0;
         const bool fork_shared = overlap && warmup_default &&
             cuda_ctxs[0]->curr_stream_no == 0 && cuda_ctxs[1]->curr_stream_no == 0;
         cudaError_t status = cudaStreamBeginCapture(streams[0], cudaStreamCaptureModeRelaxed);

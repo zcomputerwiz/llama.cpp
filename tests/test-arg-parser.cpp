@@ -269,6 +269,8 @@ static void test(void) {
             "GGML_CUDA_EXPERT_TRACE",
             "LLAMA_META_MTP_CACHE_MIB",
             "LLAMA_QWEN4_QSA_ROWS",
+            "LLAMA_QWEN4_LOOP_FINAL_TAPS",
+            "GGML_CUDA_AR_GRAPH_PEER_READ_BYTES",
         };
         std::vector<std::pair<std::string, std::string>> saved;
         for (const char * key : keys) {
@@ -304,6 +306,8 @@ static void test(void) {
             "--cuda-expert-trace", "routes.bin",
             "--meta-mtp-cache-mib", "3072",
             "--qwen4-qsa-rows", "prefill",
+            "--qwen4-loop-final-taps",
+            "--cuda-ar-peer-read-bytes", "32768",
         };
         common_params enabled;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), enabled, LLAMA_EXAMPLE_SERVER));
@@ -327,6 +331,8 @@ static void test(void) {
         assert(common_get_env("GGML_CUDA_EXPERT_TRACE") == "routes.bin");
         assert(common_get_env("LLAMA_META_MTP_CACHE_MIB") == "3072");
         assert(common_get_env("LLAMA_QWEN4_QSA_ROWS") == "prefill");
+        assert(common_get_env("LLAMA_QWEN4_LOOP_FINAL_TAPS") == "1");
+        assert(common_get_env("GGML_CUDA_AR_GRAPH_PEER_READ_BYTES") == "32768");
 
         argv = {
             "binary_name", "-m", "model.gguf",
@@ -349,6 +355,8 @@ static void test(void) {
             "--cuda-expert-trace", "",
             "--meta-mtp-cache-mib", "0",
             "--qwen4-qsa-rows", "off",
+            "--no-qwen4-loop-final-taps",
+            "--cuda-ar-peer-read-bytes", "0",
         };
         common_params reset;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), reset, LLAMA_EXAMPLE_SERVER));
@@ -371,6 +379,8 @@ static void test(void) {
         assert(std::getenv("GGML_CUDA_EXPERT_TRACE") == nullptr);
         assert(common_get_env("LLAMA_META_MTP_CACHE_MIB") == "0");
         assert(std::getenv("LLAMA_QWEN4_QSA_ROWS") == nullptr);
+        assert(common_get_env("LLAMA_QWEN4_LOOP_FINAL_TAPS") == "0");
+        assert(common_get_env("GGML_CUDA_AR_GRAPH_PEER_READ_BYTES") == "0");
 
         for (const auto & entry : saved) {
             common_set_env(entry.first, entry.second);

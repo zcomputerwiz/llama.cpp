@@ -4771,7 +4771,7 @@ private:
 
         static const bool dmtp_device_state_early = [] {
             const char * value = std::getenv("LLAMA_DMTP_DEVICE_STATE_EARLY");
-            return value && value[0] == '1' && value[1] == '\0';
+            return value == nullptr || (value[0] == '1' && value[1] == '\0');
         }();
         const bool queue_device_state = dmtp_device_state_early && slots.size() == 1 &&
             slots.front().state == SLOT_STATE_GENERATING && !slots.front().spec_draft.empty();

@@ -3052,6 +3052,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LOOP_PREFILL_TAIL").set_examples({ LLAMA_EXAMPLE_SERVER }));
     add_opt(common_arg(
+        {"--qwen4-loop-final-taps"}, {"--no-qwen4-loop-final-taps"},
+        "Qwen4 loop: tap DFlash/layer hidden inputs from the final loop pass instead of pass 0",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_QWEN4_LOOP_FINAL_TAPS"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--op-offload"},
         {"--no-op-offload"},
         string_format("whether to offload host tensor operations to device (default: %s)", params.no_op_offload ? "false" : "true"),
@@ -3090,6 +3095,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_AR_GRAPH_PINGPONG"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--cuda-ar-peer-read-bytes"}, "N",
+        "max byte size for direct peer reads in captured CUDA reductions (0 = use copy engine)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--cuda-ar-peer-read-bytes must be non-negative");
+            }
+            params.startup_env["GGML_CUDA_AR_GRAPH_PEER_READ_BYTES"] = std::to_string(value);
+        }
+    ).set_startup());
+    add_opt(common_arg(
         {"--cuda-ar-bf16"}, {"--no-cuda-ar-bf16"},
         "allow BF16 CUDA reduction transfers",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_AR_BF16_THRESHOLD"] = value ? "1" : "0"; }
@@ -3106,7 +3121,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_startup());
     add_opt(common_arg(
         {"--cuda-meta-shared-branch"}, {"--no-cuda-meta-shared-branch"},
-        "fork Q8_0 shared expert projections onto a second CUDA stream during unified graph capture",
+        "fork Q8_0 shared expert projections onto a second CUDA stream during unified graph capture (enabled by default on Windows GA10x)",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_SHARED_BRANCH"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
@@ -3252,12 +3267,12 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_startup());
     add_opt(common_arg(
         {"--dmtp-device-state-early"}, {"--no-dmtp-device-state-early"},
-        "queue single-slot DMTP device state early",
+        "queue single-slot DMTP device state early (enabled by default)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_DMTP_DEVICE_STATE_EARLY"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
         {"--dflash-state-prefix"}, {"--no-dflash-state-prefix"},
-        "limit single-sequence DFlash state transfers to the active prefix",
+        "limit single-sequence DFlash state transfers to the active prefix (enabled by default)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_STATE_PREFIX"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
@@ -3377,7 +3392,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cuda-meta-parallel-capture"},
         {"--no-cuda-meta-parallel-capture"},
-        "prepare multi-GPU CUDA unified graphs across ranks in parallel",
+        "prepare multi-GPU CUDA unified graphs across ranks in parallel (enabled by default)",
         [](common_params & params, bool value) {
             params.cuda_meta_parallel_capture = value;
         }
