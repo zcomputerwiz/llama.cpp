@@ -212,9 +212,10 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
-    // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+    // (optional) serialize/restore/reset per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+    virtual void reset_state(llama_seq_id /*seq_id*/) {}
 
     virtual bool manages_draft_kv() const { return false; }
     virtual void flush(llama_seq_id /*seq_id*/) {}
@@ -981,6 +982,16 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         pending_g_last[seq_id].resize(n_embd_dec);
         std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
     }
+
+    void reset_state(llama_seq_id seq_id) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        pending_pos_last[seq_id] = -1;
+        std::fill(pending_g_last[seq_id].begin(), pending_g_last[seq_id].end(), 0.0f);
+        verify_pos_first[seq_id] = -1;
+        verify_g_rows[seq_id]    = 0;
+    }
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
@@ -1664,6 +1675,12 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
+    void reset_state(llama_seq_id seq_id) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            dflash2_seed[seq_id] = -1;
+        }
+    }
+
     void walk_lattice(
             llama_seq_id seq_id,
             const float * lattice,
@@ -1937,6 +1954,14 @@ public:
                 result.clear();
             }
         }
+    }
+
+    void reset_state(llama_seq_id seq_id) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        const size_t seq_offset = (size_t) seq_id * lilicorr_rows;
+        std::fill(lilicorr_pos.begin() + seq_offset, lilicorr_pos.begin() + seq_offset + lilicorr_rows, -1);
     }
 };
 
@@ -2711,17 +2736,45 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    void reset_eval_state(llama_seq_id seq_id) {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        reset_defer_state(seq_id);
+        i_last[seq_id]        = -1;
+        i_batch_beg[seq_id]   = -1;
+        i_batch_end[seq_id]   = -1;
+        verify_h_rows[seq_id] = 0;
+        verify_row0[seq_id]   = -1;
+        if (capture_mtp_head) {
+            last_t1_ready[seq_id] = false;
+            last_t1_row[seq_id]   = -1;
+        }
+        if (chain_heads) {
+            chain_h[seq_id].clear();
+        }
+    }
+
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
 
-        reset_defer_state(seq_id);
+        reset_eval_state(seq_id);
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         if (data.size() != row_bytes) {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+    }
+
+    void reset_state(llama_seq_id seq_id) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        reset_eval_state(seq_id);
+        std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
     }
 
     bool enable_t1_hidden_dev(llama_context * ctx_consumer) {
@@ -2853,6 +2906,11 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
 
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         mtp->set_state(seq_id, data);
+    }
+
+    void reset_state(llama_seq_id seq_id) override {
+        mtp->reset_state(seq_id);
+        common_speculative_impl_draft_dflash2::reset_state(seq_id);
     }
 
     // ctx_dft uses temporary block K/V trimmed by caller; ctx_mtp manages its own deferred KV via mtp->flush()
@@ -4278,6 +4336,16 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
+    }
+}
+
+void common_speculative_reset_state(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->reset_state(seq_id);
     }
 }
 

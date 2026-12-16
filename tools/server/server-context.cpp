@@ -404,6 +404,7 @@ struct server_slot {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
+        common_speculative_reset_state(spec, id);
 
         prompt.clear();
     }
@@ -3027,6 +3028,7 @@ private:
         if (ctx_mtp != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_mtp), slot.id, -1, -1);
         }
+        common_speculative_reset_state(spec.get(), slot.id);
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
         if (!ifs || file_size < offset || !ifs.seekg(offset)) {
@@ -4127,6 +4129,7 @@ private:
                             return;
                         }
 
+                        bool restored_ckpt = false;
                         if (!slot.can_split()) {
                             if (slot.task->n_tokens() > n_ubatch) {
                                 send_error(slot,
@@ -4331,6 +4334,7 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        restored_ckpt = true;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
@@ -4364,6 +4368,10 @@ private:
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
                             n_past--;
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
+                        }
+
+                        if (!restored_ckpt && (n_past == 0 || n_past < slot.prompt.n_tokens())) {
+                            common_speculative_reset_state(spec.get(), slot.id);
                         }
 
                         slot.stats.n_prompt_cached    = n_past;

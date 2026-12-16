@@ -99,9 +99,10 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
-// (optional) get/set internal state
+// (optional) get/set/reset internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+void common_speculative_reset_state(common_speculative * spec, llama_seq_id seq_id);
 
 // returns true if the active drafter keeps its own KV cache coherent across draft/verify rounds
 bool common_speculative_manages_draft_kv(const common_speculative * spec);

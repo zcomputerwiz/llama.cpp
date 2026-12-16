@@ -2615,9 +2615,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
     embd_seq.clear();
     embd_span.clear();
 
-    // A new sequence must not inherit the previous prompt's Meta MTP graph slots.
-    if (gf_cache_meta_mtp && n_tokens_all > 0 && balloc->get_batch().pos[0] == 0) {
-        gf_cache_reset();
+    // A new or cleared sequence must not inherit the previous prompt's Meta MTP graph slots.
+    if (gf_cache_meta_mtp && !gf_cache.empty() && n_tokens_all > 0) {
+        const auto & batch = balloc->get_batch();
+        const llama_seq_id seq_id = batch.seq_id[0][0];
+        if (batch.pos[0] == 0 || memory->seq_pos_max(seq_id) < 0) {
+            gf_cache_reset();
+        }
     }
 
     if (t_compute_start_us == 0) {
@@ -2647,6 +2651,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
         for (uint32_t seq_id = 0; legacy && seq_id < n_seq_max && allow_loop_pp_skip; ++seq_id) {
             allow_loop_pp_skip = memory->seq_pos_max(seq_id) < 0;
         }
+    }
+    if (loop_pp_pending_tokens > 0 && n_tokens_all > 0 && memory->seq_pos_max(balloc->get_batch().seq_id[0][0]) < 0) {
+        loop_pp_pending_tokens = 0;
     }
     if (!allow_loop_pp_skip) {
         finish_loop_pp_state();
