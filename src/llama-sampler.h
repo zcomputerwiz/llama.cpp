@@ -42,13 +42,18 @@ struct llama_sampler_chain {
 
     llama_sampler_vocab_split vocab_split;
     struct ggml_tensor * inp_shard_off = nullptr;
+    std::vector<llama_token> inp_tokens;
 };
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 bool llama_sampler_backend_can_cache_graph(const llama_sampler * sampler);
 ggml_tensor * llama_sampler_backend_get_shard_input(llama_sampler * sampler);
-void llama_sampler_backend_set_graph_input(llama_sampler * sampler, ggml_tensor * shard_input);
+void llama_sampler_backend_set_graph_input(
+        llama_sampler * sampler,
+        ggml_tensor * shard_input,
+        const llama_token * tokens = nullptr,
+        int32_t n_tokens = 0);
 bool llama_sampler_chain_supports_vocab_split(
         const llama_sampler * smpl,
         const llama_sampler_vocab_split & split);

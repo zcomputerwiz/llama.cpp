@@ -751,6 +751,13 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
 
+    // open-addressed hash table over draft_q[i] so residual lookup stays O(|cur_p| + |q|)
+    struct q_slot {
+        llama_token id;
+        float       p;
+    };
+    std::vector<q_slot> q_table;
+
     size_t i = 0;
     for (; i < draft.size(); i++) {
         // leaves the target distribution in the candidate array
@@ -773,9 +780,21 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
         // masking drops probability mass, so rescale what is left or the residual is over-weighted
         float p_sum = 0.0f;
+        float p_x_raw = 0.0f;
         if (masked) {
             for (size_t k = 0; k < cur_p->size; ++k) {
-                p_sum += p_raw(k);
+                const float pk = p_raw(k);
+                p_sum += pk;
+                if (cur_p->data[k].id == draft[i]) {
+                    p_x_raw = pk;
+                }
+            }
+        } else {
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                if (cur_p->data[k].id == draft[i]) {
+                    p_x_raw = cur_p->data[k].p;
+                    break;
+                }
             }
         }
 
@@ -787,14 +806,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
         // q_x is never 0 for a token the draft produced, but guard the divide
         const float q_x = prob_of(q.data(), q.size(), draft[i]);
-
-        float p_x = 0.0f;
-        for (size_t k = 0; k < cur_p->size; ++k) {
-            if (cur_p->data[k].id == draft[i]) {
-                p_x = p_of(k);
-                break;
-            }
-        }
+        const float p_x = p_x_raw * p_norm;
 
         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
             common_sampler_accept(gsmpl, draft[i], true);
@@ -802,11 +814,42 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
             continue;
         }
 
+        // rejected: build O(1) probe table over q so residual stays linear in cur_p->size
+        size_t cap = 16;
+        while (cap < q.size() * 2) {
+            cap <<= 1;
+        }
+        q_table.assign(cap, { LLAMA_TOKEN_NULL, 0.0f });
+        const size_t mask_cap = cap - 1;
+        for (const auto & e : q) {
+            if (e.id == LLAMA_TOKEN_NULL) {
+                continue;
+            }
+            size_t slot = ((uint32_t) e.id * 2654435761u) & mask_cap;
+            while (q_table[slot].id != LLAMA_TOKEN_NULL && q_table[slot].id != e.id) {
+                slot = (slot + 1) & mask_cap;
+            }
+            if (q_table[slot].id == LLAMA_TOKEN_NULL) {
+                q_table[slot] = { e.id, e.p };
+            }
+        }
+
+        auto q_lookup = [&](llama_token tid) -> float {
+            size_t slot = ((uint32_t) tid * 2654435761u) & mask_cap;
+            while (q_table[slot].id != LLAMA_TOKEN_NULL) {
+                if (q_table[slot].id == tid) {
+                    return q_table[slot].p;
+                }
+                slot = (slot + 1) & mask_cap;
+            }
+            return 0.0f;
+        };
+
         // rejected: tokens outside q's support keep all of p
         residual.clear();
         float sum = 0.0f;
         for (size_t k = 0; k < cur_p->size; ++k) {
-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+            const float r = p_of(k) - q_lookup(cur_p->data[k].id);
             if (r > 0.0f) {
                 residual.push_back({ cur_p->data[k].id, 0.0f, r });
                 sum += r;

@@ -1586,20 +1586,24 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
 void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
     // set the inputs only for the active samplers in the current ubatch
-    std::unordered_set<llama_seq_id> active_samplers;
+    std::map<llama_seq_id, std::vector<llama_token>> active_samplers;
     for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
         if (ubatch->output[i]) {
             llama_seq_id seq_id = ubatch->seq_id[i][0];
-            active_samplers.insert(seq_id);
+            auto & toks = active_samplers[seq_id];
+            if (ubatch->token) {
+                toks.push_back(ubatch->token[i]);
+            }
         }
     }
 
-    for (auto seq_id : active_samplers) {
+    for (const auto & [seq_id, toks] : active_samplers) {
         if (samplers.find(seq_id) == samplers.end()) {
             continue;
         }
 
-        llama_sampler_backend_set_graph_input(samplers.at(seq_id), shard_inputs.at(seq_id));
+        llama_sampler_backend_set_graph_input(
+                samplers.at(seq_id), shard_inputs.at(seq_id), toks.data(), (int32_t) toks.size());
     }
 }
 

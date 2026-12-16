@@ -3973,6 +3973,8 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .top_p    = */ slot.task->params.sampling.top_p,
+                            /* .min_p    = */ slot.task->params.sampling.min_p,
                         };
 
                         drafting.push_back(&slot);
@@ -4767,7 +4769,7 @@ private:
             return value && value[0] == '1' && value[1] == '\0';
         }();
         const bool queue_device_state = dmtp_device_state_early && slots.size() == 1 &&
-            slots.front().state == SLOT_STATE_GENERATING && !slots.front().spec_draft.empty() && !slots.front().use_spec_rejection();
+            slots.front().state == SLOT_STATE_GENERATING && !slots.front().spec_draft.empty();
         std::optional<bool> device_state;
         int ret = 0;
         // yield to the queue, so we can still handle metrics tasks while decoding

@@ -30,14 +30,16 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
-// Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
-// both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
+// Rebuild seq_id's draft sampler at the target's temperature and truncation thresholds: rejection
+// weighs q against p, so aligned filtering avoids guaranteed-reject tail draws.
 static void spec_retune(
         std::vector<common_sampler_ptr> & smpls,
         std::vector<common_params_sampling> & cfg,
         const llama_model * model,
         llama_seq_id seq_id,
         float temp,
+        float top_p,
+        float min_p,
         uint32_t seed) {
     if (cfg.size() != smpls.size()) {
         const size_t n_old = cfg.size();
@@ -51,20 +53,31 @@ static void spec_retune(
 
     auto & cur = cfg[seq_id];
 
-    if (cur.temp == temp && cur.seed == seed) {
+    if (cur.temp == temp && cur.top_p == top_p && cur.min_p == min_p && cur.seed == seed) {
         return;
     }
 
-    cur.temp = temp;
-    cur.seed = seed;
+    cur.temp  = temp;
+    cur.top_p = top_p;
+    cur.min_p = min_p;
+    cur.seed  = seed;
 
     common_params_sampling sparams;
     sparams.no_perf  = false;
     sparams.top_k    = 10;
+    sparams.top_p    = cur.top_p;
+    sparams.min_p    = cur.min_p;
     sparams.temp     = cur.temp;
     // must be explicit, the default reseeds at random; mixed so it differs from the target's
     sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
-    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+    if (cur.top_p < 1.0f) {
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_P);
+    }
+    if (cur.min_p > 0.0f) {
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_MIN_P);
+    }
+    sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TEMPERATURE);
 
     smpls[seq_id].reset(common_sampler_init(model, sparams));
 }
@@ -378,7 +391,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.top_p, dp.min_p, dp.seed);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -1730,6 +1743,51 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
                 }
             }
             if (sample) {
+                if (dp.min_p > 0.0f) {
+                    const float p_cut = dp.min_p * probs[predecessor];
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        if (k != predecessor && probs[k] < p_cut) {
+                            probs[k] = 0.0f;
+                        }
+                    }
+                }
+                if (dp.top_p < 1.0f) {
+                    sorted_idx.resize(top_k);
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        sorted_idx[k] = k;
+                    }
+                    std::sort(sorted_idx.begin(), sorted_idx.end(), [&](int32_t a, int32_t b) {
+                        if (probs[a] != probs[b]) {
+                            return probs[a] > probs[b];
+                        }
+                        return row[a] < row[b];
+                    });
+                    float cum = 0.0f;
+                    bool cut = false;
+                    for (const int32_t k : sorted_idx) {
+                        if (cut) {
+                            probs[k] = 0.0f;
+                        } else {
+                            cum += probs[k];
+                            if (cum >= dp.top_p) {
+                                cut = true;
+                            }
+                        }
+                    }
+                }
+                if (dp.min_p > 0.0f || dp.top_p < 1.0f) {
+                    float kept_sum = 0.0f;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        kept_sum += probs[k];
+                    }
+                    if (kept_sum > 0.0f) {
+                        const float inv = 1.0f / kept_sum;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[k] *= inv;
+                        }
+                    }
+                }
+
                 // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
                 sorted_idx.resize(top_k);
                 for (int32_t k = 0; k < top_k; ++k) {
@@ -1740,6 +1798,9 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
                 // a round-off overshoot keeps the argmax, which has q > 0
                 double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
                 for (const int32_t k : sorted_idx) {
+                    if (probs[k] <= 0.0f) {
+                        continue;
+                    }
                     u -= probs[k];
                     if (u < 0.0) {
                         predecessor = k;
@@ -1750,7 +1811,9 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
                 auto & q = dp.result_q->emplace_back();
                 q.reserve(top_k);
                 for (int32_t k = 0; k < top_k; ++k) {
-                    q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                    if (probs[k] > 0.0f) {
+                        q.push_back({ (llama_token) row[k], scores[k], probs[k] });
+                    }
                 }
             }
             result.push_back((llama_token) row[predecessor]);
@@ -2471,7 +2534,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.top_p, dp.min_p, dp.seed);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
