@@ -302,6 +302,7 @@ struct common_params_sampling {
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
+    bool                      reasoning_loop_break = false;    // detect and break reasoning loops inside thinking blocks
 
     bool backend_sampling = false;
 

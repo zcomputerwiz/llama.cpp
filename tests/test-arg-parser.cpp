@@ -382,6 +382,14 @@ static void test(void) {
         assert(common_get_env("LLAMA_QWEN4_LOOP_FINAL_TAPS") == "0");
         assert(common_get_env("GGML_CUDA_AR_GRAPH_PEER_READ_BYTES") == "0");
 
+        common_params loop_break_p;
+        argv = {"binary_name", "-m", "model.gguf", "--reasoning-loop-break"};
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), loop_break_p, LLAMA_EXAMPLE_SERVER));
+        assert(loop_break_p.sampling.reasoning_loop_break == true);
+        argv.push_back("--no-reasoning-loop-break");
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), loop_break_p, LLAMA_EXAMPLE_SERVER));
+        assert(loop_break_p.sampling.reasoning_loop_break == false);
+
         for (const auto & entry : saved) {
             common_set_env(entry.first, entry.second);
         }

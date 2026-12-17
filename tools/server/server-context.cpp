@@ -29,14 +29,17 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cinttypes>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <memory>
 #include <filesystem>
 #include <random>
+#include <unordered_map>
 #include <utility>
 #include <fstream>
 
@@ -150,6 +153,284 @@ enum slot_state {
     SLOT_STATE_PROCESSING_PROMPT,
     SLOT_STATE_DONE_PROMPT,
     SLOT_STATE_GENERATING,
+};
+
+// Online detector for reasoning loops (verbatim cycles and sustained backtrack thrashing) inside thinking blocks.
+struct server_reasoning_loop_detector {
+    static constexpr int32_t k_ngram                 = 12;
+    static constexpr int32_t k_window                = 1024;
+    static constexpr int32_t k_min_lag               = 32;
+    static constexpr int32_t k_min_think_toks        = 4096;
+    static constexpr int32_t k_stride                = 256;
+    static constexpr double  k_threshold             = 0.75;
+    static constexpr int32_t k_consec_needed         = 2;
+    static constexpr int32_t k_thrash_buckets        = 64; // 64 * 256 = 16384 think tokens
+    static constexpr int32_t k_min_thrash_toks       = 24576;
+    static constexpr int32_t k_thrash_hmm_threshold  = 145;
+    static constexpr int32_t k_thrash_open_threshold = 70;
+    static constexpr int32_t k_thrash_open_min_hmm   = 110;
+    static constexpr int32_t k_thrash_consec_needed  = 2;
+
+    bool enabled  = false;
+    bool in_think = false;
+    bool tripped  = false;
+
+    llama_tokens              start_seq;
+    std::vector<llama_tokens> end_seqs;
+    llama_tokens              break_tokens;
+
+    llama_tokens                        think_tokens;
+    std::unordered_map<uint64_t, int32_t> seen12;
+    std::array<uint8_t, k_window>       win{};
+    int32_t win_pos     = 0;
+    int32_t win_sum     = 0;
+    int32_t consec_hits = 0;
+    double  last_hr     = 0.0;
+
+    std::array<uint16_t, k_thrash_buckets> thrash_hmm{};
+    std::array<uint16_t, k_thrash_buckets> thrash_open{};
+    std::string  text_tail;
+    int32_t      thrash_consec = 0;
+    int32_t      last_hmm16    = 0;
+    int32_t      last_open16   = 0;
+    const char * trip_reason   = "none";
+
+    static bool is_ascii_alpha(unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    static uint64_t hash12(const llama_token * p) {
+        uint64_t h = 0x9e3779b97f4a7c15ULL;
+        for (int i = 0; i < k_ngram; ++i) {
+            uint64_t k = (uint32_t) p[i];
+            k = (k ^ (k >> 16)) * 0x45d9f3bULL;
+            h ^= k + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+    }
+
+    static bool has_suffix(const llama_tokens & hist, const llama_tokens & pat) {
+        if (pat.empty() || hist.size() < pat.size()) {
+            return false;
+        }
+        const size_t off = hist.size() - pat.size();
+        for (size_t i = 0; i < pat.size(); ++i) {
+            if (hist[off + i] != pat[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void clear_think_state() {
+        think_tokens.clear();
+        seen12.clear();
+        win.fill(0);
+        win_pos       = 0;
+        win_sum       = 0;
+        consec_hits   = 0;
+        last_hr       = 0.0;
+        thrash_hmm.fill(0);
+        thrash_open.fill(0);
+        text_tail.clear();
+        thrash_consec = 0;
+        last_hmm16    = 0;
+        last_open16   = 0;
+        trip_reason   = "none";
+    }
+
+    void reset_all() {
+        enabled  = false;
+        in_think = false;
+        tripped  = false;
+        start_seq.clear();
+        end_seqs.clear();
+        break_tokens.clear();
+        clear_think_state();
+    }
+
+    void init(const llama_vocab * vocab, const common_params_sampling & sparams, const llama_tokens & prompt_tokens) {
+        reset_all();
+        if (!sparams.reasoning_loop_break || vocab == nullptr) {
+            return;
+        }
+
+        start_seq = !sparams.reasoning_budget_start.empty()
+            ? sparams.reasoning_budget_start
+            : common_tokenize(vocab, "<think>", false, true);
+        if (!sparams.reasoning_budget_end.empty()) {
+            end_seqs = sparams.reasoning_budget_end;
+        } else {
+            auto def_end = common_tokenize(vocab, "</think>", false, true);
+            if (!def_end.empty()) {
+                end_seqs.push_back(std::move(def_end));
+            }
+        }
+        if (start_seq.empty() || end_seqs.empty()) {
+            return;
+        }
+
+        const std::string & msg = !sparams.reasoning_budget_message.empty()
+            ? sparams.reasoning_budget_message
+            : "\n\nWait - I am repeating myself in a reasoning loop. Let me exit thinking now and provide the final answer directly.\n";
+        break_tokens = common_tokenize(vocab, msg, false, true);
+        break_tokens.insert(break_tokens.end(), end_seqs.front().begin(), end_seqs.front().end());
+        auto nl = common_tokenize(vocab, "\n", false, true);
+        break_tokens.insert(break_tokens.end(), nl.begin(), nl.end());
+
+        // Scan prompt tokens so prompts ending inside <think> start active from generated token 0.
+        llama_tokens scan;
+        scan.reserve(prompt_tokens.size());
+        for (llama_token tok : prompt_tokens) {
+            if (tok == LLAMA_TOKEN_NULL) {
+                continue;
+            }
+            scan.push_back(tok);
+            if (!in_think) {
+                if (has_suffix(scan, start_seq)) {
+                    in_think = true;
+                }
+            } else {
+                for (const auto & es : end_seqs) {
+                    if (has_suffix(scan, es)) {
+                        in_think = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        enabled = true;
+    }
+
+    void scan_thrash_markers(const std::string & piece, int32_t tok_idx) {
+        if (piece.empty()) {
+            return;
+        }
+        static constexpr const char * k_markers[] = { "Hmm", "Wait", "Hold on", "Actually", "But wait" };
+        const size_t old_len = text_tail.size();
+        text_tail.append(piece);
+        const int32_t bucket = (tok_idx / k_stride) % k_thrash_buckets;
+
+        for (size_t pos = old_len; pos < text_tail.size(); ++pos) {
+            if (is_ascii_alpha((unsigned char) text_tail[pos])) {
+                continue;
+            }
+            for (const char * marker : k_markers) {
+                const size_t mlen = std::strlen(marker);
+                if (pos < mlen) {
+                    continue;
+                }
+                const size_t start = pos - mlen;
+                if (std::memcmp(text_tail.data() + start, marker, mlen) != 0) {
+                    continue;
+                }
+                const bool word_start = (start == 0) || !is_ascii_alpha((unsigned char) text_tail[start - 1]);
+                if (!word_start) {
+                    continue;
+                }
+                ++thrash_hmm[bucket];
+                const bool para_start = (start == 0 && tok_idx < 16) ||
+                        (start >= 2 && text_tail[start - 2] == '\n' && text_tail[start - 1] == '\n');
+                if (para_start) {
+                    ++thrash_open[bucket];
+                }
+                break;
+            }
+        }
+
+        if (text_tail.size() > 16) {
+            text_tail.erase(0, text_tail.size() - 16);
+        }
+    }
+
+    bool on_token(llama_token tok, const std::string & piece) {
+        if (!enabled || tok == LLAMA_TOKEN_NULL) {
+            return false;
+        }
+        think_tokens.push_back(tok);
+        if (!in_think) {
+            if (has_suffix(think_tokens, start_seq)) {
+                in_think = true;
+                tripped  = false;
+                clear_think_state();
+            }
+            return false;
+        }
+        for (const auto & es : end_seqs) {
+            if (has_suffix(think_tokens, es)) {
+                in_think = false;
+                clear_think_state();
+                return false;
+            }
+        }
+        if (tripped) {
+            return false;
+        }
+
+        const int32_t idx = (int32_t) think_tokens.size() - 1;
+        scan_thrash_markers(piece, idx);
+
+        uint8_t hit = 0;
+        if ((int32_t) think_tokens.size() >= k_ngram) {
+            const uint64_t h = hash12(&think_tokens[idx - (k_ngram - 1)]);
+            auto it = seen12.find(h);
+            if (it != seen12.end()) {
+                const int32_t prev = it->second;
+                const int32_t lag  = idx - prev;
+                if (lag >= k_min_lag &&
+                        std::memcmp(&think_tokens[prev - (k_ngram - 1)], &think_tokens[idx - (k_ngram - 1)], (size_t) k_ngram * sizeof(llama_token)) == 0) {
+                    hit = 1;
+                }
+                if (lag >= k_min_lag) {
+                    it->second = idx;
+                }
+            } else {
+                seen12.emplace(h, idx);
+            }
+        }
+
+        win_sum -= win[win_pos];
+        win[win_pos] = hit;
+        win_sum += hit;
+        win_pos = (win_pos + 1) & (k_window - 1);
+
+        if ((think_tokens.size() & (k_stride - 1)) == 0) {
+            if ((int32_t) think_tokens.size() >= k_min_think_toks) {
+                last_hr     = (double) win_sum / (double) k_window;
+                consec_hits = last_hr >= k_threshold ? (consec_hits + 1) : 0;
+                if (consec_hits >= k_consec_needed) {
+                    tripped     = true;
+                    trip_reason = "verbatim-cycle";
+                    return true;
+                }
+            }
+
+            if ((int32_t) think_tokens.size() >= k_min_thrash_toks) {
+                int32_t sum_hmm  = 0;
+                int32_t sum_open = 0;
+                for (int32_t b = 0; b < k_thrash_buckets; ++b) {
+                    sum_hmm  += thrash_hmm[b];
+                    sum_open += thrash_open[b];
+                }
+                last_hmm16  = sum_hmm;
+                last_open16 = sum_open;
+                const bool thrashing = sum_hmm >= k_thrash_hmm_threshold ||
+                        (sum_open >= k_thrash_open_threshold && sum_hmm >= k_thrash_open_min_hmm);
+                thrash_consec = thrashing ? (thrash_consec + 1) : 0;
+                if (thrash_consec >= k_thrash_consec_needed) {
+                    tripped     = true;
+                    trip_reason = "backtrack-thrash";
+                    return true;
+                }
+            }
+
+            const int32_t next_bucket = ((int32_t) think_tokens.size() / k_stride) % k_thrash_buckets;
+            thrash_hmm[next_bucket]  = 0;
+            thrash_open[next_bucket] = 0;
+        }
+        return false;
+    }
 };
 
 struct server_slot; // forward declaration
@@ -419,6 +700,10 @@ struct server_slot {
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
+    server_reasoning_loop_detector loop_detector;
+    std::deque<llama_token>        inject_tokens;
+    bool                           loop_break_active = false;
+
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
     // corresponding to one token position (size = n_embd)
     // for realtime transcription, these are the rows from the last audio stream step (size = n_rows * n_embd)
@@ -491,6 +776,9 @@ struct server_slot {
         audio_commit_rows.clear();
         inp_embd.clear();
         rt.reset();
+        loop_detector.reset_all();
+        inject_tokens.clear();
+        loop_break_active = false;
     }
 
     void init_sampler() const {
@@ -2138,6 +2426,9 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.loop_detector.init(vocab, slot.task->params.sampling, slot.task->tokens.get_text_tokens());
+        slot.inject_tokens.clear();
+        slot.loop_break_active = false;
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -2298,6 +2589,19 @@ private:
             slot.has_next_token = false;
 
             SLT_DBG(slot, "%s", "stopped by EOS\n");
+        } else if (slot.loop_detector.enabled) {
+            if (slot.loop_detector.on_token(result.tok, token_str)) {
+                if (slot.inject_tokens.empty() && slot.has_budget() &&
+                        (params_base.ctx_shift || slot.prompt.n_tokens() + (int32_t) slot.loop_detector.break_tokens.size() + 2 < slot.n_ctx)) {
+                    slot.inject_tokens.assign(slot.loop_detector.break_tokens.begin(), slot.loop_detector.break_tokens.end());
+                    SLT_INF(slot, "reasoning loop detected (%s) at %zu think tokens (hr12=%.3f, hmm16=%d, open16=%d), breaking out with %zu tokens\n",
+                            slot.loop_detector.trip_reason, slot.loop_detector.think_tokens.size(), slot.loop_detector.last_hr,
+                            slot.loop_detector.last_hmm16, slot.loop_detector.last_open16, slot.inject_tokens.size());
+                }
+            } else if (!slot.loop_detector.in_think && !slot.inject_tokens.empty() && !slot.loop_break_active) {
+                // Exited thinking naturally before the queued break sequence started.
+                slot.inject_tokens.clear();
+            }
         }
 
         SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, token_str.c_str());
@@ -3928,7 +4232,22 @@ private:
 
             generating.push_back(&slot);
 
-            if (spec) {
+            if (!slot.inject_tokens.empty() && !slot.loop_break_active && slot.spec_draft.empty() && !slot.spec_is_replay) {
+                if (spec) {
+                    common_speculative_flush(spec.get(), slot.id);
+                }
+                if (ctx_dft) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, slot.prompt.tokens.pos_next(), -1);
+                }
+                if (ctx_mtp && ctx_mtp != ctx_dft) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_mtp), slot.id, slot.prompt.tokens.pos_next(), -1);
+                }
+                slot.loop_break_active = true;
+            } else if (slot.inject_tokens.empty()) {
+                slot.loop_break_active = false;
+            }
+
+            if (spec && slot.inject_tokens.empty()) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4977,7 +5296,11 @@ private:
             const int tok_idx = slot.i_batch - off;
 
             llama_token id;
-            {
+            const bool injected_tok = !slot.inject_tokens.empty();
+            if (injected_tok) {
+                id = slot.inject_tokens.front();
+                slot.inject_tokens.pop_front();
+            } else {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
@@ -5004,7 +5327,7 @@ private:
             result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
             result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
 
-            if (slot.task->params.sampling.n_probs > 0) {
+            if (!injected_tok && slot.task->params.sampling.n_probs > 0) {
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
