@@ -4330,6 +4330,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_LOOP_BREAK"));
     add_opt(common_arg(
+        {"--reasoning-loop-pivot"},
+        {"--no-reasoning-loop-pivot"},
+        "inject a one-shot mid-think strategy pivot inside thinking blocks when spinning persists (server only)",
+        [](common_params & params, bool value) {
+            params.sampling.reasoning_loop_pivot = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_LOOP_PIVOT"));
+    add_opt(common_arg(
         {"--reasoning-loop-temp"}, "N",
         "temporarily boost sampling temperature inside thinking blocks when early loop signals appear until thinking closes (0 = disabled; server only)",
         [](common_params & params, const std::string & value) {

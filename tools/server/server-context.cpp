@@ -187,26 +187,40 @@ struct server_reasoning_loop_detector {
     static constexpr int32_t k_early_hmm_threshold    = 60;
     static constexpr int32_t k_early_open_threshold   = 32;
     static constexpr int32_t k_early_open_min_hmm     = 48;
-    static constexpr int32_t k_min_thrash_toks        = 24576;
-    static constexpr int32_t k_thrash_hmm_threshold   = 145;
-    static constexpr int32_t k_thrash_open_threshold  = 70;
-    static constexpr int32_t k_thrash_open_min_hmm    = 110;
-    static constexpr int32_t k_thrash_consec_needed   = 2;
+    static constexpr int32_t k_min_thrash_toks          = 24576;
+    static constexpr int32_t k_thrash_hmm_threshold     = 145;
+    static constexpr int32_t k_thrash_open_threshold    = 70;
+    static constexpr int32_t k_thrash_open_min_hmm      = 110;
+    static constexpr int32_t k_thrash_consec_needed     = 2;
+    static constexpr int32_t k_pivot_min_think_toks     = 12288;
+    static constexpr int32_t k_pivot_post_boost_toks    = 4096;
+    static constexpr double  k_pivot_uniq_threshold     = 0.68;
+    static constexpr double  k_pivot_hr_threshold       = 0.35;
+
+    enum inject_action {
+        INJECT_NONE = 0,
+        INJECT_PIVOT,
+        INJECT_BREAK,
+    };
 
     bool enabled            = false;
     bool break_enabled      = false;
+    bool pivot_enabled      = false;
     bool temp_boost_enabled = false;
     bool in_think           = false;
     bool tripped            = false;
+    bool pivot_injected     = false;
     bool temp_boosted       = false;
 
-    float base_temp   = 0.0f;
-    float boost_temp  = 0.0f;
-    float target_temp = 0.0f;
+    float   base_temp        = 0.0f;
+    float   boost_temp       = 0.0f;
+    float   target_temp      = 0.0f;
+    int32_t boost_think_toks = 0;
 
     llama_tokens              start_seq;
     std::vector<llama_tokens> end_seqs;
     llama_tokens              break_tokens;
+    llama_tokens              pivot_tokens;
 
     llama_tokens                          think_tokens;
     std::unordered_map<uint64_t, int32_t> seen12;
@@ -237,6 +251,7 @@ struct server_reasoning_loop_detector {
     int32_t      last_open16   = 0;
     const char * trip_reason   = "none";
     const char * boost_reason  = "none";
+    const char * pivot_reason  = "none";
 
     static bool is_ascii_alpha(unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
@@ -291,15 +306,19 @@ struct server_reasoning_loop_detector {
         last_open8    = 0;
         last_hmm16    = 0;
         last_open16   = 0;
-        temp_boosted  = false;
-        target_temp   = base_temp;
-        trip_reason   = "none";
-        boost_reason  = "none";
+        temp_boosted     = false;
+        pivot_injected   = false;
+        boost_think_toks = 0;
+        target_temp      = base_temp;
+        trip_reason      = "none";
+        boost_reason     = "none";
+        pivot_reason     = "none";
     }
 
     void reset_all() {
         enabled            = false;
         break_enabled      = false;
+        pivot_enabled      = false;
         temp_boost_enabled = false;
         in_think           = false;
         tripped            = false;
@@ -309,17 +328,19 @@ struct server_reasoning_loop_detector {
         start_seq.clear();
         end_seqs.clear();
         break_tokens.clear();
+        pivot_tokens.clear();
         clear_think_state();
     }
 
     void init(const llama_vocab * vocab, const common_params_sampling & sparams, const llama_tokens & prompt_tokens) {
         reset_all();
         break_enabled      = sparams.reasoning_loop_break;
+        pivot_enabled      = sparams.reasoning_loop_pivot;
         base_temp          = sparams.temp;
         boost_temp         = sparams.reasoning_loop_temp;
         target_temp        = base_temp;
         temp_boost_enabled = boost_temp > 0.0f && std::fabs(boost_temp - base_temp) > 1e-5f;
-        if ((!break_enabled && !temp_boost_enabled) || vocab == nullptr) {
+        if ((!break_enabled && !pivot_enabled && !temp_boost_enabled) || vocab == nullptr) {
             return;
         }
 
@@ -346,6 +367,10 @@ struct server_reasoning_loop_detector {
             break_tokens.insert(break_tokens.end(), end_seqs.front().begin(), end_seqs.front().end());
             auto nl = common_tokenize(vocab, "\n", false, true);
             break_tokens.insert(break_tokens.end(), nl.begin(), nl.end());
+        }
+        if (pivot_enabled) {
+            const std::string pmsg = "\n\nWait, this approach is getting bogged down in details. Let me step back and summarize the core structural insight instead.\n\nKey insight:";
+            pivot_tokens = common_tokenize(vocab, pmsg, false, true);
         }
 
         // Scan prompt tokens so prompts ending inside <think> start active from generated token 0.
@@ -476,9 +501,19 @@ struct server_reasoning_loop_detector {
         return (double) (unique_end - ngrams4_scratch.begin()) / (double) n_ngrams;
     }
 
-    bool on_token(llama_token tok, const std::string & piece) {
+    static bool is_bt4k_thrash(int32_t sum_hmm4k, int32_t sum_open4k) {
+        return sum_hmm4k >= k_early4k_hmm_threshold ||
+                (sum_open4k >= k_early4k_open_threshold && sum_hmm4k >= k_early4k_open_min_hmm);
+    }
+
+    static bool is_bt8k_thrash(int32_t sum_hmm8, int32_t sum_open8) {
+        return sum_hmm8 >= k_early_hmm_threshold ||
+                (sum_open8 >= k_early_open_threshold && sum_hmm8 >= k_early_open_min_hmm);
+    }
+
+    inject_action on_token(llama_token tok, const std::string & piece) {
         if (!enabled || tok == LLAMA_TOKEN_NULL) {
-            return false;
+            return INJECT_NONE;
         }
         think_tokens.push_back(tok);
         if (!in_think) {
@@ -487,17 +522,17 @@ struct server_reasoning_loop_detector {
                 tripped  = false;
                 clear_think_state();
             }
-            return false;
+            return INJECT_NONE;
         }
         for (const auto & es : end_seqs) {
             if (has_suffix(think_tokens, es)) {
                 in_think = false;
                 clear_think_state();
-                return false;
+                return INJECT_NONE;
             }
         }
         if (tripped) {
-            return false;
+            return INJECT_NONE;
         }
 
         const int32_t idx = (int32_t) think_tokens.size() - 1;
@@ -507,79 +542,22 @@ struct server_reasoning_loop_detector {
             update_ngram_window(seen8, win8, win8_pos, win8_sum, idx, k_early8_ngram, k_early8_min_lag);
         }
 
+        inject_action action = INJECT_NONE;
         if ((think_tokens.size() & (k_stride - 1)) == 0) {
-            if ((int32_t) think_tokens.size() >= k_min_think_toks) {
+            const int32_t n_think = (int32_t) think_tokens.size();
+            if (n_think >= k_min_think_toks) {
                 last_hr = (double) win_sum / (double) k_window;
                 if (break_enabled) {
                     consec_hits = last_hr >= k_threshold ? (consec_hits + 1) : 0;
                     if (consec_hits >= k_consec_needed) {
                         tripped     = true;
                         trip_reason = "verbatim-cycle";
-                        return true;
+                        action      = INJECT_BREAK;
                     }
                 }
             }
 
-            if (temp_boost_enabled && !temp_boosted && (int32_t) think_tokens.size() >= k_early2k_min_think_toks) {
-                const int32_t cur_b = (idx / k_stride) % k_thrash_buckets;
-                int32_t sum_hmm2k  = 0;
-                int32_t sum_open2k = 0;
-                sum_thrash_buckets(cur_b, k_early2k_buckets, sum_hmm2k, sum_open2k);
-                last_hmm2k = sum_hmm2k;
-                last_hr8   = (double) win8_sum / (double) k_early8_window;
-                last_uniq4 = compute_recent_uniq4();
-
-                bool should_boost = false;
-                if (sum_hmm2k >= k_early2k_hmm_threshold) {
-                    should_boost = true;
-                    boost_reason = "early-bt2k";
-                }
-
-                if (!should_boost && (int32_t) think_tokens.size() >= k_early4k_min_think_toks) {
-                    int32_t sum_hmm4k  = 0;
-                    int32_t sum_open4k = 0;
-                    sum_thrash_buckets(cur_b, k_early4k_buckets, sum_hmm4k, sum_open4k);
-                    last_hmm4k  = sum_hmm4k;
-                    last_open4k = sum_open4k;
-                    if (sum_hmm4k >= k_early4k_hmm_threshold ||
-                            (sum_open4k >= k_early4k_open_threshold && sum_hmm4k >= k_early4k_open_min_hmm)) {
-                        should_boost = true;
-                        boost_reason = "early-bt4k";
-                    }
-                }
-
-                if (!should_boost && last_uniq4 < k_early4_uniq_threshold) {
-                    should_boost = true;
-                    boost_reason = "early-uniq4";
-                }
-                if (!should_boost && (int32_t) think_tokens.size() < k_early_min_think_toks && last_hr8 >= k_early8_hr_threshold) {
-                    should_boost = true;
-                    boost_reason = "early-hr8";
-                }
-
-                if ((int32_t) think_tokens.size() >= k_early_min_think_toks) {
-                    int32_t sum_hmm8  = 0;
-                    int32_t sum_open8 = 0;
-                    sum_thrash_buckets(cur_b, k_early_thrash_buckets, sum_hmm8, sum_open8);
-                    last_hmm8     = sum_hmm8;
-                    last_open8    = sum_open8;
-                    early_hr_hits = last_hr >= k_early_hr_threshold ? (early_hr_hits + 1) : 0;
-                    if (!should_boost && (early_hr_hits >= k_early_consec_hr ||
-                            sum_hmm8 >= k_early_hmm_threshold ||
-                            (sum_open8 >= k_early_open_threshold && sum_hmm8 >= k_early_open_min_hmm))) {
-                        should_boost = true;
-                        boost_reason = early_hr_hits >= k_early_consec_hr ? "early-hr12" : "early-bt8k";
-                    }
-                }
-
-                if (should_boost) {
-                    temp_boosted = true;
-                    target_temp  = boost_temp;
-                    seen8.clear();
-                }
-            }
-
-            if (break_enabled && (int32_t) think_tokens.size() >= k_min_thrash_toks) {
+            if (action == INJECT_NONE && break_enabled && n_think >= k_min_thrash_toks) {
                 int32_t sum_hmm  = 0;
                 int32_t sum_open = 0;
                 for (int32_t b = 0; b < k_thrash_buckets; ++b) {
@@ -594,15 +572,96 @@ struct server_reasoning_loop_detector {
                 if (thrash_consec >= k_thrash_consec_needed) {
                     tripped     = true;
                     trip_reason = "backtrack-thrash";
-                    return true;
+                    action      = INJECT_BREAK;
                 }
             }
 
-            const int32_t next_bucket = ((int32_t) think_tokens.size() / k_stride) % k_thrash_buckets;
+            const bool check_boost = temp_boost_enabled && !temp_boosted && n_think >= k_early2k_min_think_toks;
+            const bool check_pivot = action == INJECT_NONE && pivot_enabled && !pivot_injected &&
+                    n_think >= k_pivot_min_think_toks &&
+                    (!temp_boosted || n_think - boost_think_toks >= k_pivot_post_boost_toks);
+
+            if (check_boost || check_pivot) {
+                const int32_t cur_b = (idx / k_stride) % k_thrash_buckets;
+                int32_t sum_hmm2k   = 0;
+                int32_t sum_open2k  = 0;
+                sum_thrash_buckets(cur_b, k_early2k_buckets, sum_hmm2k, sum_open2k);
+                last_hmm2k = sum_hmm2k;
+                if (check_boost) {
+                    last_hr8 = (double) win8_sum / (double) k_early8_window;
+                }
+                last_uniq4 = compute_recent_uniq4();
+
+                int32_t sum_hmm4k  = 0;
+                int32_t sum_open4k = 0;
+                if (n_think >= k_early4k_min_think_toks) {
+                    sum_thrash_buckets(cur_b, k_early4k_buckets, sum_hmm4k, sum_open4k);
+                    last_hmm4k  = sum_hmm4k;
+                    last_open4k = sum_open4k;
+                }
+
+                int32_t sum_hmm8  = 0;
+                int32_t sum_open8 = 0;
+                if (n_think >= k_early_min_think_toks) {
+                    sum_thrash_buckets(cur_b, k_early_thrash_buckets, sum_hmm8, sum_open8);
+                    last_hmm8  = sum_hmm8;
+                    last_open8 = sum_open8;
+                }
+
+                if (check_boost) {
+                    bool should_boost = false;
+                    if (sum_hmm2k >= k_early2k_hmm_threshold) {
+                        should_boost = true;
+                        boost_reason = "early-bt2k";
+                    } else if (n_think >= k_early4k_min_think_toks && is_bt4k_thrash(sum_hmm4k, sum_open4k)) {
+                        should_boost = true;
+                        boost_reason = "early-bt4k";
+                    } else if (last_uniq4 < k_early4_uniq_threshold) {
+                        should_boost = true;
+                        boost_reason = "early-uniq4";
+                    } else if (n_think < k_early_min_think_toks && last_hr8 >= k_early8_hr_threshold) {
+                        should_boost = true;
+                        boost_reason = "early-hr8";
+                    }
+
+                    if (n_think >= k_early_min_think_toks) {
+                        early_hr_hits = last_hr >= k_early_hr_threshold ? (early_hr_hits + 1) : 0;
+                        if (!should_boost && (early_hr_hits >= k_early_consec_hr || is_bt8k_thrash(sum_hmm8, sum_open8))) {
+                            should_boost = true;
+                            boost_reason = early_hr_hits >= k_early_consec_hr ? "early-hr12" : "early-bt8k";
+                        }
+                    }
+
+                    if (should_boost) {
+                        temp_boosted     = true;
+                        boost_think_toks = n_think;
+                        target_temp      = boost_temp;
+                        seen8.clear();
+                    }
+                }
+
+                if (check_pivot) {
+                    if (last_hr >= k_pivot_hr_threshold) {
+                        pivot_reason = "pivot-hr12";
+                    } else if (last_uniq4 < k_pivot_uniq_threshold) {
+                        pivot_reason = "pivot-uniq4";
+                    } else if (is_bt4k_thrash(sum_hmm4k, sum_open4k)) {
+                        pivot_reason = "pivot-bt4k";
+                    } else if (is_bt8k_thrash(sum_hmm8, sum_open8)) {
+                        pivot_reason = "pivot-bt8k";
+                    }
+                    if (std::strcmp(pivot_reason, "none") != 0) {
+                        pivot_injected = true;
+                        action         = INJECT_PIVOT;
+                    }
+                }
+            }
+
+            const int32_t next_bucket = (n_think / k_stride) % k_thrash_buckets;
             thrash_hmm[next_bucket]  = 0;
             thrash_open[next_bucket] = 0;
         }
-        return false;
+        return action;
     }
 };
 
@@ -2772,7 +2831,8 @@ private:
             SLT_DBG(slot, "%s", "stopped by EOS\n");
         } else if (slot.loop_detector.enabled) {
             const size_t n_think_prev = slot.loop_detector.think_tokens.size();
-            if (slot.loop_detector.on_token(result.tok, token_str)) {
+            const auto action = slot.loop_detector.on_token(result.tok, token_str);
+            if (action == server_reasoning_loop_detector::INJECT_BREAK) {
                 if (slot.loop_detector.break_enabled && slot.inject_tokens.empty() && slot.has_budget() &&
                         (params_base.ctx_shift || slot.prompt.n_tokens() + (int32_t) slot.loop_detector.break_tokens.size() + 2 < slot.n_ctx)) {
                     slot.inject_tokens.assign(slot.loop_detector.break_tokens.begin(), slot.loop_detector.break_tokens.end());
@@ -2780,8 +2840,17 @@ private:
                             slot.loop_detector.trip_reason, slot.loop_detector.think_tokens.size(), slot.loop_detector.last_hr,
                             slot.loop_detector.last_hmm16, slot.loop_detector.last_open16, slot.inject_tokens.size());
                 }
+            } else if (action == server_reasoning_loop_detector::INJECT_PIVOT) {
+                if (slot.loop_detector.pivot_enabled && slot.inject_tokens.empty() && slot.has_budget() &&
+                        (params_base.ctx_shift || slot.prompt.n_tokens() + (int32_t) slot.loop_detector.pivot_tokens.size() + 2 < slot.n_ctx)) {
+                    slot.inject_tokens.assign(slot.loop_detector.pivot_tokens.begin(), slot.loop_detector.pivot_tokens.end());
+                    SLT_INF(slot, "reasoning loop pivot (%s) at %zu think tokens (hr12=%.3f, uniq4=%.3f, hmm4k=%d, hmm8=%d), injecting %zu tokens\n",
+                            slot.loop_detector.pivot_reason, slot.loop_detector.think_tokens.size(), slot.loop_detector.last_hr,
+                            slot.loop_detector.last_uniq4, slot.loop_detector.last_hmm4k, slot.loop_detector.last_hmm8,
+                            slot.inject_tokens.size());
+                }
             } else if (!slot.loop_detector.in_think && !slot.inject_tokens.empty() && !slot.loop_break_active) {
-                // Exited thinking naturally before the queued break sequence started.
+                // Exited thinking naturally before the queued injection sequence started.
                 slot.inject_tokens.clear();
             }
 

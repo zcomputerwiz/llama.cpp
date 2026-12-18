@@ -383,13 +383,16 @@ static void test(void) {
         assert(common_get_env("GGML_CUDA_AR_GRAPH_PEER_READ_BYTES") == "0");
 
         common_params loop_break_p;
-        argv = {"binary_name", "-m", "model.gguf", "--reasoning-loop-break", "--reasoning-loop-temp", "1.4"};
+        argv = {"binary_name", "-m", "model.gguf", "--reasoning-loop-break", "--reasoning-loop-pivot", "--reasoning-loop-temp", "1.4"};
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), loop_break_p, LLAMA_EXAMPLE_SERVER));
         assert(loop_break_p.sampling.reasoning_loop_break == true);
+        assert(loop_break_p.sampling.reasoning_loop_pivot == true);
         assert(std::fabs(loop_break_p.sampling.reasoning_loop_temp - 1.4f) < 1e-5f);
         argv.push_back("--no-reasoning-loop-break");
+        argv.push_back("--no-reasoning-loop-pivot");
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), loop_break_p, LLAMA_EXAMPLE_SERVER));
         assert(loop_break_p.sampling.reasoning_loop_break == false);
+        assert(loop_break_p.sampling.reasoning_loop_pivot == false);
 
         for (const auto & entry : saved) {
             common_set_env(entry.first, entry.second);
