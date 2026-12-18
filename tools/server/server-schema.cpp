@@ -355,6 +355,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("reasoning_loop_break", params.sampling.reasoning_loop_break))
         ->set_desc("Automatically detect repetitive reasoning loops inside thinking blocks and force exit"));
 
+    add((new field_num("reasoning_loop_temp", params.sampling.reasoning_loop_temp))
+        ->set_limits(0.0f, std::numeric_limits<float>::infinity())
+        ->set_desc("Temporarily boost temperature inside thinking blocks on early loop signals until thinking closes (0 = disabled)"));
+
     add((new field_num("reasoning_budget_tokens", params.sampling.reasoning_budget_tokens))
         ->set_hard_limits(-1, INT32_MAX)
         ->set_desc("Number of tokens in the reasoning budget (-1 = disabled)"));

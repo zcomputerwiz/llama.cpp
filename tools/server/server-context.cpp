@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cinttypes>
 #include <cstdlib>
@@ -164,44 +165,86 @@ struct server_reasoning_loop_detector {
     static constexpr int32_t k_stride                = 256;
     static constexpr double  k_threshold             = 0.75;
     static constexpr int32_t k_consec_needed         = 2;
-    static constexpr int32_t k_thrash_buckets        = 64; // 64 * 256 = 16384 think tokens
-    static constexpr int32_t k_min_thrash_toks       = 24576;
-    static constexpr int32_t k_thrash_hmm_threshold  = 145;
-    static constexpr int32_t k_thrash_open_threshold = 70;
-    static constexpr int32_t k_thrash_open_min_hmm   = 110;
-    static constexpr int32_t k_thrash_consec_needed  = 2;
+    static constexpr int32_t k_thrash_buckets         = 64; // 64 * 256 = 16384 think tokens
+    static constexpr int32_t k_early2k_buckets        = 8;  // 8 * 256 = 2048 think tokens
+    static constexpr int32_t k_early4k_buckets        = 16; // 16 * 256 = 4096 think tokens
+    static constexpr int32_t k_early_thrash_buckets   = 32; // 32 * 256 = 8192 think tokens
+    static constexpr int32_t k_early2k_min_think_toks = 2048;
+    static constexpr int32_t k_early4k_min_think_toks = 4096;
+    static constexpr int32_t k_early_min_think_toks   = 8192;
+    static constexpr int32_t k_early2k_hmm_threshold  = 32;
+    static constexpr int32_t k_early4k_hmm_threshold  = 38;
+    static constexpr int32_t k_early4k_open_threshold = 20;
+    static constexpr int32_t k_early4k_open_min_hmm   = 30;
+    static constexpr int32_t k_early8_ngram           = 8;
+    static constexpr int32_t k_early8_window          = 2048;
+    static constexpr int32_t k_early8_min_lag         = 16;
+    static constexpr double  k_early8_hr_threshold    = 0.12;
+    static constexpr int32_t k_early4_ngram           = 4;
+    static constexpr double  k_early4_uniq_threshold  = 0.70;
+    static constexpr double  k_early_hr_threshold     = 0.45;
+    static constexpr int32_t k_early_consec_hr        = 2;
+    static constexpr int32_t k_early_hmm_threshold    = 60;
+    static constexpr int32_t k_early_open_threshold   = 32;
+    static constexpr int32_t k_early_open_min_hmm     = 48;
+    static constexpr int32_t k_min_thrash_toks        = 24576;
+    static constexpr int32_t k_thrash_hmm_threshold   = 145;
+    static constexpr int32_t k_thrash_open_threshold  = 70;
+    static constexpr int32_t k_thrash_open_min_hmm    = 110;
+    static constexpr int32_t k_thrash_consec_needed   = 2;
 
-    bool enabled  = false;
-    bool in_think = false;
-    bool tripped  = false;
+    bool enabled            = false;
+    bool break_enabled      = false;
+    bool temp_boost_enabled = false;
+    bool in_think           = false;
+    bool tripped            = false;
+    bool temp_boosted       = false;
+
+    float base_temp   = 0.0f;
+    float boost_temp  = 0.0f;
+    float target_temp = 0.0f;
 
     llama_tokens              start_seq;
     std::vector<llama_tokens> end_seqs;
     llama_tokens              break_tokens;
 
-    llama_tokens                        think_tokens;
+    llama_tokens                          think_tokens;
     std::unordered_map<uint64_t, int32_t> seen12;
-    std::array<uint8_t, k_window>       win{};
-    int32_t win_pos     = 0;
-    int32_t win_sum     = 0;
-    int32_t consec_hits = 0;
-    double  last_hr     = 0.0;
+    std::unordered_map<uint64_t, int32_t> seen8;
+    std::array<uint8_t, k_window>         win{};
+    std::array<uint8_t, k_early8_window>  win8{};
+    std::vector<std::pair<uint64_t, uint64_t>> ngrams4_scratch;
+    int32_t win_pos       = 0;
+    int32_t win_sum       = 0;
+    int32_t win8_pos      = 0;
+    int32_t win8_sum      = 0;
+    int32_t consec_hits   = 0;
+    int32_t early_hr_hits = 0;
+    double  last_hr       = 0.0;
+    double  last_hr8      = 0.0;
+    double  last_uniq4    = 1.0;
 
     std::array<uint16_t, k_thrash_buckets> thrash_hmm{};
     std::array<uint16_t, k_thrash_buckets> thrash_open{};
     std::string  text_tail;
     int32_t      thrash_consec = 0;
+    int32_t      last_hmm2k    = 0;
+    int32_t      last_hmm4k    = 0;
+    int32_t      last_open4k   = 0;
+    int32_t      last_hmm8     = 0;
+    int32_t      last_open8    = 0;
     int32_t      last_hmm16    = 0;
     int32_t      last_open16   = 0;
     const char * trip_reason   = "none";
+    const char * boost_reason  = "none";
 
     static bool is_ascii_alpha(unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
     }
 
-    static uint64_t hash12(const llama_token * p) {
+    static uint64_t hash_ngram(const llama_token * p, int32_t n) {
         uint64_t h = 0x9e3779b97f4a7c15ULL;
-        for (int i = 0; i < k_ngram; ++i) {
+        for (int32_t i = 0; i < n; ++i) {
             uint64_t k = (uint32_t) p[i];
             k = (k ^ (k >> 16)) * 0x45d9f3bULL;
             h ^= k + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
@@ -225,24 +268,44 @@ struct server_reasoning_loop_detector {
     void clear_think_state() {
         think_tokens.clear();
         seen12.clear();
+        seen8.clear();
         win.fill(0);
+        win8.fill(0);
         win_pos       = 0;
         win_sum       = 0;
+        win8_pos      = 0;
+        win8_sum      = 0;
         consec_hits   = 0;
+        early_hr_hits = 0;
         last_hr       = 0.0;
+        last_hr8      = 0.0;
+        last_uniq4    = 1.0;
         thrash_hmm.fill(0);
         thrash_open.fill(0);
         text_tail.clear();
         thrash_consec = 0;
+        last_hmm2k    = 0;
+        last_hmm4k    = 0;
+        last_open4k   = 0;
+        last_hmm8     = 0;
+        last_open8    = 0;
         last_hmm16    = 0;
         last_open16   = 0;
+        temp_boosted  = false;
+        target_temp   = base_temp;
         trip_reason   = "none";
+        boost_reason  = "none";
     }
 
     void reset_all() {
-        enabled  = false;
-        in_think = false;
-        tripped  = false;
+        enabled            = false;
+        break_enabled      = false;
+        temp_boost_enabled = false;
+        in_think           = false;
+        tripped            = false;
+        base_temp          = 0.0f;
+        boost_temp         = 0.0f;
+        target_temp        = 0.0f;
         start_seq.clear();
         end_seqs.clear();
         break_tokens.clear();
@@ -251,7 +314,12 @@ struct server_reasoning_loop_detector {
 
     void init(const llama_vocab * vocab, const common_params_sampling & sparams, const llama_tokens & prompt_tokens) {
         reset_all();
-        if (!sparams.reasoning_loop_break || vocab == nullptr) {
+        break_enabled      = sparams.reasoning_loop_break;
+        base_temp          = sparams.temp;
+        boost_temp         = sparams.reasoning_loop_temp;
+        target_temp        = base_temp;
+        temp_boost_enabled = boost_temp > 0.0f && std::fabs(boost_temp - base_temp) > 1e-5f;
+        if ((!break_enabled && !temp_boost_enabled) || vocab == nullptr) {
             return;
         }
 
@@ -270,13 +338,15 @@ struct server_reasoning_loop_detector {
             return;
         }
 
-        const std::string & msg = !sparams.reasoning_budget_message.empty()
-            ? sparams.reasoning_budget_message
-            : "\n\nWait - I am repeating myself in a reasoning loop. Let me exit thinking now and provide the final answer directly.\n";
-        break_tokens = common_tokenize(vocab, msg, false, true);
-        break_tokens.insert(break_tokens.end(), end_seqs.front().begin(), end_seqs.front().end());
-        auto nl = common_tokenize(vocab, "\n", false, true);
-        break_tokens.insert(break_tokens.end(), nl.begin(), nl.end());
+        if (break_enabled) {
+            const std::string & msg = !sparams.reasoning_budget_message.empty()
+                ? sparams.reasoning_budget_message
+                : "\n\nWait - I am repeating myself in a reasoning loop. Let me exit thinking now and provide the final answer directly.\n";
+            break_tokens = common_tokenize(vocab, msg, false, true);
+            break_tokens.insert(break_tokens.end(), end_seqs.front().begin(), end_seqs.front().end());
+            auto nl = common_tokenize(vocab, "\n", false, true);
+            break_tokens.insert(break_tokens.end(), nl.begin(), nl.end());
+        }
 
         // Scan prompt tokens so prompts ending inside <think> start active from generated token 0.
         llama_tokens scan;
@@ -344,6 +414,68 @@ struct server_reasoning_loop_detector {
         }
     }
 
+    template <size_t W>
+    void update_ngram_window(
+            std::unordered_map<uint64_t, int32_t> & seen,
+            std::array<uint8_t, W> & win_buf,
+            int32_t & w_pos,
+            int32_t & w_sum,
+            int32_t idx,
+            int32_t ngram_len,
+            int32_t min_lag) const {
+        uint8_t hit = 0;
+        if ((int32_t) think_tokens.size() >= ngram_len) {
+            const uint64_t h = hash_ngram(&think_tokens[idx - (ngram_len - 1)], ngram_len);
+            auto it = seen.find(h);
+            if (it != seen.end()) {
+                const int32_t prev = it->second;
+                const int32_t lag  = idx - prev;
+                if (lag >= min_lag &&
+                        std::memcmp(&think_tokens[prev - (ngram_len - 1)], &think_tokens[idx - (ngram_len - 1)], (size_t) ngram_len * sizeof(llama_token)) == 0) {
+                    hit = 1;
+                }
+                if (lag >= min_lag) {
+                    it->second = idx;
+                }
+            } else {
+                seen.emplace(h, idx);
+            }
+        }
+
+        w_sum -= win_buf[w_pos];
+        win_buf[w_pos] = hit;
+        w_sum += hit;
+        w_pos = (w_pos + 1) & (int32_t) (W - 1);
+    }
+
+    void sum_thrash_buckets(int32_t cur_b, int32_t n_buckets, int32_t & out_hmm, int32_t & out_open) const {
+        out_hmm  = 0;
+        out_open = 0;
+        for (int32_t j = 0; j < n_buckets; ++j) {
+            const int32_t b = (cur_b - j + k_thrash_buckets) % k_thrash_buckets;
+            out_hmm  += thrash_hmm[b];
+            out_open += thrash_open[b];
+        }
+    }
+
+    double compute_recent_uniq4() {
+        const size_t n_toks = think_tokens.size();
+        if ((int32_t) n_toks < k_early8_window) {
+            return 1.0;
+        }
+        const llama_token * base = think_tokens.data() + (n_toks - k_early8_window);
+        const int32_t n_ngrams   = k_early8_window - (k_early4_ngram - 1);
+        ngrams4_scratch.resize(n_ngrams);
+        for (int32_t i = 0; i < n_ngrams; ++i) {
+            const uint64_t lo = ((uint64_t) (uint32_t) base[i + 0] << 32) | (uint32_t) base[i + 1];
+            const uint64_t hi = ((uint64_t) (uint32_t) base[i + 2] << 32) | (uint32_t) base[i + 3];
+            ngrams4_scratch[i] = { lo, hi };
+        }
+        std::sort(ngrams4_scratch.begin(), ngrams4_scratch.end());
+        const auto unique_end = std::unique(ngrams4_scratch.begin(), ngrams4_scratch.end());
+        return (double) (unique_end - ngrams4_scratch.begin()) / (double) n_ngrams;
+    }
+
     bool on_token(llama_token tok, const std::string & piece) {
         if (!enabled || tok == LLAMA_TOKEN_NULL) {
             return false;
@@ -370,43 +502,84 @@ struct server_reasoning_loop_detector {
 
         const int32_t idx = (int32_t) think_tokens.size() - 1;
         scan_thrash_markers(piece, idx);
-
-        uint8_t hit = 0;
-        if ((int32_t) think_tokens.size() >= k_ngram) {
-            const uint64_t h = hash12(&think_tokens[idx - (k_ngram - 1)]);
-            auto it = seen12.find(h);
-            if (it != seen12.end()) {
-                const int32_t prev = it->second;
-                const int32_t lag  = idx - prev;
-                if (lag >= k_min_lag &&
-                        std::memcmp(&think_tokens[prev - (k_ngram - 1)], &think_tokens[idx - (k_ngram - 1)], (size_t) k_ngram * sizeof(llama_token)) == 0) {
-                    hit = 1;
-                }
-                if (lag >= k_min_lag) {
-                    it->second = idx;
-                }
-            } else {
-                seen12.emplace(h, idx);
-            }
+        update_ngram_window(seen12, win, win_pos, win_sum, idx, k_ngram, k_min_lag);
+        if (temp_boost_enabled && !temp_boosted) {
+            update_ngram_window(seen8, win8, win8_pos, win8_sum, idx, k_early8_ngram, k_early8_min_lag);
         }
-
-        win_sum -= win[win_pos];
-        win[win_pos] = hit;
-        win_sum += hit;
-        win_pos = (win_pos + 1) & (k_window - 1);
 
         if ((think_tokens.size() & (k_stride - 1)) == 0) {
             if ((int32_t) think_tokens.size() >= k_min_think_toks) {
-                last_hr     = (double) win_sum / (double) k_window;
-                consec_hits = last_hr >= k_threshold ? (consec_hits + 1) : 0;
-                if (consec_hits >= k_consec_needed) {
-                    tripped     = true;
-                    trip_reason = "verbatim-cycle";
-                    return true;
+                last_hr = (double) win_sum / (double) k_window;
+                if (break_enabled) {
+                    consec_hits = last_hr >= k_threshold ? (consec_hits + 1) : 0;
+                    if (consec_hits >= k_consec_needed) {
+                        tripped     = true;
+                        trip_reason = "verbatim-cycle";
+                        return true;
+                    }
                 }
             }
 
-            if ((int32_t) think_tokens.size() >= k_min_thrash_toks) {
+            if (temp_boost_enabled && !temp_boosted && (int32_t) think_tokens.size() >= k_early2k_min_think_toks) {
+                const int32_t cur_b = (idx / k_stride) % k_thrash_buckets;
+                int32_t sum_hmm2k  = 0;
+                int32_t sum_open2k = 0;
+                sum_thrash_buckets(cur_b, k_early2k_buckets, sum_hmm2k, sum_open2k);
+                last_hmm2k = sum_hmm2k;
+                last_hr8   = (double) win8_sum / (double) k_early8_window;
+                last_uniq4 = compute_recent_uniq4();
+
+                bool should_boost = false;
+                if (sum_hmm2k >= k_early2k_hmm_threshold) {
+                    should_boost = true;
+                    boost_reason = "early-bt2k";
+                }
+
+                if (!should_boost && (int32_t) think_tokens.size() >= k_early4k_min_think_toks) {
+                    int32_t sum_hmm4k  = 0;
+                    int32_t sum_open4k = 0;
+                    sum_thrash_buckets(cur_b, k_early4k_buckets, sum_hmm4k, sum_open4k);
+                    last_hmm4k  = sum_hmm4k;
+                    last_open4k = sum_open4k;
+                    if (sum_hmm4k >= k_early4k_hmm_threshold ||
+                            (sum_open4k >= k_early4k_open_threshold && sum_hmm4k >= k_early4k_open_min_hmm)) {
+                        should_boost = true;
+                        boost_reason = "early-bt4k";
+                    }
+                }
+
+                if (!should_boost && last_uniq4 < k_early4_uniq_threshold) {
+                    should_boost = true;
+                    boost_reason = "early-uniq4";
+                }
+                if (!should_boost && (int32_t) think_tokens.size() < k_early_min_think_toks && last_hr8 >= k_early8_hr_threshold) {
+                    should_boost = true;
+                    boost_reason = "early-hr8";
+                }
+
+                if ((int32_t) think_tokens.size() >= k_early_min_think_toks) {
+                    int32_t sum_hmm8  = 0;
+                    int32_t sum_open8 = 0;
+                    sum_thrash_buckets(cur_b, k_early_thrash_buckets, sum_hmm8, sum_open8);
+                    last_hmm8     = sum_hmm8;
+                    last_open8    = sum_open8;
+                    early_hr_hits = last_hr >= k_early_hr_threshold ? (early_hr_hits + 1) : 0;
+                    if (!should_boost && (early_hr_hits >= k_early_consec_hr ||
+                            sum_hmm8 >= k_early_hmm_threshold ||
+                            (sum_open8 >= k_early_open_threshold && sum_hmm8 >= k_early_open_min_hmm))) {
+                        should_boost = true;
+                        boost_reason = early_hr_hits >= k_early_consec_hr ? "early-hr12" : "early-bt8k";
+                    }
+                }
+
+                if (should_boost) {
+                    temp_boosted = true;
+                    target_temp  = boost_temp;
+                    seen8.clear();
+                }
+            }
+
+            if (break_enabled && (int32_t) think_tokens.size() >= k_min_thrash_toks) {
                 int32_t sum_hmm  = 0;
                 int32_t sum_open = 0;
                 for (int32_t b = 0; b < k_thrash_buckets; ++b) {
@@ -703,6 +876,8 @@ struct server_slot {
     server_reasoning_loop_detector loop_detector;
     std::deque<llama_token>        inject_tokens;
     bool                           loop_break_active = false;
+    float                          active_temp       = 0.0f;
+    bool                           use_backend_sampling = false;
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
     // corresponding to one token position (size = n_embd)
@@ -779,6 +954,8 @@ struct server_slot {
         loop_detector.reset_all();
         inject_tokens.clear();
         loop_break_active = false;
+        active_temp       = 0.0f;
+        use_backend_sampling = false;
     }
 
     void init_sampler() const {
@@ -889,7 +1066,7 @@ struct server_slot {
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
     bool use_spec_rejection() const {
-        return task && task->params.sampling.temp > 0.0f;
+        return task && active_temp > 0.0f;
     }
 
     void add_token(const completion_token_output & token) {
@@ -2408,6 +2585,8 @@ private:
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
+            slot.active_temp          = task.params.sampling.temp;
+            slot.use_backend_sampling = use_backend_sampling;
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
@@ -2420,6 +2599,8 @@ private:
             }
         } else {
             slot.smpl.reset();
+            slot.active_temp          = 0.0f;
+            slot.use_backend_sampling = false;
         }
 
         // the per-request limit takes priority over the global one
@@ -2590,8 +2771,9 @@ private:
 
             SLT_DBG(slot, "%s", "stopped by EOS\n");
         } else if (slot.loop_detector.enabled) {
+            const size_t n_think_prev = slot.loop_detector.think_tokens.size();
             if (slot.loop_detector.on_token(result.tok, token_str)) {
-                if (slot.inject_tokens.empty() && slot.has_budget() &&
+                if (slot.loop_detector.break_enabled && slot.inject_tokens.empty() && slot.has_budget() &&
                         (params_base.ctx_shift || slot.prompt.n_tokens() + (int32_t) slot.loop_detector.break_tokens.size() + 2 < slot.n_ctx)) {
                     slot.inject_tokens.assign(slot.loop_detector.break_tokens.begin(), slot.loop_detector.break_tokens.end());
                     SLT_INF(slot, "reasoning loop detected (%s) at %zu think tokens (hr12=%.3f, hmm16=%d, open16=%d), breaking out with %zu tokens\n",
@@ -2601,6 +2783,24 @@ private:
             } else if (!slot.loop_detector.in_think && !slot.inject_tokens.empty() && !slot.loop_break_active) {
                 // Exited thinking naturally before the queued break sequence started.
                 slot.inject_tokens.clear();
+            }
+
+            if (slot.smpl && slot.task && slot.task->need_sampling()) {
+                const float desired_temp = slot.loop_detector.target_temp;
+                if (std::fabs(slot.active_temp - desired_temp) > 1e-5f &&
+                        common_sampler_set_temp(model_tgt, slot.smpl.get(), desired_temp)) {
+                    slot.active_temp = desired_temp;
+                    if (slot.use_backend_sampling) {
+                        llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                    }
+                    const size_t n_think_log = slot.loop_detector.temp_boosted ? slot.loop_detector.think_tokens.size() : n_think_prev;
+                    SLT_INF(slot, "reasoning loop temp %s to %.2f at %zu think tokens (reason=%s, hr12=%.3f, hr8=%.3f, uniq4=%.3f, hmm2k=%d, hmm4k=%d, open4k=%d, hmm8=%d, open8=%d)\n",
+                            slot.loop_detector.temp_boosted ? "boosted" : "restored",
+                            desired_temp, n_think_log, slot.loop_detector.boost_reason,
+                            slot.loop_detector.last_hr, slot.loop_detector.last_hr8, slot.loop_detector.last_uniq4,
+                            slot.loop_detector.last_hmm2k, slot.loop_detector.last_hmm4k, slot.loop_detector.last_open4k,
+                            slot.loop_detector.last_hmm8, slot.loop_detector.last_open8);
+                }
             }
         }
 
@@ -4290,7 +4490,7 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp            = */ slot.task->params.sampling.temp,
+                            /* .temp            = */ slot.active_temp,
                             /* .seed            = */ slot.task->params.sampling.seed,
                             /* .top_p           = */ slot.task->params.sampling.top_p,
                             /* .min_p           = */ slot.task->params.sampling.min_p,

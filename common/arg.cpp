@@ -4330,6 +4330,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_LOOP_BREAK"));
     add_opt(common_arg(
+        {"--reasoning-loop-temp"}, "N",
+        "temporarily boost sampling temperature inside thinking blocks when early loop signals appear until thinking closes (0 = disabled; server only)",
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_loop_temp = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_LOOP_TEMP"));
+    add_opt(common_arg(
         {"--reasoning-preserve"},
         {"--no-reasoning-preserve"},
         "preserve reasoning trace in the full history, not just the last assistant message (default: enabled)\n"

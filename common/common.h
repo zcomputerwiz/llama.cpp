@@ -303,6 +303,7 @@ struct common_params_sampling {
     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
     bool                      reasoning_loop_break = false;    // detect and break reasoning loops inside thinking blocks
+    float                     reasoning_loop_temp  = 0.0f;     // boost temperature inside thinking on early loop signals (0 = disabled)
 
     bool backend_sampling = false;
 
