@@ -1032,3 +1032,197 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
 }
+
+template <int block_size, bool use_silu, bool do_vec>
+static __global__ void rms_norm_gated_f32(
+        const float * x,
+        const float * mul,
+        const float * gate,
+        float *       dst,
+        const int     ncols,
+        const int     nchannels,
+        const int     nsamples,
+        const int64_t stride_row,
+        const int64_t stride_channel,
+        const int64_t stride_sample,
+        const int64_t mul_stride_row,
+        const int64_t mul_stride_channel,
+        const int64_t mul_stride_sample,
+        const uint3   mul_ncols_packed,
+        const uint3   mul_nrows_packed,
+        const uint3   mul_nchannels_packed,
+        const uint3   mul_nsamples_packed,
+        const int64_t gate_stride_row,
+        const int64_t gate_stride_channel,
+        const int64_t gate_stride_sample,
+        const float   eps) {
+    ggml_cuda_pdl_lc();
+    const int nrows = gridDim.x;
+    const int row   = blockIdx.x;
+    const int tid   = threadIdx.x;
+
+    extern __shared__ float s_sum[];
+
+    ggml_cuda_pdl_sync();
+
+    for (int sample = blockIdx.z; sample < nsamples; sample += gridDim.z) {
+        for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
+            const float * xc    = x    + sample*stride_sample      + channel*stride_channel      + row*stride_row;
+            const float * gatec = gate + sample*gate_stride_sample + channel*gate_stride_channel + row*gate_stride_row;
+            float       * dstc  = dst  + ((sample*nchannels + channel)*nrows + row)*ncols;
+
+            const uint32_t mul_row     = fastmodulo(row, mul_nrows_packed);
+            const uint32_t mul_channel = fastmodulo(channel, mul_nchannels_packed);
+            const uint32_t mul_sample  = fastmodulo(sample, mul_nsamples_packed);
+            const float *  mulc        = mul + mul_sample*mul_stride_sample + mul_channel*mul_stride_channel + mul_row*mul_stride_row;
+
+            auto apply_gate = [](float z) -> float {
+                const float sig = 1.0f / (1.0f + expf(-z));
+                return use_silu ? z * sig : sig;
+            };
+
+            if constexpr (do_vec) {
+                const int      ncols4 = ncols / 4;
+                const float4 * x4     = (const float4 *) xc;
+                const float4 * mul4   = (const float4 *) mulc;
+                const float4 * gate4  = (const float4 *) gatec;
+                float4 *       dst4   = (float4 *) dstc;
+
+                float4 xs = {0.0f, 0.0f, 0.0f, 0.0f};
+                float  tmp = 0.0f;
+                if (tid < ncols4) {
+                    xs  = x4[tid];
+                    tmp = xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+                }
+                tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+                const float scale = rsqrtf(tmp / ncols + eps);
+
+                if (tid < ncols4) {
+                    const float4 m = mul4[tid];
+                    const float4 g = gate4[tid];
+                    float4 r;
+                    r.x = (scale * xs.x) * m.x * apply_gate(g.x);
+                    r.y = (scale * xs.y) * m.y * apply_gate(g.y);
+                    r.z = (scale * xs.z) * m.z * apply_gate(g.z);
+                    r.w = (scale * xs.w) * m.w * apply_gate(g.w);
+                    dst4[tid] = r;
+                }
+            } else {
+                float tmp = 0.0f;
+                for (int col = tid; col < ncols; col += block_size) {
+                    const float xi = xc[col];
+                    tmp += xi * xi;
+                }
+                tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+                const float scale = rsqrtf(tmp / ncols + eps);
+
+                for (int col = tid; col < ncols; col += block_size) {
+                    const uint32_t mcol = fastmodulo(col, mul_ncols_packed);
+                    dstc[col] = (scale * xc[col]) * mulc[mcol] * apply_gate(gatec[col]);
+                }
+            }
+
+            if constexpr (block_size > WARP_SIZE) {
+                __syncthreads();
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
+                                       ggml_tensor *               dst,
+                                       ggml_tensor *               mul_tensor,
+                                       ggml_tensor *               gate_tensor,
+                                       ggml_tensor *               out_tensor,
+                                       bool                        use_silu) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * w = (mul_tensor->src[0] == dst) ? mul_tensor->src[1] : mul_tensor->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(float));
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
+    GGML_ASSERT(gate_tensor->type == GGML_TYPE_F32 && out_tensor->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->nb[0] == sizeof(float) && w->nb[0] == sizeof(float) && gate_tensor->nb[0] == sizeof(float));
+
+    const int ncols     = (int) x->ne[0];
+    const int nrows     = (int) x->ne[1];
+    const int nchannels = (int) x->ne[2];
+    const int nsamples  = (int) x->ne[3];
+
+    const int64_t s01 = x->nb[1] / sizeof(float);
+    const int64_t s02 = x->nb[2] / sizeof(float);
+    const int64_t s03 = x->nb[3] / sizeof(float);
+
+    const int64_t ms01 = w->nb[1] / sizeof(float);
+    const int64_t ms02 = w->nb[2] / sizeof(float);
+    const int64_t ms03 = w->nb[3] / sizeof(float);
+
+    const int64_t gs01 = gate_tensor->nb[1] / sizeof(float);
+    const int64_t gs02 = gate_tensor->nb[2] / sizeof(float);
+    const int64_t gs03 = gate_tensor->nb[3] / sizeof(float);
+
+    const uint3 m_ncols     = init_fastdiv_values((uint32_t) w->ne[0]);
+    const uint3 m_nrows     = init_fastdiv_values((uint32_t) w->ne[1]);
+    const uint3 m_nchannels = init_fastdiv_values((uint32_t) w->ne[2]);
+    const uint3 m_nsamples  = init_fastdiv_values((uint32_t) w->ne[3]);
+
+    const float * x_d    = (const float *) x->data;
+    const float * w_d    = (const float *) w->data;
+    const float * gate_d = (const float *) gate_tensor->data;
+    float *       out_d  = (float *) out_tensor->data;
+    cudaStream_t  stream = ctx.stream();
+
+    const bool vec = ncols % 4 == 0 && ncols > 0 && ncols <= 1024 &&
+        ((uintptr_t) out_d % 16) == 0 &&
+        ggml_cuda_is_aligned(x, 16) &&
+        m_ncols.z == (uint32_t) ncols && ggml_cuda_is_aligned(w, 16) &&
+        ggml_cuda_is_aligned(gate_tensor, 16);
+
+    const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
+
+    auto launch = [&](auto silu_tag) {
+        constexpr bool silu_v = decltype(silu_tag)::value;
+        const int n4 = ncols / 4;
+        if (vec && n4 <= WARP_SIZE) {
+            const ggml_cuda_kernel_launch_params p{ blocks_num, dim3(WARP_SIZE, 1, 1), 0, stream };
+            ggml_cuda_kernel_launch(rms_norm_gated_f32<WARP_SIZE, silu_v, true>, p,
+                x_d, w_d, gate_d, out_d, ncols, nchannels, nsamples,
+                s01, s02, s03, ms01, ms02, ms03, m_ncols, m_nrows, m_nchannels, m_nsamples,
+                gs01, gs02, gs03, eps);
+        } else if (vec && n4 <= 128) {
+            const ggml_cuda_kernel_launch_params p{ blocks_num, dim3(128, 1, 1), 32 * sizeof(float), stream };
+            ggml_cuda_kernel_launch(rms_norm_gated_f32<128, silu_v, true>, p,
+                x_d, w_d, gate_d, out_d, ncols, nchannels, nsamples,
+                s01, s02, s03, ms01, ms02, ms03, m_ncols, m_nrows, m_nchannels, m_nsamples,
+                gs01, gs02, gs03, eps);
+        } else if (vec && n4 <= 256) {
+            const ggml_cuda_kernel_launch_params p{ blocks_num, dim3(256, 1, 1), 32 * sizeof(float), stream };
+            ggml_cuda_kernel_launch(rms_norm_gated_f32<256, silu_v, true>, p,
+                x_d, w_d, gate_d, out_d, ncols, nchannels, nsamples,
+                s01, s02, s03, ms01, ms02, ms03, m_ncols, m_nrows, m_nchannels, m_nsamples,
+                gs01, gs02, gs03, eps);
+        } else {
+            const int bsz = ncols < 1024 ? 256 : 1024;
+            if (bsz == 256) {
+                const ggml_cuda_kernel_launch_params p{ blocks_num, dim3(256, 1, 1), 32 * sizeof(float), stream };
+                ggml_cuda_kernel_launch(rms_norm_gated_f32<256, silu_v, false>, p,
+                    x_d, w_d, gate_d, out_d, ncols, nchannels, nsamples,
+                    s01, s02, s03, ms01, ms02, ms03, m_ncols, m_nrows, m_nchannels, m_nsamples,
+                    gs01, gs02, gs03, eps);
+            } else {
+                const ggml_cuda_kernel_launch_params p{ blocks_num, dim3(1024, 1, 1), 32 * sizeof(float), stream };
+                ggml_cuda_kernel_launch(rms_norm_gated_f32<1024, silu_v, false>, p,
+                    x_d, w_d, gate_d, out_d, ncols, nchannels, nsamples,
+                    s01, s02, s03, ms01, ms02, ms03, m_ncols, m_nrows, m_nchannels, m_nsamples,
+                    gs01, gs02, gs03, eps);
+            }
+        }
+    };
+
+    if (use_silu) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
+}

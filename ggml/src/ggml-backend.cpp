@@ -11,6 +11,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-input.h"
 #include "ggml-backend-impl.h"
+#include "ggml-backend-meta-graph.h"
 #include <atomic>
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
@@ -2257,6 +2258,15 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
     }
 
+    auto is_cuda_like = [](ggml_backend_t b) -> bool {
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        if (ggml_backend_is_meta(b)) {
+            return ggml_backend_meta_device_all_cuda(dev);
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+        return reg != nullptr && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
+    };
+
     // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
@@ -2265,8 +2275,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         if ((input->flags & GGML_TENSOR_FLAG_INPUT_DELTA) && input->extra && ggml_is_contiguous(input)) {
             return ggml_backend_sched_copy_input_delta(sched, split_backend, input, input_cpy);
         }
-        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
-        return true;
+        const size_t nbytes = ggml_nbytes(input);
+        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, nbytes);
+        // Small host inputs (<= 256 KiB) are staged synchronously into pinned host buffers by CUDA backends.
+        return !(nbytes <= 256 * 1024 && is_cuda_like(split_backend));
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
@@ -2282,9 +2294,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     // CUDA's async copy orders both the producer and the destination streams.
     if (sched->meta_async_copy && sched->events[split_backend_id][sched->cur_copy] == NULL &&
-            ggml_backend_is_meta(input_backend) &&
-            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(split_backend))), "CUDA") == 0 &&
-            ggml_nbytes(input) <= 1024 &&
+            (ggml_backend_is_meta(input_backend) || ggml_backend_is_meta(split_backend)) &&
+            is_cuda_like(input_backend) && is_cuda_like(split_backend) &&
             ggml_backend_meta_copy_tensor_async(input_backend, split_backend, input, input_cpy)) {
         static const bool log_paths = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
         static std::atomic<bool> logged{false};

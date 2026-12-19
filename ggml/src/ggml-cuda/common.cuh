@@ -1486,6 +1486,51 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    static constexpr size_t H2D_STAGE_CHUNK_BYTES = 512 * 1024;
+    static constexpr int    H2D_STAGE_NCHUNKS     = 4;
+    static constexpr size_t H2D_STAGE_MAX_COPY    = 256 * 1024;
+
+    char *       h2d_stage_buf = nullptr;
+    size_t       h2d_stage_off = 0;
+    int          h2d_stage_chunk = 0;
+    cudaEvent_t  h2d_stage_events[H2D_STAGE_NCHUNKS] = {};
+    bool         h2d_stage_chunk_active[H2D_STAGE_NCHUNKS] = {};
+    cudaStream_t h2d_stage_stream = nullptr;
+
+    void * stage_h2d(const void * data, size_t size, cudaStream_t s) {
+        if (h2d_stage_buf == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaMallocHost(&h2d_stage_buf, H2D_STAGE_CHUNK_BYTES * H2D_STAGE_NCHUNKS));
+            for (int i = 0; i < H2D_STAGE_NCHUNKS; ++i) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&h2d_stage_events[i], cudaEventDisableTiming));
+            }
+        }
+        if (h2d_stage_stream != nullptr && h2d_stage_stream != s) {
+            CUDA_CHECK(cudaStreamSynchronize(h2d_stage_stream));
+            for (int i = 0; i < H2D_STAGE_NCHUNKS; ++i) {
+                h2d_stage_chunk_active[i] = false;
+            }
+            h2d_stage_off = 0;
+        }
+        h2d_stage_stream = s;
+
+        const size_t padded = (size + 63) & ~size_t(63);
+        if (h2d_stage_off + padded > H2D_STAGE_CHUNK_BYTES) {
+            CUDA_CHECK(cudaEventRecord(h2d_stage_events[h2d_stage_chunk], s));
+            h2d_stage_chunk_active[h2d_stage_chunk] = true;
+            h2d_stage_chunk = (h2d_stage_chunk + 1) % H2D_STAGE_NCHUNKS;
+            if (h2d_stage_chunk_active[h2d_stage_chunk]) {
+                CUDA_CHECK(cudaEventSynchronize(h2d_stage_events[h2d_stage_chunk]));
+                h2d_stage_chunk_active[h2d_stage_chunk] = false;
+            }
+            h2d_stage_off = 0;
+        }
+        char * dst_host = h2d_stage_buf + size_t(h2d_stage_chunk) * H2D_STAGE_CHUNK_BYTES + h2d_stage_off;
+        memcpy(dst_host, data, size);
+        h2d_stage_off += padded;
+        return dst_host;
+    }
+
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
     // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)

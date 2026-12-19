@@ -936,6 +936,10 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
         case GGML_TYPE_F32:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
                 if (ampere_mma_available(cc)) {
+                    // MMF tiles 32 rows/block and leaves most SMs idle for thin F32 routers (e.g. MoE gate_inp [K, 256]).
+                    if (src0_ne[1] >= 16 && src0_ne[1] <= 256 && src0_ne[2]*src0_ne[3] == 1 && src0_ne[0] >= 1024) {
+                        return ne11 <= MMVF_MAX_BATCH_SIZE;
+                    }
                     return ne11 <= 3;
                 }
                 if (cc >= GGML_CUDA_CC_TURING) {
@@ -993,6 +997,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                 // per row: with a long enough K, MMVF wins for the small batches of speculative decoding as long as
                 // its work (rows x batch) stays small relative to the SM count, with a budget that grows with K
                 if (src0_small && src0_ne[0] >= 1024) {
+                    if (type_src1 == GGML_TYPE_BF16 && src0_ne[1] >= 16 && src0_ne[1] <= 256 && src0_ne[2]*src0_ne[3] == 1 && ampere_mma_available(cc)) {
+                        return ne11 <= MMVF_MAX_BATCH_SIZE;
+                    }
                     const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;
                     const int     nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
                     const int64_t max_ncols = blackwell ? MMVF_MAX_BATCH_SIZE : 5;

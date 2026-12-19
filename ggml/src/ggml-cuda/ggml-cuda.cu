@@ -1159,6 +1159,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (h2d_stage_buf != nullptr) {
+        ggml_cuda_set_device(device);
+        for (int i = 0; i < H2D_STAGE_NCHUNKS; ++i) {
+            if (h2d_stage_events[i] != nullptr) {
+                CUDA_CHECK(cudaEventDestroy(h2d_stage_events[i]));
+                h2d_stage_events[i] = nullptr;
+            }
+        }
+        CUDA_CHECK(cudaFreeHost(h2d_stage_buf));
+        h2d_stage_buf = nullptr;
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -3272,7 +3283,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = cuda_ctx->stream();
+    const void * src_ptr = (size > 0 && size <= ggml_backend_cuda_context::H2D_STAGE_MAX_COPY)
+        ? cuda_ctx->stage_h2d(data, size, stream)
+        : data;
+    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, src_ptr, size, cudaMemcpyHostToDevice, stream));
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -3291,6 +3307,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_set_device(cuda_ctx->device);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }

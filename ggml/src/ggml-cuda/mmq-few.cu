@@ -100,9 +100,10 @@ static constexpr __host__ __device__ bool mmq_few_id_supported(const ggml_type t
     return type != GGML_TYPE_NVFP4 && type != GGML_TYPE_F8_E4M3;
 }
 
-// MUL_MAT_ID with fewer than 2 units of 256 values per warp: the warps split the rows, each warp has its own 16 rows.
+// MUL_MAT_ID with fewer than 2 units of 256 values per warp, or MUL_MAT with fewer than 1 unit per warp:
+// split the rows across warps so no warp idles.
 static constexpr __host__ __device__ bool mmq_few_ksplit(const bool has_ids, const int nunits) {
-    return !has_ids || nunits >= 2*MMQ_FEW_NWARPS;
+    return has_ids ? nunits >= 2*MMQ_FEW_NWARPS : nunits >= MMQ_FEW_NWARPS;
 }
 
 #if defined(CP_ASYNC_AVAILABLE)
@@ -1413,6 +1414,12 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
     }
     switch (ncg) {
         case 1:
+            if constexpr (type == GGML_TYPE_Q8_0 && !fp4) {
+                if (src0->ne[0] < 8*QK_K) {
+                    launch_mul_mat_q_few<type, 1, 1, false, fp4, true>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+                    break;
+                }
+            }
             launch_mul_mat_q_few<type, 1, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             break;
         case 2:
@@ -1708,7 +1715,8 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         return 0;
     }
     // with fewer than 8 units of 256 values per row the warps idle, MMVQ and MMQ are better there (MUL_MAT_ID splits the rows instead)
-    if (mmq_few_unit_size(type) == 0 || (!has_ids && ne00 < 8*QK_K)) {
+    const bool allow_short_q8 = !has_ids && type == GGML_TYPE_Q8_0 && cc == GGML_CUDA_CC_AMPERE_GA10X && ne00 >= QK_K;
+    if (mmq_few_unit_size(type) == 0 || (!has_ids && !allow_short_q8 && ne00 < 8*QK_K)) {
         return 0;
     }
     if (has_ids && !mmq_few_id_supported(type)) {
@@ -1799,9 +1807,11 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     // the row must hold a whole number of ring stages of the launched kernel
     const int ncg          = ids ? 1 : mmq_few_ncg(ncols);
     const int nmt          = ids ? 1 : mmq_few_nmt(src0->type, ncg, src0->ne[1], fp4);
-    // One Q5_K block per row occurs in the routed down projection under tensor split.
-    const bool single_unit = ids && src0->type == GGML_TYPE_Q5_K && src0->ne[0] == QK_K &&
-                             mmq_few_grouped_min(src0->type, cc, src0->ne[0]);
+    // One Q5_K block per row occurs in the routed down projection under tensor split,
+    // and short-K Q8_0 (e.g. shared expert down / GDN out) can use single-unit single-stage.
+    const bool single_unit = (ids && src0->type == GGML_TYPE_Q5_K && src0->ne[0] == QK_K &&
+                              mmq_few_grouped_min(src0->type, cc, src0->ne[0])) ||
+                             (!ids && src0->type == GGML_TYPE_Q8_0 && src0->ne[0] < 8*QK_K && ncg == 1);
     const int nunits_stage = single_unit ? 1 : mmq_few_nunits_stage(src0->type, ncg, nmt, fp4);
     if (src0->ne[0] % (nunits_stage*QK_K) != 0) {
         return false;

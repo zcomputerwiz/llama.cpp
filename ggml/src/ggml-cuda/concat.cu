@@ -231,14 +231,16 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
            int64_t   ne3,
           uint64_t   nb0,
           uint64_t   nb1,
-          uint64_t   nb2,
-          uint64_t   nb3) {
-    const int64_t i1 = blockIdx.x;
+           uint64_t   nb2,
+          uint64_t   nb3,
+          int64_t    chunks0) {
+    const int64_t i1 = chunks0 > 1 ? blockIdx.x / chunks0 : blockIdx.x;
+    const int64_t c0 = chunks0 > 1 ? blockIdx.x % chunks0 : 0;
 
     // gridDim.y and gridDim.z are capped at 65535, loop over the rest of ne2 and ne3
     for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
         for (int64_t i2 = blockIdx.y; i2 < ne2; i2 += gridDim.y) {
-            for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
+            for (int64_t i0 = c0 * blockDim.x + threadIdx.x; i0 < ne0; i0 += chunks0 * blockDim.x) {
                 concat_non_cont_copy_elem<T, dim>(
                     src0, src1, dst,
                     ne00, ne01, ne02, ne03,
@@ -284,7 +286,11 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                     (uint32_t) total_elems, ne0_fd, ne1_fd, ne2_fd,
                     dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
             } else {
-                dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
+                int64_t chunks0 = (dst->ne[0] + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE;
+                if (chunks0 < 1 || dst->ne[1] > 1024 || dst->ne[1] > INT32_MAX / chunks0) {
+                    chunks0 = 1;
+                }
+                dim3 grid_dim(dst->ne[1] * chunks0, std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
                 concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
                     (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
                     src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
@@ -292,7 +298,8 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                     src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
                     src1->nb[0], src1->nb[1], src1->nb[2], src1->nb[3],
                     dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
-                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
+                    dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3],
+                    chunks0);
             }
         };
         switch (dim) {
