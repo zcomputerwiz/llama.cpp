@@ -1356,6 +1356,24 @@ protected:
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
 
+        // Older drafts use the variant's default. Explicit taps apply to all loop passes.
+        auto tap_variant = llama_model_dflash_variant(model_dft);
+        char tap[32] = {};
+        if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0) {
+            if (std::strcmp(tap, "layer_input") == 0) {
+                tap_variant = LLAMA_DFLASH_VARIANT_NONE;
+            } else if (std::strcmp(tap, "attn_input") == 0) {
+                char arch[32] = {};
+                llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", arch, sizeof(arch));
+                if (std::strcmp(arch, "qwen4exp") != 0) {
+                    throw std::runtime_error("DFlash: the target does not expose the attention input");
+                }
+                tap_variant = LLAMA_DFLASH_VARIANT_DFLASH2;
+            } else {
+                throw std::runtime_error(std::string("DFlash: unknown target_feature_tap: ") + tap);
+            }
+        }
+
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
@@ -1394,9 +1412,8 @@ protected:
         }
 
         // turn on extraction of the target layers' input embeddings
-        const auto variant = llama_model_dflash_variant(model_dft);
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, target_layer_ids[k], variant);
+            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, target_layer_ids[k], tap_variant);
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
