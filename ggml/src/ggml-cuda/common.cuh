@@ -1497,7 +1497,9 @@ struct ggml_backend_cuda_context {
     bool         h2d_stage_chunk_active[H2D_STAGE_NCHUNKS] = {};
     cudaStream_t h2d_stage_stream = nullptr;
 
-    void * stage_h2d(const void * data, size_t size, cudaStream_t s) {
+    void * stage_h2d(const void * data, size_t row_bytes, cudaStream_t s, size_t rows = 1, size_t pitch = 0) {
+        GGML_ASSERT(row_bytes && rows && rows <= H2D_STAGE_MAX_COPY / row_bytes);
+        const size_t size = row_bytes * rows;
         if (h2d_stage_buf == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaMallocHost(&h2d_stage_buf, H2D_STAGE_CHUNK_BYTES * H2D_STAGE_NCHUNKS));
@@ -1526,7 +1528,13 @@ struct ggml_backend_cuda_context {
             h2d_stage_off = 0;
         }
         char * dst_host = h2d_stage_buf + size_t(h2d_stage_chunk) * H2D_STAGE_CHUNK_BYTES + h2d_stage_off;
-        memcpy(dst_host, data, size);
+        if (rows == 1 || pitch == row_bytes) {
+            memcpy(dst_host, data, size);
+        } else {
+            for (size_t i = 0; i < rows; ++i) {
+                memcpy(dst_host + i * row_bytes, static_cast<const char *>(data) + i * pitch, row_bytes);
+            }
+        }
         h2d_stage_off += padded;
         return dst_host;
     }

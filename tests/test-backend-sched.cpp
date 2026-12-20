@@ -1541,9 +1541,25 @@ static test_result test_meta_async_upload(ggml_backend_t gpu0, ggml_backend_t gp
         patch[i] = (float) (100 + i);
     }
 
+    // Small CUDA uploads must release the host input before the scheduler reuses it.
+    ggml_backend_buffer_ptr staging;
+    if (ggml_backend_meta_device_all_cuda(ggml_backend_get_device(meta.get()))) {
+        if (auto * host = ggml_backend_dev_host_buffer_type(devices[0])) {
+            staging.reset(ggml_backend_buft_alloc_buffer(host, sizeof(input)));
+        }
+    }
     for (ggml_tensor * tensor : tensors) {
-        ggml_backend_tensor_set_async(meta.get(), tensor, input, 0, sizeof(input));
-        ggml_backend_tensor_set_async(meta.get(), tensor, patch, 8 * sizeof(float), sizeof(patch));
+        if (staging) {
+            void * src = ggml_backend_buffer_get_base(staging.get());
+            std::memcpy(src, input, sizeof(input));
+            ggml_backend_tensor_set_async(meta.get(), tensor, src, 0, sizeof(input));
+            std::memcpy(src, patch, sizeof(patch));
+            ggml_backend_tensor_set_async(meta.get(), tensor, src, 8 * sizeof(float), sizeof(patch));
+            std::memset(src, 0, sizeof(input));
+        } else {
+            ggml_backend_tensor_set_async(meta.get(), tensor, input, 0, sizeof(input));
+            ggml_backend_tensor_set_async(meta.get(), tensor, patch, 8 * sizeof(float), sizeof(patch));
+        }
     }
     ggml_backend_synchronize(meta.get());
     for (ggml_tensor * tensor : tensors) {

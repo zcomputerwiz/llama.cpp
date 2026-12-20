@@ -339,8 +339,9 @@ struct expert_store {
     void invalidate() {
         if (owner.load()) {
             ggml_cuda_set_device(device);
-            CUDA_CHECK(cudaMemset(states, 0, layers*sizeof(route_state)));
             CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemsetAsync(states, 0, layers*sizeof(route_state), cudaStreamPerThread));
+            CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
             std::fill_n(queued, 3, -1);
             prefetched = used = 0;
         }

@@ -3308,6 +3308,11 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
+    // Meta can split a small host input into strided uploads. Retire the host read before returning.
+    if (size && n_copies && n_copies <= ggml_backend_cuda_context::H2D_STAGE_MAX_COPY / size) {
+        data = cuda_ctx->stage_h2d(data, size, cuda_ctx->stream(), n_copies, stride_data);
+        stride_data = size;
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }

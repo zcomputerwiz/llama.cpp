@@ -2298,7 +2298,7 @@ static bool ggml_cuda_match_rms_norm_gated(const ggml_cgraph * cgraph, int i, gg
     ggml_tensor * w = (w_mul->src[0] == rms) ? w_mul->src[1] : (w_mul->src[1] == rms ? w_mul->src[0] : nullptr);
     ggml_tensor * x = rms->src[0];
     ggml_tensor * z = sig->src[0];
-    if (!w || w == sig || z == rms || z == w_mul) {
+    if (!w || w == sig || z == rms || z == w_mul || z->view_src == rms || z->view_src == w_mul) {
         return false;
     }
     if (!((out_mul->src[0] == w_mul && out_mul->src[1] == sig) || (out_mul->src[0] == sig && out_mul->src[1] == w_mul))) {
@@ -2417,6 +2417,7 @@ static bool ggml_cuda_match_gdn_beta_gate(const ggml_cgraph * cgraph, int i, ggm
             beta->type == GGML_TYPE_F32 && beta->nb[0] == sizeof(float) &&
             beta->nb[1] % sizeof(float) == 0 && beta->nb[2] % sizeof(float) == 0 && beta->nb[3] % sizeof(float) == 0 &&
             beta != add_n && beta != sp_n && beta != mul_n &&
+            beta->view_src != add_n && beta->view_src != sp_n && beta->view_src != mul_n &&
             ((beta->ne[0] == 1 && beta->ne[1] == mul_n->ne[0] && beta->ne[2] == mul_n->ne[1] && beta->ne[3] == mul_n->ne[2]) ||
              (beta->ne[0] == mul_n->ne[0] && beta->ne[1] == mul_n->ne[1] && beta->ne[2] == mul_n->ne[2] && beta->ne[3] == 1))) {
             const int     idxs4[4] = { i, i + 1, i + 2, k };
