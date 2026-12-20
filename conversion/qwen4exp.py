@@ -15,6 +15,16 @@ from .qwen import _LinearAttentionVReorderBase, _Qwen35MRopeMixin
 from .qwen3vl import Qwen3VLVisionModel
 
 
+def _get_qwen4_vocab_base_pre(model: TextModel, tokenizer, tokenizer_dir: Path | None = None) -> str:
+    res = TextModel.get_vocab_base_pre(model, tokenizer)
+    # Qwen4 hashes like Qwen3.5 but is tiktoken-encoded (ignore_merges)
+    tokenizer_json = (tokenizer_dir or model.dir_model) / "tokenizer.json"
+    if res == "qwen35" and tokenizer_json.is_file():
+        with open(tokenizer_json, encoding="utf-8") as f:
+            if json.load(f).get("model", {}).get("ignore_merges"):
+                res = "qwen4"
+    return res
+
 def write_qwen4_vocab(model: TextModel, model_dir: Path) -> None:
     tokenizer_dir = model_dir
     compat = model_dir / "tokenizer-compat"
@@ -78,6 +88,11 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
     def set_vocab(self):
         write_qwen4_vocab(self, self.dir_model)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        compat = self.dir_model / "tokenizer-compat"
+        tokenizer_dir = self.dir_model if (self.dir_model / "tokenizer.json").is_file() or not (compat / "tokenizer.json").is_file() else compat
+        return _get_qwen4_vocab_base_pre(self, tokenizer, tokenizer_dir)
 
     def _has_fp8_source_scale(self, name: str) -> bool:
         if ".ngram_embedding.shard_" in name:

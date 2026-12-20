@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "mm.cuh"
 
 ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_buffer_type_t buft);
 void ggml_cuda_expert_cache_stats();

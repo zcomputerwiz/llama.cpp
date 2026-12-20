@@ -1,6 +1,8 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
+
+#include "mm.cuh"
 
 void ggml_cuda_hc_norm_pack(const ggml_tensor * mul, int4 * packed, cudaStream_t stream);
 void ggml_cuda_hc_norm_mm(ggml_backend_cuda_context & ctx, const ggml_tensor * mul, ggml_tensor * mm);
