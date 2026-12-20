@@ -2598,6 +2598,8 @@ struct ggml_backend_meta_context {
     void *                               comm_ctx           = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce     = nullptr;
     ggml_backend_comm_graph_compute_t    comm_graph_compute = nullptr;
+    using prepare_fn = void (*)(ggml_cgraph *, ggml_backend_graph_optimize_params *);
+    prepare_fn prepare_recurrent = nullptr;
     std::vector<ggml_cgraph *>           comm_subgraphs;
     std::vector<cached_comm_plan>        comm_plans;
     uint64_t                             comm_plan_tick     = 0;
@@ -2620,6 +2622,10 @@ struct ggml_backend_meta_context {
         }
         name += ")";
 
+        if (ggml_backend_meta_device_all_cuda(meta_dev)) {
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
+            prepare_recurrent = reinterpret_cast<prepare_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_prepare_recurrent_graph"));
+        }
         if (n_devs > 1) {
             ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
@@ -3686,6 +3692,14 @@ bool ggml_backend_meta_event_wait_simple(ggml_backend_event_t event, ggml_backen
     return false;
 }
 
+// Reorder once before allocation so all ranks keep the same dependencies.
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
+    auto * ctx = static_cast<ggml_backend_meta_context *>(backend->context);
+    if (ctx->prepare_recurrent) {
+        ctx->prepare_recurrent(graph, params);
+    }
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -3702,7 +3716,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ ggml_backend_meta_event_record,
     /* .event_wait              = */ ggml_backend_meta_event_wait,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

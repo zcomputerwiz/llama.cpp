@@ -3120,6 +3120,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_GRAPH_EARLY_READY"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--cuda-mmvq-split-gate"}, {"--no-cuda-mmvq-split-gate"},
+        "schedule small-K Q4_0/Q4_K/Q5_K gate weights separately in fused CUDA matvecs (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_MMVQ_SPLIT_GATE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-pack"}, {"--no-cuda-expert-pack"},
+        "reuse Qwen4 grouped gate/up activation packing across eight experts (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_PACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-gdn-prepare"}, {"--no-cuda-gdn-prepare"},
+        "fuse recurrent convolution state and DeltaNet preparation (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_GDN_PREPARE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--cuda-meta-shared-branch"}, {"--no-cuda-meta-shared-branch"},
         "fork Q8_0 shared expert projections onto a second CUDA stream during unified graph capture (enabled by default on Windows GA10x)",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_SHARED_BRANCH"] = value ? "1" : "0"; }

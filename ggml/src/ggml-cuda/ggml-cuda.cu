@@ -6258,6 +6258,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_set_ampere_options") == 0) {
         return (void *)ggml_backend_cuda_set_ampere_options;
     }
+    if (strcmp(name, "ggml_cuda_prepare_recurrent_graph") == 0) {
+        return (void *) ggml_cuda_prepare_recurrent_graph;
+    }
     if (strcmp(name, "ggml_backend_cuda_set_meta_graph_options") == 0) {
         return (void *)ggml_backend_cuda_set_meta_graph_options;
     }
