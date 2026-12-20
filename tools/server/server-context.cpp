@@ -332,7 +332,7 @@ struct server_reasoning_loop_detector {
         clear_think_state();
     }
 
-    void init(const llama_vocab * vocab, const common_params_sampling & sparams, const llama_tokens & prompt_tokens) {
+    void init(const llama_vocab * vocab, const common_params_sampling & sparams, const server_tokens & prompt_tokens) {
         reset_all();
         break_enabled      = sparams.reasoning_loop_break;
         pivot_enabled      = sparams.reasoning_loop_pivot;
@@ -373,10 +373,25 @@ struct server_reasoning_loop_detector {
             pivot_tokens = common_tokenize(vocab, pmsg, false, true);
         }
 
-        // Scan prompt tokens so prompts ending inside <think> start active from generated token 0.
+        // For distinct single-token markers, only the last marker matters.
+        if (start_seq.size() == 1 && end_seqs.size() == 1 && end_seqs.front().size() == 1 &&
+                start_seq.front() != end_seqs.front().front() &&
+                start_seq.front() != LLAMA_TOKEN_NULL && end_seqs.front().front() != LLAMA_TOKEN_NULL) {
+            for (size_t i = prompt_tokens.size(); i > 0; --i) {
+                const llama_token tok = prompt_tokens[i - 1];
+                if (tok == start_seq.front() || tok == end_seqs.front().front()) {
+                    in_think = tok == start_seq.front();
+                    break;
+                }
+            }
+            enabled = true;
+            return;
+        }
+
         llama_tokens scan;
         scan.reserve(prompt_tokens.size());
-        for (llama_token tok : prompt_tokens) {
+        for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+            const llama_token tok = prompt_tokens[i];
             if (tok == LLAMA_TOKEN_NULL) {
                 continue;
             }
@@ -2666,7 +2681,7 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
-        slot.loop_detector.init(vocab, slot.task->params.sampling, slot.task->tokens.get_text_tokens());
+        slot.loop_detector.init(vocab, slot.task->params.sampling, slot.task->tokens);
         slot.inject_tokens.clear();
         slot.loop_break_active = false;
 
