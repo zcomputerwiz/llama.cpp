@@ -27,10 +27,14 @@ On Windows, standalone `llama-server` requests Above Normal process priority at 
 
 ### Qwen4 long-context options
 
+- `--loop N` (`LLAMA_ARG_LOOP`, `1..8`) sets Qwen4 (`qwen4exp`) recurrent depth (`1` = plain model, `2` = recommended, `3` = deepest). Requires loop weights inside the model or `--loop-file FNAME` (`LLAMA_ARG_LOOP_FILE`, alias for `--shard`).
+- `--loop-cd W` (`LLAMA_ARG_LOOP_CD`) extrapolates the final hidden state away from the first pass on every token (`0 = off`, default loaded from model or loop file).
+- `--no-loop-pp` (`LLAMA_ARG_NO_LOOP_PP`) uses a single pass for fresh single-sequence prompt batches in an empty context.
 - `--loop-prefill-tail N` runs one loop pass on the prefix of a fresh single-slot text prompt and the full depth on its last `N` tokens and during generation. The prefix cache seeds the later loops, so this option can change the output. Cached, shared, multimodal, and embedding requests use full-depth prefill.
 - `--qwen4-loop-final-taps` taps DFlash/layer hidden inputs from the final loop pass instead of pass 0 (`LLAMA_QWEN4_LOOP_FINAL_TAPS`, default off). Enable only with a draft model trained on final-loop taps.
 - `--qwen4-kv-bucket N` accepts 256, 512, 1024, or 2048 for tensor-split Qwen4. The default is 1024 for single-sequence caches of at least 128 Ki tokens and 512 otherwise. Larger buckets can reduce CUDA graph captures while processing more masked KV rows.
-- `--qwen4-qsa-rows MODE` selects `off`, `prefill`, or `all` (`LLAMA_QWEN4_QSA_ROWS`, default `off`) for QSA K/V row-list selection.
+- `--qwen4-qsa-rows MODE` selects `off`, `prefill`, or `all` (`LLAMA_QWEN4_QSA_ROWS`, default `off`) for QSA K/V row-list selection (`prefill` reduces prefill compute VRAM at the cost of a small FP order difference).
+- `--qwen4-reclaim-prefill` (`LLAMA_ARG_QWEN4_RECLAIM_PREFILL`) and `--qwen4-reclaim-mtp` (`LLAMA_ARG_QWEN4_RECLAIM_MTP`) release Qwen4 prefill and DMTP stage-1 / DFlash2 compute buffers after prompt processing in single-slot server mode (`-np 1`) to lower peak VRAM.
 - `--meta-mtp-cache-mib N` sets the target device scheduler MiB budget for Meta MTP graph cache growth (`LLAMA_META_MTP_CACHE_MIB`, `0` keeps the 12-slot cap).
 - Eligible Ampere GA10x workloads use tiled sparse attention masks and selected-row Q8_0 V conversion by default. Use `--no-cuda-fa-long-mask-tiles` or `--no-cuda-fa-q8-selected-rows` (or set `GGML_CUDA_FA_LONG_MASK_TILES=0` / `GGML_CUDA_FA_Q8_SELECTED_ROWS=0`) to disable the respective path for comparisons.
 
@@ -57,6 +61,36 @@ Other optimizations already enabled on eligible paths have individual controls:
 - Attention, MMQ, and packing: `--no-cuda-fa-long-mask-tiles`, `--no-cuda-fa-q8-selected-rows`, `--no-cuda-fa-stream-k-shared`, `--no-cuda-hc-norm-pack`, `--no-qwen4-hc-mmq`, `--no-qwen4-hc-fuse`, `--no-cuda-mmq-few-single-stage`.
 - CUDA scheduling, allocator, and transfers: `--no-cuda-blocking-sync`, `--no-cuda-meta-graph`, `--no-cuda-meta-prepare-warmup`, `--no-cuda-meta-early-ready`, `--no-cuda-meta-parallel-capture`, `--no-cuda-meta-shared-branch`, `--no-cuda-ar-p2p`, `--no-cuda-ar-pingpong`, `--no-cuda-ar-bf16`, `--no-sched-pinned-growth`, `--meta-sync-host-input`, `--no-meta-share-split-state`.
 - Speculation and indexing: `--no-batch-candidates`, `--no-mtp-batch-accept-readback`, `--no-dflash-state-prefix`, `--no-dmtp-device-state-early`, `--no-qwen4-pool-input-delta`.
+
+### Qwen4 Ubuntu quick start
+
+Use the `cuda-allreduce-p2p-loop` branch and build with CUDA enabled:
+
+```sh
+git clone -b cuda-allreduce-p2p-loop https://github.com/zcomputerwiz/llama.cpp.git
+cd llama.cpp
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build --config Release -j
+```
+
+Dual-GPU `--loop 3` Thinking preset (with the loop-3 fine-tuned DFlash2 draft and reasoning-loop guardrails):
+
+```sh
+./build/bin/llama-server \
+  -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --loop-file looped-qwen4-loop.gguf --loop 3 --qwen4-loop-final-taps \
+  -md Qwen4-35B-A3B-DFlash-b8-loop3-v2-Q8_0.gguf \
+  --spec-type draft-dflash2 --spec-draft-n-max 7 \
+  --spec-draft-sampling probabilistic --spec-draft-p-min 0 \
+  -sm tensor -ngl 999 -ngld 999 -fa 1 \
+  -c 256000 -np 1 -b 2048 -ub 2048 -t 4 -tb 4 \
+  -ctk q4_0 -ctv q8_0 \
+  --reasoning on --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 \
+  --reasoning-loop-break --reasoning-loop-temp 1.4 --reasoning-loop-pivot
+```
+
+- For maximum speed (`--loop 1`), drop `--loop-file`, `--loop 3`, and `--qwen4-loop-final-taps`, pass `--loop 1`, and use the standard `Qwen4-35B-A3B-DFlash-b8-Q8_0.gguf` draft model.
+- For deterministic non-thinking runs (`--reasoning off --temp 0`), omit `--spec-draft-sampling probabilistic` and `--reasoning-loop-*`.
 
 <!-- HELP_START -->
 
