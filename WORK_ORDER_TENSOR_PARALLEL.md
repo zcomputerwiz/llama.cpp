@@ -2,6 +2,28 @@
 
 ## 0. Current State & Handoff Summary
 
+### CUDA recurrent preparation and expert packing, 2026-12-20
+
+Code commit `ccc66f086`. The MMVQ output row bound and RMSNorm/RoPE fusion safety checks are unconditional. Three opt-in experiments accept matching `--no-` switches.
+
+- `--cuda-gdn-prepare` gathers convolution state and GDN input nodes before allocation. Meta prepares one common order before splitting. The CUDA matcher requires compatible state stores, shapes, strides and aliases. Keep the existing fallback for other graphs.
+- `--cuda-expert-pack` packs the broadcast gate/up activation once per token per dispatch, then writes the eight expert layouts. Requires 2048 input elements, eight routes and up to eight tokens in the grouped Q8_1 activation path. Down projections and separate hot/cold dispatches still have independent inputs or routing lists.
+- `--cuda-mmvq-split-gate` separates gate and up reads inside the small-K single-column fused Q4_0, Q4_K and Q5_K matvec. The long run tests the switch, not the kernel hit rate.
+
+Two RTX 3090s, Qwen4 UD-Q4_K_XL, full residency, tensor split, loop 2 with 2048-token tail, 256000 context, Q4_0/Q8_0 KV, 2048 batch and ubatch, DFlash2 seven proposals, greedy seed 42, reasoning off. Each fresh server warmed up on 1704/256 then ran the uncached 122083/8192 forced generation. Local results are under `%TEMP%/llama-event-graph-20261207/cuda-recurrent-1220`. The first four runs preceded the Meta callback lookup cache and small-K option. The final three used both code changes.
+
+| Run | Prompt t/s | Decode t/s | Decode CPU | Accepted / proposed |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 3458.3 | 125.49 | 12.2% | 6105 / 14600 |
+| GDN | 3493.7 | 129.24 | 11.1% | 6105 / 14595 |
+| Expert pack | 3448.0 | 126.00 | 17.1% | 6105 / 14600 |
+| GDN + expert pack | 3486.1 | 129.08 | 12.6% | 6105 / 14595 |
+| GDN repeat | 3402.9 | 126.81 | 15.2% | 6105 / 14595 |
+| Control repeat | 3480.9 | 127.74 | 11.5% | 6105 / 14600 |
+| Small-K | 3478.4 | 124.41 | 21.6% | 6105 / 14600 |
+
+All runs recovered all three labels and matched token SHA-256 `e16dd2c9b1be5a299710ac9f60006cbe5c8a245b08cb01d6ffab12f4aedf64f0`. GDN gained 3.0% then lost 0.7% against the paired controls. Leave all three off pending more samples. A separate short run with `LLAMA_OPT_PATH_LOG=1` confirmed convolution state, GDN prologue and expert packing on the actual tensor model. The upstream DeepSeek/GLM HC weight fusion did not match Qwen4 and was excluded. Muse Glimmer has no local checkpoint in the standard HF cache and was not benchmarked.
+
 ### Windows CUDA checkpoint on `origin/cuda-allreduce-p2p-loop`
 
 - Windows CUDA uses one event-ordered graph across both GPUs when peer capture is eligible. The segmented path covers bulk prefill and other ineligible graphs. CUDA draft handoffs wait on producer events on the consumer stream.
