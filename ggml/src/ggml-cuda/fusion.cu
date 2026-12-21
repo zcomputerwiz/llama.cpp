@@ -2527,7 +2527,10 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 // try and fuse nodes and return the number of nodes to skip
-static int ggml_cuda_try_fuse_hc_norm_pack(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i) {
+static int ggml_cuda_try_fuse_hc_norm_pack(ggml_backend_cuda_context * ctx, ggml_cgraph * graph, int i, bool post = false) {
+    if (i >= graph->n_nodes) {
+        return 0;
+    }
     if (graph->nodes[i]->op != GGML_OP_RMS_NORM || i + 3 >= graph->n_nodes ||
             graph->nodes[i + 2]->op != GGML_OP_RESHAPE) {
         return 0;
@@ -2565,7 +2568,30 @@ static int ggml_cuda_try_fuse_hc_norm_pack(ggml_backend_cuda_context * ctx, ggml
             ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) || !ggml_cuda_should_use_mmq_few(w, flat, nullptr, mm, cc)) {
         return 0;
     }
-    ggml_cuda_hc_norm_mm(*ctx, mul, mm);
+    if (post) {
+        if (x != graph->nodes[i - 1] || x->src[3] || ggml_get_op_params_f32(x->src[2], 0) != 2.0f) {
+            return 0;
+        }
+        const ggml_tensor * block = x->src[0];
+        const ggml_tensor * residual = x->src[1];
+        const ggml_tensor * gate = x->src[2]->src[0]->src[0];
+        if (block->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 ||
+                !ggml_is_matrix(block) || block->ne[0] != 2048 || block->ne[1] != x->ne[2] ||
+                !ggml_are_same_shape(residual, x) || !ggml_is_contiguous(residual) || !ggml_is_contiguous(block) ||
+                !ggml_cuda_is_aligned(block, 16) || !ggml_cuda_is_aligned(residual, 16) ||
+                !ggml_is_matrix(gate) || gate->ne[0] != 4 || gate->ne[1] != x->ne[2] ||
+                gate->nb[0] != sizeof(float) || gate->nb[1] % sizeof(float) != 0 ||
+                ggml_cuda_tensors_overlap(mul, block) || ggml_cuda_tensors_overlap(mul, gate) ||
+                ggml_cuda_tensors_overlap(mul, residual) || ggml_cuda_tensors_overlap(x, mul)) {
+            return 0;
+        }
+        static const bool log_path = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
+        if (log_path) {
+            static const bool logged = (GGML_LOG_INFO("CUDA HC post + norm pack active\n"), true);
+            GGML_UNUSED(logged);
+        }
+    }
+    ggml_cuda_hc_norm_mm(*ctx, mul, mm, post);
     return offset;
 }
 
@@ -3549,6 +3575,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        static const bool post_pack = getenv("GGML_CUDA_HC_POST_PACK") && atoi(getenv("GGML_CUDA_HC_POST_PACK"));
+        if (post_pack) {
+            if (int n = ggml_cuda_try_fuse_hc_norm_pack(cuda_ctx, cgraph, i + 3, true)) {
+                return 3 + n;
+            }
+        }
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
     }

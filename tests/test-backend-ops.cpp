@@ -4201,21 +4201,36 @@ struct test_rms_norm_back : public test_case {
 struct test_hc_norm_pack : public test_case {
     int nt;
     int rows;
+    bool post;
+    ggml_tensor * updated = nullptr;
     ggml_tensor * normalized;
     ggml_tensor * projected;
 
-    test_hc_norm_pack(int nt, int rows) : nt(nt), rows(rows) {}
+    test_hc_norm_pack(int nt, int rows, bool post = false) : nt(nt), rows(rows), post(post) {}
 
     std::string op_desc(ggml_tensor *) override { return "HC_NORM_PACK"; }
-    std::string vars() override { return VARS_TO_STR2(nt, rows); }
+    std::string vars() override { return VARS_TO_STR3(nt, rows, post); }
     bool run_whole_graph() override { return true; }
-    std::vector<ggml_tensor *> fusion_test_nodes() override { return { normalized, projected }; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (post) {
+            return { updated, normalized, projected };
+        }
+        return { normalized, projected };
+    }
     double max_nmse_err() override { return 5e-4; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, nt);
         auto * gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
         auto * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 8192, rows);
+        if (post) {
+            auto * block = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, nt);
+            auto * raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows == 260 ? 260 : 4, nt);
+            auto * gate = ggml_view_2d(ctx, raw, 4, nt, raw->nb[1], (raw->ne[0] - 4)*sizeof(float));
+            updated = ggml_dsv4_hc_post(ctx, block, x, ggml_scale(ctx, ggml_sigmoid(ctx, gate), 2.0f), nullptr);
+            ggml_set_output(updated);
+            x = updated;
+        }
         normalized = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), gamma);
         ggml_set_output(normalized);
         auto * flat = ggml_reshape_2d(ctx, normalized, 8192, nt);
@@ -13934,6 +13949,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int nt : {4, 5, 6, 7, 8, 9}) {
         test_cases.emplace_back(new test_hc_norm_pack(nt, 256));
         test_cases.emplace_back(new test_hc_norm_pack(nt, 260));
+        test_cases.emplace_back(new test_hc_norm_pack(nt, 256, true));
+        test_cases.emplace_back(new test_hc_norm_pack(nt, 260, true));
     }
 
     // shapes below exceed the CUDA gridDim.y/gridDim.z limit of 65535 (#27901)

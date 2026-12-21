@@ -778,7 +778,9 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
     quantize_mmq_few_write<ds_layout, wmma>(quantize_mmq_few_pack<ds_layout>(xi), yg, iu, g);
 }
 
-static __global__ void hc_norm_pack(const float4 * x, const float4 * gamma, float4 * dst, int4 * packed, int nt, float eps) {
+template <bool post>
+static __global__ void hc_norm_pack(float4 * x, const float4 * gamma, float4 * dst, int4 * packed, int nt, float eps,
+        const float4 * block, const float4 * residual, const float * gate, int64_t stride) {
     constexpr int threads = 512;
     const int token = blockIdx.y;
     const int i = blockIdx.x*threads + threadIdx.x;
@@ -786,7 +788,16 @@ static __global__ void hc_norm_pack(const float4 * x, const float4 * gamma, floa
     float4 r = make_float4(0, 0, 0, 0);
     if (token < nt) {
         __shared__ float sums[threads/WARP_SIZE];
-        const float4 v = x[j];
+        float4 v;
+        if constexpr (post) {
+            const float p = 2.0f * (1.0f / (1.0f + expf(-gate[token*stride + blockIdx.x])));
+            const float4 b = block[token*threads + threadIdx.x];
+            const float4 a = residual[j];
+            v = make_float4(b.x*p + a.x, b.y*p + a.y, b.z*p + a.z, b.w*p + a.w);
+            x[j] = v; // The next residual update still needs the unnormalized streams.
+        } else {
+            v = x[j];
+        }
         const float4 m = gamma[i];
         const float ss = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
         const float scale = rsqrtf(block_reduce<block_reduce_method::SUM, threads>(ss, sums)/2048 + eps);
@@ -797,11 +808,16 @@ static __global__ void hc_norm_pack(const float4 * x, const float4 * gamma, floa
     quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_D4, false>(r, yg, 4*i % QK_K, token);
 }
 
-void ggml_cuda_hc_norm_pack(const ggml_tensor * mul, int4 * packed, cudaStream_t stream) {
+void ggml_cuda_hc_norm_pack(const ggml_tensor * mul, int4 * packed, cudaStream_t stream, bool post) {
     const ggml_tensor * norm = mul->src[0];
     const ggml_cuda_kernel_launch_params params(dim3(4, MMQ_FEW_NCOLS), dim3(512), 0, stream);
-    ggml_cuda_kernel_launch(hc_norm_pack, params, (const float4 *) norm->src[0]->data, (const float4 *) mul->src[1]->data,
-            (float4 *) mul->data, packed, (int) mul->ne[2], ggml_get_op_params_f32(norm, 0));
+    const ggml_tensor * x = norm->src[0];
+    const ggml_tensor * gate = post ? x->src[2]->src[0]->src[0] : nullptr;
+    auto kernel = post ? hc_norm_pack<true> : hc_norm_pack<false>;
+    ggml_cuda_kernel_launch(kernel, params, (float4 *) x->data, (const float4 *) mul->src[1]->data,
+            (float4 *) mul->data, packed, (int) mul->ne[2], ggml_get_op_params_f32(norm, 0),
+            post ? (const float4 *) x->src[0]->data : nullptr, post ? (const float4 *) x->src[1]->data : nullptr,
+            gate ? (const float *) gate->data : nullptr, gate ? int64_t(gate->nb[1]/sizeof(float)) : int64_t(0));
 }
 
 // Each thread quantizes 4 values of one column, see quantize.cuh for the layouts.

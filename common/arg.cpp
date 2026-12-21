@@ -3155,6 +3155,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_META_SHARE_SPLIT_STATE"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--cuda-hc-post-pack"}, {"--no-cuda-hc-post-pack"},
+        "combine Qwen4 residual updates with normalization and packing on GA10x (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_HC_POST_PACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--cuda-fa-mask-bits"}, {"--no-cuda-fa-mask-bits"},
         "reuse sparse attention selection bits across both long-mask passes on GA10x (experimental, default: off)",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_MASK_BITS"] = value ? "1" : "0"; }

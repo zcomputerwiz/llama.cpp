@@ -2,8 +2,8 @@
 
 #include "common.cuh"
 
-void ggml_cuda_hc_norm_pack(const ggml_tensor * mul, int4 * packed, cudaStream_t stream);
-void ggml_cuda_hc_norm_mm(ggml_backend_cuda_context & ctx, const ggml_tensor * mul, ggml_tensor * mm);
+void ggml_cuda_hc_norm_pack(const ggml_tensor * mul, int4 * packed, cudaStream_t stream, bool post);
+void ggml_cuda_hc_norm_mm(ggml_backend_cuda_context & ctx, const ggml_tensor * mul, ggml_tensor * mm, bool post);
 
 // ids != nullptr: MUL_MAT_ID. dst is the MUL_MAT or MUL_MAT_ID node, it holds the src1 precision requested by the graph.
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc,

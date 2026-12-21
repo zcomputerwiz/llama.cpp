@@ -1535,9 +1535,9 @@ static bool mmq_few_use_fp4(const ggml_type type, const ggml_prec prec_requested
     return ggml_cuda_mmq_get_prec_src1(type, prec_requested == GGML_PREC_UNDEFINED ? GGML_PREC_Q8 : prec_requested, cc) == GGML_PREC_Q4;
 }
 
-void ggml_cuda_hc_norm_mm(ggml_backend_cuda_context & ctx, const ggml_tensor * mul, ggml_tensor * mm) {
+void ggml_cuda_hc_norm_mm(ggml_backend_cuda_context & ctx, const ggml_tensor * mul, ggml_tensor * mm, bool post) {
     ggml_cuda_pool_alloc<int4> packed(ctx.pool(), (8192/QK_K)*MMQ_FEW_Q8_1_INT4);
-    ggml_cuda_hc_norm_pack(mul, packed.get(), ctx.stream());
+    ggml_cuda_hc_norm_pack(mul, packed.get(), ctx.stream(), post);
     launch_mul_mat_q_few<GGML_TYPE_Q8_0, 1, 1>(mm->src[0], mm->src[1], mm, packed.get(), nullptr, nullptr, ctx.stream());
 }
 
