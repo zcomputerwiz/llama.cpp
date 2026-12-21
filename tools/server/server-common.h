@@ -253,6 +253,9 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // Valid until the next mutation of this prompt or scratch.
+    const llama_tokens & text_tokens_view(llama_tokens & scratch) const &;
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 

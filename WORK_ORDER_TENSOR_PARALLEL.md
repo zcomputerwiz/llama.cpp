@@ -2,6 +2,12 @@
 
 ## 0. Current State & Handoff Summary
 
+### Speculative prompt reuse
+
+--spec-borrow-prompt (default on) / --no-spec-borrow-prompt. Scan for null placeholders with std::find before draft dispatch. The slot lends its existing vector to synchronous drafters until handle_last_sampled_token updates the prompt. Use persistent filtered scratch for media or other null IDs. This removes the per-round allocation and copy on text, but still searches for nulls. Static Windows CPU test-server-component passed all 282 assertions.
+
+- %TEMP%/llama-event-graph-20261207/borrow-prompt. No-loop compact GPU greedy, 122083 prompt, 5064 generation, identical tokens (874e3f89) and 3947/7812 accepted. Copy 175.98 t/s at 41.8 percent CPU, borrow 180.36 at 37.0 percent. One pair with varying CPU load is insufficient to establish a speedup.
+
 ### Greedy DFlash2 selector and device handoff work orders, 2026-12-21
 
 WO-G1 (implemented). --dflash-gpu-greedy / --no-dflash-gpu-greedy, default off. Select the tail of a single DFlash2 or DMTP block on the lattice backend. For each position, compute all 16 predecessor choices in parallel with strict first-maximum semantics, then follow the chain from predecessor zero. Only IDs return to the existing host output buffer. The host still synchronizes and assembles the verifier batch. Fall back to the existing lattice for sampling, positive p_min, multiple sequences, unsupported shapes, split batches or an unavailable CUDA extension. The DMTP MTP prefix is unchanged.

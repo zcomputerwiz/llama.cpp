@@ -35,6 +35,15 @@ static void test_server_tokens_basic(testing & t) {
     t.assert_equal("push_back", (size_t) 4, st.size());
     t.assert_true("get_tokens", st.get_tokens() == llama_tokens({1, 2, 3, 4}));
 
+    llama_tokens scratch{42};
+    t.assert_true("borrow text", &st.text_tokens_view(scratch) == &st.get_tokens());
+    t.assert_true("no copy", scratch == llama_tokens({42}));
+    server_tokens mixed(llama_tokens{LLAMA_TOKEN_NULL, 7, LLAMA_TOKEN_NULL, 8, LLAMA_TOKEN_NULL}, true);
+    t.assert_true("filter media", mixed.text_tokens_view(scratch) == mixed.get_text_tokens());
+    t.assert_true("scratch storage", &mixed.text_tokens_view(scratch) == &scratch);
+    server_tokens empty(llama_tokens{LLAMA_TOKEN_NULL}, false);
+    t.assert_true("clear stale scratch", empty.text_tokens_view(scratch).empty());
+
     st.insert({5, 6});
     t.assert_true("insert appends", st.get_tokens() == llama_tokens({1, 2, 3, 4, 5, 6}));
 

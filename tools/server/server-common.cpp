@@ -791,6 +791,18 @@ server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_m
     return result;
 }
 
+const llama_tokens & server_tokens::text_tokens_view(llama_tokens & scratch) const & {
+    // Audio and synthetic inputs can also contain null tokens without a media map.
+    const auto first = std::find(tokens.begin(), tokens.end(), LLAMA_TOKEN_NULL);
+    if (first == tokens.end()) {
+        return tokens;
+    }
+    scratch.reserve(tokens.size());
+    scratch.assign(tokens.begin(), first);
+    std::remove_copy(first + 1, tokens.end(), std::back_inserter(scratch), LLAMA_TOKEN_NULL);
+    return scratch;
+}
+
 llama_tokens server_tokens::get_text_tokens() const {
     llama_tokens res;
     res.reserve(tokens.size());

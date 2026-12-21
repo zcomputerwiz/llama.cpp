@@ -4562,7 +4562,18 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        static const bool borrow_prompt = [] {
+                            const char * value = std::getenv("LLAMA_SPEC_BORROW_PROMPT");
+                            return !value || std::atoi(value) != 0;
+                        }();
+                        // All drafters finish reading before handle_last_sampled_token appends to the prompt.
+                        const llama_tokens * prompt;
+                        if (borrow_prompt) {
+                            prompt = &slot.prompt.tokens.text_tokens_view(slot.spec_prompt);
+                        } else {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                            prompt = &slot.spec_prompt;
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
 
@@ -4571,7 +4582,7 @@ private:
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
+                            /* .prompt   = */ prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp            = */ slot.active_temp,
