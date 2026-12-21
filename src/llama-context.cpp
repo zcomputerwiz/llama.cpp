@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "ggml-dflash-shadow.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -654,6 +655,11 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (dflash_shadow.check.state) {
+        LLAMA_LOG_INFO("DMTP shadow: queued %d, checked %d, mismatches %d\n",
+                       dflash_shadow.queued, dflash_shadow.checked, dflash_shadow.mismatches);
+        dflash_shadow.check.api->destroy(dflash_shadow.check.state);
+    }
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
     if (gf_cache_meta_mtp && !gf_cache.empty()) {
@@ -2222,7 +2228,30 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
-        res->set_inputs(&ubatch);
+        auto & shadow = dflash_shadow;
+        if (shadow.pos >= 0) {
+            bool verify = ubatch.n_tokens == 8 && ubatch.token && !ubatch.is_mixed() && ubatch.n_seqs_unq == 1;
+            for (int i = 0; verify && i < 8; ++i) {
+                verify = ubatch.pos[i] == shadow.pos+i && ubatch.n_seq_id[i] == 1 && ubatch.seq_id[i][0] == shadow.seq;
+            }
+            shadow.pos = -1;
+            auto inputs = ubatch;
+            auto & check = shadow.check;
+            check.checked = false;
+            inputs.dflash_check = verify ? &check : nullptr;
+            res->set_inputs(&inputs);
+            if (check.checked) {
+                ++shadow.checked;
+                if (!check.match) {
+                    ++shadow.mismatches;
+                    LLAMA_LOG_ERROR("DMTP shadow mismatch at position %d\n", ubatch.pos[0]);
+                } else if (shadow.checked == 1 || shadow.checked % 256 == 0) {
+                    LLAMA_LOG_INFO("DMTP shadow: checked %d blocks on two GPUs, mismatches %d\n", shadow.checked, shadow.mismatches);
+                }
+            }
+        } else {
+            res->set_inputs(&ubatch);
+        }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
@@ -2961,7 +2990,44 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                     using select_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *, int32_t);
                     auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_h));
                     auto select = reg ? reinterpret_cast<select_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_greedy")) : nullptr;
-                    if (select) {
+                    static const bool shadow_enabled = [] {
+                        const char * value = std::getenv("LLAMA_DFLASH_DEVICE_SHADOW");
+                        return value && std::atoi(value) != 0;
+                    }();
+                    auto * target = cparams.ctx_other;
+                    if (shadow_enabled && selection->steps == 6 && n_rows == 8 && ubatch.token &&
+                            llama_model_dflash_has_mtp_prefix(&model) && target && target->model.arch == LLM_ARCH_QWEN4EXP &&
+                            target->model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && target->cparams.n_seq_max == 1 && reg) {
+                        auto & shadow = target->dflash_shadow;
+                        auto & check = shadow.check;
+                        if (!check.api) {
+                            auto get_api = reinterpret_cast<ggml_dflash_shadow_get_api>(
+                                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_shadow"));
+                            if (get_api) {
+                                check.api = get_api();
+                                const auto & hp = target->model.hparams;
+                                ggml_dflash_shadow_params p{};
+                                p.n_gram = hp.ple_ngram_size;
+                                p.n_heads = hp.ple_n_heads;
+                                p.per_gram = hp.ple_heads_per_ngram;
+                                p.eos = hp.ple_eos_token_id;
+                                static_assert(LLAMA_MAX_PLE_NGRAM <= 8 && LLAMA_MAX_PLE_HEADS <= 64, "shadow capacity");
+                                std::copy_n(hp.ple_layer_multipliers.begin(), p.n_gram, p.multipliers);
+                                std::copy_n(hp.ple_head_vocab_sizes.begin(), p.n_heads, p.vocab);
+                                std::copy_n(hp.ple_head_offsets.begin(), p.n_heads, p.offsets);
+                                check.state = check.api->create(backend_h, &p);
+                                if (!check.state) {
+                                    LLAMA_LOG_WARN("DMTP shadow unavailable for this CUDA layout or PLE shape\n");
+                                }
+                            }
+                        }
+                        shadow.pos = -1;
+                        if (check.state && check.api->queue(check.state, backend_h, t_h_nextn, ubatch.token[0], ubatch.token[1])) {
+                            shadow.pos = ubatch.pos[0];
+                            shadow.seq = ubatch.seq_id[0][0];
+                            ++shadow.queued;
+                        }
+                    } else if (select && !shadow_enabled) {
                         selection->selected = select(backend_h, t_h_nextn, reinterpret_cast<int32_t *>(embd_nextn_out), selection->steps);
                     }
                 }

@@ -3160,6 +3160,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_HC_POST_PACK"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--dflash-device-shadow"}, {"--no-dflash-device-shadow"},
+        "check greedy Qwen4 DMTP IDs and PLE rows on two CUDA devices against the CPU (diagnostic, default: off)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_DEVICE_SHADOW"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--dflash-gpu-greedy"}, {"--no-dflash-gpu-greedy"},
         "select greedy DFlash2 candidates on CUDA for a single sequence (experimental, default: off)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_GPU_GREEDY"] = value ? "1" : "0"; }

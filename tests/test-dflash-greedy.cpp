@@ -1,4 +1,5 @@
 #include "ggml.h"
+#include "ggml-dflash-shadow.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
@@ -108,6 +109,45 @@ static bool check_invalid(ggml_backend_t backend, greedy_fn greedy) {
     return ok;
 }
 
+static bool check_shadow(ggml_backend_t backend, ggml_backend_reg_t reg) {
+    auto get_api = reinterpret_cast<ggml_dflash_shadow_get_api>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_shadow"));
+    if (!get_api || ggml_backend_reg_dev_count(reg) != 2) {
+        return true;
+    }
+    const auto * api = get_api();
+    ggml_dflash_shadow_params p{3, 2, 1, 3, {1, 2, 4}, {11, 23}, {0, 11}};
+    void * state = api->create(backend, &p);
+    if (!state) {
+        std::printf("Skipping shadow test without peer access\n");
+        return true;
+    }
+    ggml_context * ctx = ggml_init({ ggml_tensor_overhead() + 1024, nullptr, true });
+    ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 272, 8);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    GGML_ASSERT(buffer);
+    ggml_backend_buffer_clear(buffer, 0);
+    const int32_t prev[] = {-1, 5};
+    const int32_t ids[8] = {2, 3};
+    int32_t rows[16] = {8, 15, 7, 30, 6, 21, 0, 23, 0, 11, 0, 11, 0, 11, 0, 11};
+    bool ok = true;
+    for (int i = 0; i < 5; ++i) {
+        ok &= api->queue(state, backend, t, i, 1);
+    }
+    for (int i = 0; i < 4; ++i) {
+        ok &= api->queue(state, backend, t, 2, 3);
+        rows[15] = i == 2 ? 12 : 11;
+        ok &= api->check(state, prev, ids, rows) == (i != 2);
+        ok &= !api->check(state, prev, ids, rows);
+    }
+    ok &= api->queue(state, backend, t, 2, 3);
+    api->destroy(state);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    std::printf("Two-device shadow test %s\n", ok ? "passed" : "failed");
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
@@ -127,6 +167,7 @@ int main() {
         return 1;
     }
     bool ok = check_invalid(backend, greedy);
+    ok &= check_shadow(backend, reg);
     for (int mode = 0; mode < 4; ++mode) {
         for (int steps : { 1, 6, 15 }) {
             ok = check_case(backend, greedy, steps, mode) && ok;

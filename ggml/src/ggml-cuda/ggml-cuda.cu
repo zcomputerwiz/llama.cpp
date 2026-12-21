@@ -6203,7 +6203,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
-static __global__ void ggml_cuda_dflash_greedy_kernel(const float * lattice, int64_t width, int32_t * out, int n_steps) {
+static __global__ void ggml_cuda_dflash_greedy_kernel(const float * lattice, int64_t width, int32_t * out, int n_steps, int anchor = -1, int t1 = -1) {
     // Each step and predecessor has an independent argmax. Only the final lookups are sequential.
     __shared__ int choices[15][16];
     const int step = threadIdx.y;
@@ -6218,6 +6218,10 @@ static __global__ void ggml_cuda_dflash_greedy_kernel(const float * lattice, int
     choices[step][pred] = best;
     __syncthreads();
     if (step == 0 && pred == 0) {
+        if (anchor >= 0) {
+            *out++ = anchor;
+            *out++ = t1;
+        }
         int predecessor = 0;
         for (int i = 0; i < n_steps; ++i) {
             predecessor = choices[i][predecessor];
@@ -6245,8 +6249,17 @@ static bool ggml_backend_cuda_dflash_greedy(ggml_backend_t backend, const ggml_t
     return true;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "dflash-shadow.cuh"
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_cuda_dflash_shadow") == 0) {
+        return (void *) ggml_backend_cuda_dflash_shadow;
+    }
+#endif
     if (strcmp(name, "ggml_backend_cuda_dflash_greedy") == 0) {
         return (void *) ggml_backend_cuda_dflash_greedy;
     }

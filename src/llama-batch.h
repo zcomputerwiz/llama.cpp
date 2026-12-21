@@ -13,6 +13,13 @@
 #include <unordered_map>
 #include <unordered_set>
 
+struct llama_dflash_check {
+    const struct ggml_dflash_shadow_api * api = nullptr;
+    void * state = nullptr;
+    bool checked = false;
+    bool match = false;
+};
+
 // keep this struct lightweight
 struct llama_ubatch {
     bool equal_seqs() const {
@@ -87,6 +94,7 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    llama_dflash_check * dflash_check = nullptr; // only for the synchronous set_inputs call
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()

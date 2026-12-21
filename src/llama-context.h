@@ -358,6 +358,15 @@ private:
     // members
     //
 
+    struct {
+        llama_dflash_check check;
+        llama_pos pos = -1;
+        llama_seq_id seq = -1;
+        int queued = 0;
+        int checked = 0;
+        int mismatches = 0;
+    } dflash_shadow;
+
     const llama_model & model;
 
     llama_cparams cparams;

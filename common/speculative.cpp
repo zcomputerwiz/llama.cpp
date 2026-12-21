@@ -1974,7 +1974,11 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             return value && std::atoi(value) != 0;
         }();
         selected = false;
-        if (enabled && n_seq == 1 && selector_top_k == 16 && !sample && params.p_min <= 0.0f && steps > 0 && steps <= 15) {
+        static const bool shadow = [] {
+            const char * value = std::getenv("LLAMA_DFLASH_DEVICE_SHADOW");
+            return value && std::atoi(value) != 0;
+        }();
+        if ((enabled || (shadow && steps == 6)) && n_seq == 1 && selector_top_k == 16 && !sample && params.p_min <= 0.0f && steps > 0 && steps <= 15) {
             const int ret = llama_decode_dflash_greedy(params.ctx_dft, batch.get(), steps, ids, selected);
             if (selected && !logged_gpu_greedy) {
                 SPC_INF("GPU greedy lattice active (%d steps)\n", steps);
