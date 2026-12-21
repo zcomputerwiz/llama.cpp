@@ -2,6 +2,14 @@
 
 ## 0. Current State & Handoff Summary
 
+### HC post coverage correction, 2026-12-20
+
+The initial --cuda-hc-post-pack activation log overstated coverage. Nsight Systems node traces at 122083 prompt tokens, 1792 generated tokens showed only six fused calls per GPU. The allocator frequently reuses the old residual exactly for normalized output. Permit matching addresses, shapes and strides because each thread reads its own float4 before storing. Reject other overlaps as before.
+
+With that change, 6618/17377 packing calls on GPU 0 and 6618/15831 on GPU 1 fused in the sampled window. Many other updates already fuse with AllReduce. Mean fused time was 3.06/3.05 us vs about 3.13 + 2.68 us separately. All three trace workloads matched token hashes. Nsight Compute on CUDA0 HC_NORM_PACK nt=8 measured 24 registers/thread, zero local spills, 32 blocks of 512 threads and about 33 percent achieved occupancy in both pack variants. Small grid size limits coverage. The separate update used 26 registers and about 45 percent occupancy.
+
+Both GPUs passed 24/24 focused tests per mode. Full unprofiled 122083/8192 control vs revised fusion gave 120.80 vs 116.76 t/s with 29.4 vs 46.3 percent CPU load. Same token hash and 6105/14600 acceptance. Keep off pending matched-load trials. Local evidence in hc-check-1220 and hc-alias-1220 under %TEMP%/llama-event-graph-20261207.
+
 ### QSA mask reuse and Qwen4 HC post packing, 2026-12-20
 
 Both experiments default off and accept matching --no- switches. Long runs used 122083 prompt tokens and 8192 forced decode tokens, loop 2, tail 2048, tensor split, Q4_0/Q8_0 target KV, DFlash2 n=7, seed 42 and temperature 0. All six long runs matched the full token hash (e16dd2c9 prefix), all three retrieval labels and 6105/14600 accepted proposals.

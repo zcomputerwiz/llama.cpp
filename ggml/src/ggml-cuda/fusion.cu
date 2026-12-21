@@ -2575,6 +2575,8 @@ static int ggml_cuda_try_fuse_hc_norm_pack(ggml_backend_cuda_context * ctx, ggml
         const ggml_tensor * block = x->src[0];
         const ggml_tensor * residual = x->src[1];
         const ggml_tensor * gate = x->src[2]->src[0]->src[0];
+        // Each thread reads its own residual vector before storing the normalized vector at the same index.
+        const bool in_place = mul->data == residual->data && ggml_are_same_shape(mul, residual) && ggml_are_same_stride(mul, residual);
         if (block->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 ||
                 !ggml_is_matrix(block) || block->ne[0] != 2048 || block->ne[1] != x->ne[2] ||
                 !ggml_are_same_shape(residual, x) || !ggml_is_contiguous(residual) || !ggml_is_contiguous(block) ||
@@ -2582,7 +2584,7 @@ static int ggml_cuda_try_fuse_hc_norm_pack(ggml_backend_cuda_context * ctx, ggml
                 !ggml_is_matrix(gate) || gate->ne[0] != 4 || gate->ne[1] != x->ne[2] ||
                 gate->nb[0] != sizeof(float) || gate->nb[1] % sizeof(float) != 0 ||
                 ggml_cuda_tensors_overlap(mul, block) || ggml_cuda_tensors_overlap(mul, gate) ||
-                ggml_cuda_tensors_overlap(mul, residual) || ggml_cuda_tensors_overlap(x, mul)) {
+                (!in_place && ggml_cuda_tensors_overlap(mul, residual)) || ggml_cuda_tensors_overlap(x, mul)) {
             return 0;
         }
         static const bool log_path = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
