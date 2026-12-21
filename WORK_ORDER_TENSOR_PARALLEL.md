@@ -2,6 +2,14 @@
 
 ## 0. Current State & Handoff Summary
 
+### Muse Glimmer smoke tests and Qwen4 depth follow-up, 2026-12-20
+
+Muse Glimmer 1.5 30B is now available in the local Hugging Face cache, unsloth/Muse-Glimmer-1.5-30B-GGUF at 3fd47b689ebdc2e160b537717cae869a85e1811a. Pair Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf with dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf. Draft metadata reports block size 16. Use --spec-type draft-dflash2. Tensor split, 32768 context, Q4_0/Q8_0 KV, temperature 0. Chat completions returned 649 and C++20 std::popcount with natural stops. Seven proposals measured 149.77/118.73 t/s (math/code), fifteen 159.56/135.66. Different answer lengths, one sample each. No image test. Raw completions can include self-directed text. Use chat for user-visible responses.
+
+Qwen4 normal-stop reruns with reasoning off, 122083 prompt tokens, default/balanced FA. Base four proposals 158.52/157.87 t/s (18.3/18.5 percent CPU), loop 2 seven proposals 137.54/137.59 (22.2/31.7 percent CPU). All recovered the labels. Base seven proposals below remains fastest in these trials. With reasoning enabled both base seven modes answered the modular arithmetic question correctly. Both reached the code generation cap of 8192, 123.85/121.96 t/s, no repeated 64-token spans. This does not verify completion or rule out semantic repetition.
+
+No-loop Nsight Systems windows (default/balanced) show 33.29/26.22 percent of the combined timeline without kernels, memcpy or memset on either GPU. CPU load varied (51.3/25.9 percent). Common gaps over 50 us included 65536-byte copy to 32-byte copy (median 747/501 us) and 40-byte copy to 32-byte copy (657/401 us). Measure host dispatch around these boundaries before assigning a cause. Local artifacts in muse-test, depth-eos, depth-think and depth-trace under %TEMP%/llama-event-graph-20261207.
+
 ### Base model vs loop 2, 2026-12-20
 
 Build 11cfc5723. Use the same tensor split, 256000 context, Q4_0/Q8_0 KV, loop-tail benchmark settings below with --spec-draft-n-max 7. For the base model remove --loop-file, --loop and --loop-prefill-tail together. Reasoning off. Fresh servers, greedy, 122083 prompt tokens. Artifacts in %TEMP%/llama-event-graph-20261207/depth-perf (forced) and depth-eos (normal stopping).
