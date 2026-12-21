@@ -1,0 +1,140 @@
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <random>
+#include <vector>
+
+using greedy_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *, int32_t);
+
+static bool check_case(ggml_backend_t backend, greedy_fn greedy, int steps, int mode) {
+    const int width = mode == 3 ? 280 : 272;
+    constexpr int rows = 16;
+    ggml_init_params params = { ggml_tensor_overhead() + 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        return false;
+    }
+    ggml_tensor * tensor = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buffer) {
+        ggml_free(ctx);
+        return false;
+    }
+
+    std::vector<float> data(width * rows);
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+    for (int row = 0; row < rows; ++row) {
+        float * p = data.data() + row * width;
+        for (int j = 0; j < 16; ++j) {
+            p[j] = float(row * 100 + j);
+        }
+        for (int pred = 0; pred < 16; ++pred) {
+            for (int j = 0; j < 16; ++j) {
+                float score = dist(rng);
+                if (mode == 0) {
+                    score = j == (pred + row) % 16 ? 10.0f : 0.0f;
+                } else if (mode == 1) {
+                    score = j == 3 || j == 7 ? 5.0f : 0.0f;
+                } else if (mode == 2) {
+                    score = j == 0 ? std::numeric_limits<float>::quiet_NaN() : float(j);
+                }
+                p[16 + pred * 16 + j] = score;
+            }
+        }
+    }
+    std::array<int32_t, 15> expected = {};
+    int pred = 0;
+    for (int row = 1; row <= steps; ++row) {
+        const float * p = data.data() + row * width;
+        const float * scores = p + 16 + pred * 16;
+        int best = 0;
+        for (int j = 1; j < 16; ++j) {
+            if (scores[j] > scores[best]) {
+                best = j;
+            }
+        }
+        expected[row - 1] = int32_t(p[best]);
+        pred = best;
+    }
+    ggml_backend_tensor_set(tensor, data.data(), 0, data.size() * sizeof(float));
+    std::array<int32_t, 15> actual = {};
+    bool ok = greedy(backend, tensor, actual.data(), steps);
+    ggml_backend_synchronize(backend);
+    for (int i = 0; ok && i < steps; ++i) {
+        if (actual[i] != expected[i]) {
+            std::fprintf(stderr, "mode %d steps %d row %d: got %d expected %d\n",
+                         mode, steps, i + 1, actual[i], expected[i]);
+            ok = false;
+        }
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
+}
+
+static bool check_invalid(ggml_backend_t backend, greedy_fn greedy) {
+    ggml_init_params params = { 5 * ggml_tensor_overhead() + 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        return false;
+    }
+    ggml_tensor * valid = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 272, 16);
+    ggml_tensor * strided = ggml_view_2d(ctx, valid, 272, 8, 2*valid->nb[1], 0);
+    ggml_tensor * narrow = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 271, 16);
+    ggml_tensor * short_rows = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 272, 1);
+    ggml_tensor * half = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 272, 16);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buffer) {
+        ggml_free(ctx);
+        return false;
+    }
+    int32_t ids[15] = {};
+    bool ok = !greedy(backend, valid, ids, 0) &&
+              !greedy(backend, valid, ids, 16) &&
+              !greedy(backend, strided, ids, 1) &&
+              !greedy(backend, narrow, ids, 1) &&
+              !greedy(backend, short_rows, ids, 1) &&
+              !greedy(backend, half, ids, 1);
+    ggml_backend_synchronize(backend);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
+}
+
+int main() {
+    ggml_backend_load_all();
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("CUDA");
+    if (!reg || !ggml_backend_reg_dev_count(reg)) {
+        std::printf("CUDA unavailable, skipping\n");
+        return 0;
+    }
+    auto greedy = reinterpret_cast<greedy_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_greedy"));
+    if (!greedy) {
+        std::fprintf(stderr, "CUDA DFlash greedy registration missing\n");
+        return 1;
+    }
+    ggml_backend_t backend = ggml_backend_dev_init(ggml_backend_reg_dev_get(reg, 0), nullptr);
+    if (!backend) {
+        std::fprintf(stderr, "CUDA backend initialization failed\n");
+        return 1;
+    }
+    bool ok = check_invalid(backend, greedy);
+    for (int mode = 0; mode < 4; ++mode) {
+        for (int steps : { 1, 6, 15 }) {
+            ok = check_case(backend, greedy, steps, mode) && ok;
+        }
+    }
+    ggml_backend_free(backend);
+    if (!ok) {
+        std::fprintf(stderr, "DFlash greedy test failed\n");
+    }
+    return ok ? 0 : 1;
+}

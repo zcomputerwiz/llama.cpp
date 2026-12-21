@@ -2,6 +2,19 @@
 
 ## 0. Current State & Handoff Summary
 
+### Greedy DFlash2 selector and device handoff work orders, 2026-12-21
+
+WO-G1 (implemented). --dflash-gpu-greedy / --no-dflash-gpu-greedy, default off. Select the tail of a single DFlash2 or DMTP block on the lattice backend. For each position, compute all 16 predecessor choices in parallel with strict first-maximum semantics, then follow the chain from predecessor zero. Only IDs return to the existing host output buffer. The host still synchronizes and assembles the verifier batch. Fall back to the existing lattice for sampling, positive p_min, multiple sequences, unsupported shapes, split batches or an unavailable CUDA extension. The DMTP MTP prefix is unchanged.
+
+- Standalone test-dflash-greedy passed on each RTX 3090. Covers predecessor changes, ties, NaN in slot zero, random padded data, 1/6/15 steps and rejected layouts. Parser test passed. At p_min 0.1 the fallback matched the 256-token control. Muse 15-step math and popcount returned identical chat content and acceptance counts. GPU/CPU rates were 124.36/133.15 and 116.56/128.85 t/s respectively.
+- Qwen4 no loop, seven proposals, balanced FA, mask repeat and PLE prefetch skip. 122083 prompt tokens, 6091 generated, identical token hash and 4738/9464 accepted. GPU selector 189.21 t/s at 17.6 percent CPU, host 181.44 at 30.4 percent. No speedup established. Trace recorded 186 GPU walks averaging 4.38 us. Median selector download 7.68 to 2.50 us (65536 to 24 bytes). Median time from last stream synchronization return to next upload 476 to 469 us. Do not treat the small download as elimination of the CPU dependency. Evidence under %TEMP%/llama-event-graph-20261207/selector-{gap-eos,gap-trace,muse-test,cutoff}.
+
+WO-G2 (next, input ownership). Add context-owned double-buffered device IDs with per-slot ready and consumed events. Include the anchor and MTP prefix once. Start with one greedy sequence, fixed depth and no penalties. Keep the existing CPU batch authoritative in shadow mode. Compare token IDs, Qwen4 PLE row indices including EOS and previous-token history, and both tensor ranks over repeated graph replays and KV bucket changes. Do not reuse the short-lived CUDA pool allocation as persistent input. No changes to acceptance in this step.
+
+WO-G3 (after G2, verifier submission). Prepare position-only metadata while the selector runs. Bind the persistent IDs and PLE inputs to the existing event-linked two-rank graph. Queue the verifier behind readiness without a device spin loop. Defer host token history updates until IDs are available. Fall back before submission for short blocks, mixed batches, prompts, cancellation or unsupported samplers. Check for stale reads on graph recapture and measure the selector-to-verifier gap and end-to-end time at matched CPU load.
+
+WO-G4 (after G3, acceptance). Compare device greedy prefix and replacement token with the server sampler in shadow mode for every prefix length. Only then drive rollback selection from device state. Verify KV positions, recurrent snapshots, EOS, context reset and subsequent requests. Keep grammar, rejection sampling and host-dependent stopping on the established path. Do not combine this change with graph scheduling experiments.
+
 ### No-loop host gaps and DFlash mask expansion, 2026-12-21
 
 Both switches are opt-in with --no- counterparts. --dflash-repeat-mask uploads one dense mask row for single-sequence non-causal DFlash ISWA batches of 2-16 tokens at 32768+ KV cells. It expands that row with GGML_OP_REPEAT. The original host input must be retained separately because the scheduler can redirect the repeat source to its device copy. Sliding-window masks stay independent. --qwen4-ple-skip-prefetch skips the mapped row prefetch hint for up to eight tokens, preserving all lookups. Keep prefetch for cold files or memory pressure if testing shows a regression.

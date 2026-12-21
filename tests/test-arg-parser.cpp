@@ -251,6 +251,7 @@ static void test(void) {
         const char * keys[] = {
             "GGML_CUDA_GDN_PREPARE",
             "GGML_CUDA_HC_POST_PACK",
+            "LLAMA_DFLASH_GPU_GREEDY",
             "LLAMA_DFLASH_REPEAT_MASK",
             "LLAMA_QWEN4_PLE_SKIP_PREFETCH",
             "GGML_CUDA_FA_BALANCE",
@@ -296,6 +297,7 @@ static void test(void) {
             "binary_name", "-m", "model.gguf",
             "--cuda-gdn-prepare",
             "--cuda-hc-post-pack",
+            "--dflash-gpu-greedy",
             "--dflash-repeat-mask",
             "--qwen4-ple-skip-prefetch",
             "--cuda-fa-balance",
@@ -329,6 +331,7 @@ static void test(void) {
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), enabled, LLAMA_EXAMPLE_SERVER));
         assert(common_get_env("GGML_CUDA_GDN_PREPARE") == "1");
         assert(common_get_env("GGML_CUDA_HC_POST_PACK") == "1");
+        assert(common_get_env("LLAMA_DFLASH_GPU_GREEDY") == "1");
         assert(common_get_env("LLAMA_DFLASH_REPEAT_MASK") == "1");
         assert(common_get_env("LLAMA_QWEN4_PLE_SKIP_PREFETCH") == "1");
         assert(common_get_env("GGML_CUDA_FA_BALANCE") == "1");
@@ -362,6 +365,7 @@ static void test(void) {
             "binary_name", "-m", "model.gguf",
             "--no-cuda-gdn-prepare",
             "--no-cuda-hc-post-pack",
+            "--no-dflash-gpu-greedy",
             "--no-dflash-repeat-mask",
             "--no-qwen4-ple-skip-prefetch",
             "--no-cuda-fa-balance",
@@ -394,6 +398,7 @@ static void test(void) {
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), reset, LLAMA_EXAMPLE_SERVER));
         assert(common_get_env("GGML_CUDA_GDN_PREPARE") == "0");
         assert(common_get_env("GGML_CUDA_HC_POST_PACK") == "0");
+        assert(common_get_env("LLAMA_DFLASH_GPU_GREEDY") == "0");
         assert(common_get_env("LLAMA_DFLASH_REPEAT_MASK") == "0");
         assert(common_get_env("LLAMA_QWEN4_PLE_SKIP_PREFETCH") == "0");
         assert(common_get_env("GGML_CUDA_FA_BALANCE") == "0");

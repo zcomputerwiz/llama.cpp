@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+// On success, selected indicates whether ids replaced the normal host lattice.
+LLAMA_API int32_t llama_decode_dflash_greedy(struct llama_context * ctx, struct llama_batch_ext * batch,
+        int32_t steps, llama_token * ids, bool & selected);
+
 // Decode one server prefill batch with an explicit Qwen4 loop depth.
 LLAMA_API int32_t llama_decode_loop_prefill(struct llama_context * ctx, struct llama_batch_ext * batch, bool prefix);
 

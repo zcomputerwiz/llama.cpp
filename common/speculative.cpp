@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "../src/llama-ext.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -1967,6 +1968,25 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         }
     }
 
+    int decode_lattice(int32_t steps, bool sample, llama_token * ids, bool & selected) {
+        static const bool enabled = [] {
+            const char * value = std::getenv("LLAMA_DFLASH_GPU_GREEDY");
+            return value && std::atoi(value) != 0;
+        }();
+        selected = false;
+        if (enabled && n_seq == 1 && selector_top_k == 16 && !sample && params.p_min <= 0.0f && steps > 0 && steps <= 15) {
+            const int ret = llama_decode_dflash_greedy(params.ctx_dft, batch.get(), steps, ids, selected);
+            if (selected && !logged_gpu_greedy) {
+                SPC_INF("GPU greedy lattice active (%d steps)\n", steps);
+                logged_gpu_greedy = true;
+            }
+            return ret;
+        }
+        return llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    }
+
+    bool logged_gpu_greedy = false;
+
     void walk_lattice(
             llama_seq_id seq_id,
             const float * lattice,
@@ -2052,8 +2072,9 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             return;
         }
 
-        // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        llama_token ids[15];
+        bool selected;
+        const int ret = decode_lattice(params.n_max, params.probabilistic && dparams[0].result_q, ids, selected);
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -2071,10 +2092,13 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             auto & result = *dp.result;
             const bool sample = params.probabilistic && dp.result_q;
 
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
-
-            walk_lattice(seq_id, lattice, beg, 1, n_block_tokens, 0, dp);
+            if (selected) {
+                result.insert(result.end(), ids, ids + n_block_tokens - 1);
+            } else {
+                const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+                walk_lattice(seq_id, lattice, beg, 1, n_block_tokens, 0, dp);
+            }
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
@@ -3317,14 +3341,17 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             return;
         }
 
-        const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const int32_t n_tail_max = std::min<int32_t>((int32_t) tail_slots, std::max<int32_t>(0, this->params.n_max - 1));
+        llama_token ids[15];
+        bool selected;
+        const int ret = decode_lattice(n_tail_max, params.probabilistic && dparams[0].result_q, ids, selected);
         if (ret != 0) {
             LOG_WRN("%s: llama_process(ctx_dft) returned %d\n", __func__, ret);
             return;
         }
 
-        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-        GGML_ASSERT(lattice && "DMTP DFlash2 selector produced no lattice");
+        const float * lattice = selected ? nullptr : llama_get_embeddings_nextn(ctx_dft);
+        GGML_ASSERT(selected || lattice);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             const int32_t beg = i_block_beg[seq_id];
@@ -3340,8 +3367,11 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                 dp.result_q->push_back(std::move(res_q_mtp[seq_id][0]));
             }
 
-            const int32_t n_tail_max = std::min<int32_t>((int32_t) tail_slots, std::max<int32_t>(0, this->params.n_max - 1));
-            walk_lattice(seq_id, lattice, beg, 1, 1 + n_tail_max, 0, dp);
+            if (selected) {
+                result.insert(result.end(), ids, ids + n_tail_max);
+            } else {
+                walk_lattice(seq_id, lattice, beg, 1, 1 + n_tail_max, 0, dp);
+            }
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();

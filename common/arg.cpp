@@ -3160,6 +3160,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_HC_POST_PACK"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--dflash-gpu-greedy"}, {"--no-dflash-gpu-greedy"},
+        "select greedy DFlash2 candidates on CUDA for a single sequence (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_GPU_GREEDY"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--dflash-repeat-mask"}, {"--no-dflash-repeat-mask"},
         "expand a single non-causal DFlash mask row for long single-sequence decoding (experimental, default: off)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_REPEAT_MASK"] = value ? "1" : "0"; }

@@ -6203,8 +6203,53 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+static __global__ void ggml_cuda_dflash_greedy_kernel(const float * lattice, int64_t width, int32_t * out, int n_steps) {
+    // Each step and predecessor has an independent argmax. Only the final lookups are sequential.
+    __shared__ int choices[15][16];
+    const int step = threadIdx.y;
+    const int pred = threadIdx.x;
+    const float * scores = lattice + (step + 1)*width + 16 + pred*16;
+    int best = 0;
+    for (int k = 1; k < 16; ++k) {
+        if (scores[k] > scores[best]) {
+            best = k;
+        }
+    }
+    choices[step][pred] = best;
+    __syncthreads();
+    if (step == 0 && pred == 0) {
+        int predecessor = 0;
+        for (int i = 0; i < n_steps; ++i) {
+            predecessor = choices[i][predecessor];
+            out[i] = (int32_t) lattice[(i + 1)*width + predecessor];
+        }
+    }
+}
+
+static bool ggml_backend_cuda_dflash_greedy(ggml_backend_t backend, const ggml_tensor * lattice, int32_t * host_ids, int32_t n_steps) {
+    if (!backend || !ggml_backend_is_cuda(backend) || !lattice || !host_ids || !lattice->buffer || !lattice->data ||
+        lattice->type != GGML_TYPE_F32 || !ggml_is_contiguous(lattice) || lattice->ne[0] < 272 ||
+        n_steps < 1 || n_steps > 15 || lattice->ne[1] < 1 + n_steps || lattice->ne[2] != 1 || lattice->ne[3] != 1) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (lattice->buffer->buft != ggml_backend_cuda_buffer_type(ctx->device)) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_pool_alloc<int32_t> result(ctx->pool(), n_steps);
+    cudaStream_t stream = ctx->stream();
+    ggml_cuda_dflash_greedy_kernel<<<1, dim3(16, n_steps), 0, stream>>>((const float *) lattice->data, lattice->ne[0], result.ptr, n_steps);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(host_ids, result.ptr, n_steps * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_dflash_greedy") == 0) {
+        return (void *) ggml_backend_cuda_dflash_greedy;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

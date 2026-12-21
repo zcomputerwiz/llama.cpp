@@ -170,7 +170,12 @@ struct llama_context {
                               bool   skip_loop_pp = false);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy);
+    struct dflash_selection {
+        int32_t steps;
+        bool selected = false;
+    };
+    int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy,
+               dflash_selection * selection = nullptr);
 
     // compat version
     int encode(const llama_batch & batch_inp);

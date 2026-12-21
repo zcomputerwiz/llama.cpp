@@ -2514,7 +2514,7 @@ void llama_context::finish_loop_pp_state() {
     loop_pp_pending_tokens = 0;
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill) {
+int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill, dflash_selection * selection) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2955,7 +2955,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
-                ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                if (selection && model.arch == LLM_ARCH_DFLASH && hparams.dflash_selector_top_k == 16 &&
+                        !masked && offset == 0 && n_rows == n_tokens_all && ubatch.n_seqs_unq == 1 &&
+                        selection->steps > 0 && selection->steps < n_rows && selection->steps <= 15) {
+                    using select_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *, int32_t);
+                    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_h));
+                    auto select = reg ? reinterpret_cast<select_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_greedy")) : nullptr;
+                    if (select) {
+                        selection->selected = select(backend_h, t_h_nextn, reinterpret_cast<int32_t *>(embd_nextn_out), selection->steps);
+                    }
+                }
+                if (!selection || !selection->selected) {
+                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                }
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }
@@ -5686,6 +5698,18 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
+}
+
+int32_t llama_decode_dflash_greedy(llama_context * ctx, llama_batch_ext * batch, int32_t steps, llama_token * ids, bool & selected) {
+    selected = false;
+    llama_context::dflash_selection selection{steps};
+    const int32_t ret = ctx->decode(*batch, llama_loop_prefill_mode::legacy, &selection);
+    if (ret == 0 && selection.selected) {
+        ctx->synchronize();
+        std::memcpy(ids, ctx->get_embeddings_nextn(), steps*sizeof(llama_token));
+        selected = true;
+    }
+    return ret;
 }
 
 int32_t llama_decode_loop_prefill(llama_context * ctx, llama_batch_ext * batch, bool prefix) {
