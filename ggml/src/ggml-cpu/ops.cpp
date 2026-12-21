@@ -12418,12 +12418,29 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_compute_forward_causal_mask(const ggml_compute_params * params, ggml_tensor * dst) {
+    const auto * pos = dst->src[0];
+    const int64_t nk = dst->ne[0];
+    GGML_ASSERT(ggml_is_vector(pos) && ggml_is_contiguous(pos) && pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_matrix(dst) && ggml_is_contiguous(dst) && dst->type == GGML_TYPE_F16);
+    GGML_ASSERT(pos->ne[0] == nk + dst->ne[1]);
+    const auto * p = static_cast<const int32_t *>(pos->data);
+    auto * mask = static_cast<ggml_fp16_t *>(dst->data);
+    const auto drop = ggml_fp32_to_fp16(-INFINITY);
+    for (int64_t q = params->ith; q < dst->ne[1]; q += params->nth) {
+        for (int64_t k = 0; k < nk; ++k) {
+            mask[q*nk+k] = p[k] >= 0 && p[k] <= p[nk+q] ? 0 : drop;
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
+    { "ggml_internal_causal_mask", ggml_compute_forward_causal_mask },
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
 };

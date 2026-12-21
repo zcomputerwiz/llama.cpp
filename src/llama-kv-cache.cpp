@@ -2078,6 +2078,41 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    if (attn_mask.causal_pos) {
+        auto * pos = attn_mask.causal_pos;
+        if (!pos->buffer) {
+            return;
+        }
+        GGML_ASSERT(ggml_backend_buffer_is_host(pos->buffer) && causal_attn && swa_type == LLAMA_SWA_TYPE_NONE);
+        GGML_ASSERT(ubatch->n_seqs_unq == 1 && !ubatch->is_pos_2d() && !attn_mask.rows && !hparams.use_alibi);
+        static thread_local bool logged = false;
+        if (!logged && attn_mask.raw->buffer) {
+            LLAMA_LOG_INFO("%s: Muse causal mask on %s, %lld keys, %u queries\n", __func__,
+                    ggml_backend_buffer_name(attn_mask.raw->buffer), (long long) attn_mask.n_kv, ubatch->n_tokens);
+            logged = true;
+        }
+        const uint32_t nk = attn_mask.n_kv;
+        GGML_ASSERT(pos->ne[0] == int64_t(nk) + ubatch->n_tokens);
+        const auto seq = ubatch->seq_id[0][0];
+        const auto & cells = v_cells.at(seq_to_stream[seq]);
+        const auto & bits = cells.seq_bits_get(seq);
+        const auto * src = cells.pos_data();
+        auto * out = static_cast<int32_t *>(pos->data);
+        for (uint32_t i = 0; i < nk; i += 64) {
+            const uint64_t word = i/64 < bits.size() ? bits[i/64] : 0;
+            const uint32_t count = std::min(64u, nk-i);
+            if (word == UINT64_MAX) {
+                std::memcpy(out+i, src+i, count*sizeof(int32_t));
+            } else {
+                for (uint32_t j = 0; j < count; ++j) {
+                    out[i+j] = (word >> j) & 1 ? src[i+j] : -1;
+                }
+            }
+        }
+        std::memcpy(out+nk, ubatch->pos, ubatch->n_tokens*sizeof(int32_t));
+        return;
+    }
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));

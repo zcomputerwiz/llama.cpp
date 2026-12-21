@@ -388,6 +388,7 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+    ggml_tensor * causal_pos = nullptr; // I32 [key positions, query positions], negative for absent keys
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {

@@ -937,6 +937,9 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     this->mctx = mctx;
 
+    if (self_attn_mask.causal_pos && (params.ubatch.n_seqs_unq != 1 || params.ubatch.is_pos_2d() || !params.cparams.causal_attn)) {
+        return false;
+    }
     if (dense_mask_row && (params.ubatch.n_seqs_unq != 1 || params.cparams.causal_attn)) {
         return false;
     }
@@ -4174,6 +4177,10 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
             const char * value = std::getenv("LLAMA_DFLASH_REPEAT_MASK");
             return value && std::atoi(value) != 0;
         }();
+        static const bool muse_mask = [] {
+            const char * value = std::getenv("LLAMA_MUSE_CAUSAL_MASK");
+            return value && std::atoi(value) != 0;
+        }();
         // Non-causal dense attention uses identical rows for all queries of a single sequence.
         if (repeat_mask && model.arch == LLM_ARCH_DFLASH && cparams.n_seq_max == 1 && ubatch.n_seqs_unq == 1 &&
                 !cparams.causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_ALL && !hparams.use_alibi &&
@@ -4184,6 +4191,18 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
             inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, base, first, cparams);
             inp->dense_mask_row = inp->self_attn_mask.raw;
             inp->self_attn_mask.raw = ggml_repeat_4d(ctx0, inp->dense_mask_row, base->get_n_kv(), ubatch.n_tokens, 1, 1);
+        } else if (muse_mask && model.arch == LLM_ARCH_MUSE_GLIMMER && cparams.flash_attn && cparams.causal_attn &&
+                   cparams.n_seq_max == 1 && ubatch.n_seqs_unq == 1 && !ubatch.is_pos_2d() && !hparams.use_alibi &&
+                   !(cparams.fused_kv_rows && cparams.kv_unified && base->get_n_kv_rows() > 0) &&
+                   base->get_n_kv() >= 32768 && ubatch.n_tokens >= 8) {
+            auto & mask = inp->self_attn_mask;
+            mask.n_kv = base->get_n_kv();
+            mask.causal_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int64_t(mask.n_kv) + ubatch.n_tokens);
+            ggml_set_input(mask.causal_pos);
+            ggml_set_name(mask.causal_pos, "muse_causal_positions");
+            mask.raw = ggml_custom_4d(ctx0, GGML_TYPE_F16, mask.n_kv, ubatch.n_tokens, 1, 1,
+                    &mask.causal_pos, 1, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_causal_mask"));
+            ggml_set_name(mask.raw, "muse_causal_mask");
         } else {
             inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, base, ubatch, cparams);
         }

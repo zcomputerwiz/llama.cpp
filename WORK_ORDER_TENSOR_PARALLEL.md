@@ -2,6 +2,19 @@
 
 ## 0. Current State & Handoff Summary
 
+### Muse Glimmer 1.5 30B, full-context trial
+
+Target unsloth UD-Q4_K_XL and matching dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf on two NVLink RTX 3090s. CUDA_SCALE_LAUNCH_QUEUES=4x. Append to the target and draft arguments:
+
+```
+-sm tensor -ngl 999 -fa 1 -c 1048576 -np 1 -ctk f16 -ctv f16 -b 2048 -ub 1024 -t 4 -tb 4 --backend-sampling --spec-type draft-dflash2 --spec-draft-n-max 15 --batch-candidates --cuda-fa-stream-k-shared --cuda-ar-fuse-add --no-cuda-gdn-prepare --no-cuda-expert-pack --no-cuda-mmvq-split-gate --no-cuda-fa-balance --no-dflash-gpu-greedy --muse-causal-mask --reasoning off --seed 42 --no-cache-prompt
+```
+
+- Nsight Systems, 116428 prompt, 1M allocation, Q4_0/Q8_0 KV, ubatch 2048: 5092 ms active trace span, both devices without recorded kernels or copies for 806 ms. GPU 1 spent 1774 ms in mul_mat_q_few, 581 ms in flash_attn_ext_f16 and 241 ms in K/V dequantization. These are kernel sums, not mutually exclusive wall times. FP16 KV avoids that conversion and fit with ubatch 1024. No matched million-token quantized baseline. Target KV per rank: 6656 MiB for 13 dense layers, 58.5 MiB for 39 SWA layers. Next investigate long dense attention throughput, not just launch gaps.
+- --muse-causal-mask (experimental, off by default, --no-muse-causal-mask for control) uploads physical key positions with holes and query positions and constructs the dense FP16 mask on the backend. For 1048576 keys and 1024 queries, about 4 MiB of positions replaces a 2048 MiB host mask per batch. The GPU still materializes the mask. Only single-sequence Muse causal FA, at least 32768 keys and 8 queries, no indexed rows, 2D positions or ALiBi. SWA and DFlash unchanged. Observed Meta() placement. CPU and both GPUs passed test-causal-mask, including 1048576 columns, gaps and reordered keys.
+- Uncached FP16 A/B, 1044480 input tokens plus 3072 generated, no context shift. Standard vs compact: prefill 595.20 vs 614.69 t/s (1754.85 vs 1699.19 seconds), decode 58.74 vs 61.56 t/s. Last ~127K prefill 365.15 vs 384.29 t/s. CPU prefill 8.0 vs 21.6 percent, decode 9.4 vs 16.2 percent. Pinned host compute reserve 2106 vs 62 MiB. Sampled peak 19550 vs 19522 MiB per card. All generated tokens and text identical, 2300/11512 drafts accepted in both. All three synthetic codes at offsets 3000, 522000 and 1038000 occurred in order in the first 350 characters. Completion capped, implementation quality not graded. One pair only. 116428-token check matched all 2048 tokens; prefill 1631 vs 1613, decode 83.40 vs 85.98 t/s.
+- Local evidence under %TEMP%/llama-event-graph-20261207/muse-million (trace), muse-full (FP16 pair) and muse-current (256K depth sweep). Harness muse-mask.py uses a repeated engineering-notes filler, token-ID prompt and local streaming completion with seed 42 and temperature zero. Allow over 30 minutes for the long request on this machine.
+
 ### Speculative prompt reuse
 
 --spec-borrow-prompt (default on) / --no-spec-borrow-prompt. Scan for null placeholders with std::find before draft dispatch. The slot lends its existing vector to synchronous drafters until handle_last_sampled_token updates the prompt. Use persistent filtered scratch for media or other null IDs. This removes the per-round allocation and copy on text, but still searches for nulls. Static Windows CPU test-server-component passed all 282 assertions.

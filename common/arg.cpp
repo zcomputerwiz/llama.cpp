@@ -3160,6 +3160,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_HC_POST_PACK"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--muse-causal-mask"}, {"--no-muse-causal-mask"},
+        "expand Muse single-sequence dense attention masks from KV positions on the backend (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_CAUSAL_MASK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--spec-borrow-prompt"}, {"--no-spec-borrow-prompt"},
         "reuse text prompt storage during speculative drafting (default: on)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_SPEC_BORROW_PROMPT"] = value ? "1" : "0"; }
