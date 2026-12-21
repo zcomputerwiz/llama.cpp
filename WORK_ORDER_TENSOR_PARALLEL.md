@@ -2,6 +2,19 @@
 
 ## 0. Current State & Handoff Summary
 
+### Base model vs loop 2, 2026-12-20
+
+Build 11cfc5723. Use the same tensor split, 256000 context, Q4_0/Q8_0 KV, loop-tail benchmark settings below with --spec-draft-n-max 7. For the base model remove --loop-file, --loop and --loop-prefill-tail together. Reasoning off. Fresh servers, greedy, 122083 prompt tokens. Artifacts in %TEMP%/llama-event-graph-20261207/depth-perf (forced) and depth-eos (normal stopping).
+
+| Base model, normal stop | Decode t/s | Tokens | Prompt t/s | Wall s | Accepted | Decode CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 176.10 | 5387 | 3364 | 67.09 | 4195/8337 | 31.4% |
+| --cuda-fa-balance | 181.41 | 6091 | 3445 | 69.25 | 4738/9464 | 26.5% |
+
+Both returned all three labels and stopped without a repeated 64-token span. This is one pair with different answers and CPU loads. Subtracting warmup counters from draft-dflash2 statistics gives 1191/1352 rounds averaging 25.68/24.83 ms including 5.57/5.40 ms drafting. The remainder includes verification, sampling and host work.
+
+Forced 8192 tokens gave 200.26/195.26 t/s base and 119.81/118.66 loop 2 (default/balanced). Repeated closing tags or tool syntax after the base answer inflated acceptance. Do not rank configurations on those forced rates. With normal stopping the short modular arithmetic check returned 649 in all four modes. The standalone coding check reached its 4096-token cap in all modes. Discard the interrupted four-proposal run because a live server loaded on both GPUs.
+
 ### Sparse attention block balancing, 2026-12-20
 
 Experimental --cuda-fa-balance / --no-cuda-fa-balance, default off. On GA10x sparse 256-dimension 8x8 MMA attention with a single output tile, use the device count to divide compacted KV batches across the existing grid. Keep at least one batch per block so fixup slots stay unchanged. No additional synchronization or host reads. Reduction boundaries can change FP rounding.
