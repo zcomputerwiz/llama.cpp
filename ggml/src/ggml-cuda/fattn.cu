@@ -7,13 +7,19 @@
 
 static constexpr int sparse_mask_chunk = 4096;
 
+static bool use_mask_bits(size_t n_lists) {
+    static const bool enabled = getenv("GGML_CUDA_FA_MASK_BITS") && atoi(getenv("GGML_CUDA_FA_MASK_BITS"));
+    return enabled && n_lists == 1;
+}
+
 size_t ggml_cuda_flash_attn_ext_compact_mask_scratch(int cc, int64_t n_kv, size_t n_lists) {
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_FA_LONG_MASK_TILES");
         return env == nullptr || strcmp(env, "0") != 0;
     }();
     if (enabled && cc == GGML_CUDA_CC_AMPERE_GA10X && n_kv >= 32768 && n_lists <= 16) {
-        return ((n_kv + sparse_mask_chunk - 1)/sparse_mask_chunk)*n_lists;
+        const size_t chunks = (n_kv + sparse_mask_chunk - 1)/sparse_mask_chunk;
+        return chunks*n_lists + (use_mask_bits(n_lists) ? chunks*(sparse_mask_chunk/32) : 0);
     }
     return 0;
 }
@@ -21,7 +27,7 @@ size_t ggml_cuda_flash_attn_ext_compact_mask_scratch(int cc, int64_t n_kv, size_
 #if !defined(GGML_USE_MUSA)
 
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
-template <int ncols1, bool oob, bool tiled = false, bool count_only = false>
+template <int ncols1, bool oob, bool tiled = false, bool count_only = false, bool cache_bits = false>
 __launch_bounds__(256, 1)
 static __global__ void flash_attn_mask_to_sparse_indices(
         const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr, int32_t * scratch, const int ne30, const int n_queries,
@@ -69,6 +75,12 @@ static __global__ void flash_attn_mask_to_sparse_indices(
 #pragma unroll
         for (int item = 0; item < values_per_lane; ++item) {
             const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
+            // A single wide list stores one ballot per warp after the chunk counts.
+            if constexpr (cache_bits && !count_only) {
+                selected_warp[item] = (uint32_t) scratch[gridDim.z + i/32];
+                warp_count += ggml_cuda_popc(selected_warp[item]);
+                continue;
+            }
             bool selected = false;
             if (i < end) {
 #pragma unroll
@@ -77,6 +89,11 @@ static __global__ void flash_attn_mask_to_sparse_indices(
                 }
             }
             selected_warp[item] = ggml_cuda_ballot((int) selected);
+            if constexpr (cache_bits && count_only) {
+                if (lane == 0) {
+                    scratch[gridDim.z + i/32] = (int32_t) selected_warp[item];
+                }
+            }
             warp_count += ggml_cuda_popc(selected_warp[item]);
         }
 
@@ -166,6 +183,18 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
     const auto mask_data = (const half *) mask->data;
     const int n_kv = mask->ne[0];
+    if (scratch && ncols1 == 8 && use_mask_bits(size_t(blocks_num.x)*blocks_num.y)) {
+        static const bool log_path = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
+        if (log_path) {
+            GGML_LOG_INFO("%s: cached mask ballots, kv=%d queries=%d\n", __func__, n_kv, n_queries);
+        }
+        ggml_cuda_kernel_launch(flash_attn_mask_to_sparse_indices<8, true, true, true, true>, launch_params,
+            mask_data, indices, counts, scratch, n_kv, n_queries, n_kv_max, s31, s33);
+        ggml_cuda_kernel_launch(flash_attn_mask_to_sparse_indices<8, true, true, false, true>, launch_params,
+            mask_data, indices, counts, scratch, n_kv, n_queries, n_kv_max, s31, s33);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (scratch) {
         const auto count = ncols1 == 1 ? flash_attn_mask_to_sparse_indices<1, false, true, true> :
                                          flash_attn_mask_to_sparse_indices<8, true, true, true>;

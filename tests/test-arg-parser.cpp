@@ -250,6 +250,7 @@ static void test(void) {
     {
         const char * keys[] = {
             "GGML_CUDA_GDN_PREPARE",
+            "GGML_CUDA_FA_MASK_BITS",
             "GGML_CUDA_EXPERT_PACK",
             "GGML_CUDA_MMVQ_SPLIT_GATE",
             "GGML_CUDA_META_SHARED_BRANCH",
@@ -290,6 +291,7 @@ static void test(void) {
         argv = {
             "binary_name", "-m", "model.gguf",
             "--cuda-gdn-prepare",
+            "--cuda-fa-mask-bits",
             "--cuda-expert-pack",
             "--cuda-mmvq-split-gate",
             "--cuda-meta-shared-branch",
@@ -318,6 +320,7 @@ static void test(void) {
         common_params enabled;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), enabled, LLAMA_EXAMPLE_SERVER));
         assert(common_get_env("GGML_CUDA_GDN_PREPARE") == "1");
+        assert(common_get_env("GGML_CUDA_FA_MASK_BITS") == "1");
         assert(common_get_env("GGML_CUDA_EXPERT_PACK") == "1");
         assert(common_get_env("GGML_CUDA_MMVQ_SPLIT_GATE") == "1");
         assert(common_get_env("GGML_CUDA_META_SHARED_BRANCH") == "1");
@@ -346,6 +349,7 @@ static void test(void) {
         argv = {
             "binary_name", "-m", "model.gguf",
             "--no-cuda-gdn-prepare",
+            "--no-cuda-fa-mask-bits",
             "--no-cuda-expert-pack",
             "--no-cuda-mmvq-split-gate",
             "--no-cuda-meta-shared-branch",
@@ -373,6 +377,7 @@ static void test(void) {
         common_params reset;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), reset, LLAMA_EXAMPLE_SERVER));
         assert(common_get_env("GGML_CUDA_GDN_PREPARE") == "0");
+        assert(common_get_env("GGML_CUDA_FA_MASK_BITS") == "0");
         assert(common_get_env("GGML_CUDA_EXPERT_PACK") == "0");
         assert(common_get_env("GGML_CUDA_MMVQ_SPLIT_GATE") == "0");
         assert(common_get_env("GGML_CUDA_META_SHARED_BRANCH") == "0");
