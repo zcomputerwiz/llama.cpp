@@ -1841,7 +1841,7 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
            (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, ggml_type type_K, ggml_type type_V>
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, ggml_type type_K, ggml_type type_V, bool balance_sparse = false>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_ext_f16(
         const float2 * Q_ptr,
@@ -1936,12 +1936,19 @@ static __global__ void flash_attn_ext_f16(
 
     const int stride_V = V_is_K_view ? s11 : s21;
 
-    const int iter_k     = (ne11      + (nbatch_fa - 1)) / nbatch_fa;
+    int iter_k = (ne11 + nbatch_fa - 1) / nbatch_fa;
     const int iter_j     = (ne01.z    + (ncols1    - 1)) / ncols1;
     const int iter_z_gqa = (gqa_ratio + (ncols2    - 1)) / ncols2;
 
     if (use_sparse) {
         KV_max = KV_max_ptr + int64_t(iter_j)*ne33*ne11;
+        if constexpr (balance_sparse) {
+            // A single output tile keeps the same fixup slots when every block owns at least one batch.
+            if (iter_j == 1 && iter_z_gqa == 1 && ne12 == 1 && ne03 == 1 && iter_k > int(gridDim.x)) {
+                const int batches = (KV_max[0] + nbatch_fa - 1) / nbatch_fa;
+                iter_k = min(iter_k, max(int(gridDim.x), batches));
+            }
+        }
     }
 
     // kbc == k block continuous, current index in continuous ijk space.
@@ -2132,6 +2139,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
             if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
                 constexpr bool use_sparse_kernel = true;
                 fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V>;
+                if constexpr (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8) {
+                    static const bool balance = getenv("GGML_CUDA_FA_BALANCE") && atoi(getenv("GGML_CUDA_FA_BALANCE"));
+                    if (balance && cc == GGML_CUDA_CC_AMPERE_GA10X) {
+                        fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse_kernel, type_K, type_V, true>;
+                    }
+                }
                 use_sparse = true;
 
                 static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};

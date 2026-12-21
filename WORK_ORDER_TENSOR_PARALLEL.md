@@ -2,6 +2,14 @@
 
 ## 0. Current State & Handoff Summary
 
+### Sparse attention block balancing, 2026-12-20
+
+Experimental --cuda-fa-balance / --no-cuda-fa-balance, default off. On GA10x sparse 256-dimension 8x8 MMA attention with a single output tile, use the device count to divide compacted KV batches across the existing grid. Keep at least one batch per block so fixup slots stay unchanged. No additional synchronization or host reads. Reduction boundaries can change FP rounding.
+
+Nsight Systems, 122083 prompt and 1792 decode, 164-block sparse kernels only. GPU 0/1 mean time was 73.92/73.84 us control (2056 calls each) and 37.40/36.92 us balanced (2014 calls each). Both builds use 255 registers per thread. The 33280-cell backend cases passed 3/3 per GPU per mode, including Q4_0 values. Parser tests passed.
+
+Unprofiled 122083/8192 using the loop 2 DFlash2 setup below. Balanced then control ran 120.72 vs 128.02 t/s at 13.3 vs 8.9 percent CPU, 5985/15436 vs 6105/14600 acceptance, 2206 vs 2086 draft rounds after warmup. Both recovered all labels. Output diverged at zero-based token 22 with a heading before the code. No end-to-end gain established. Prefer the original schedule for this workload. Compare on fixed tokens before further tuning. Local evidence under %TEMP%/llama-event-graph-20261207/fa-check-1220 and fa-balance-1220.
+
 ### HC post coverage correction, 2026-12-20
 
 The initial --cuda-hc-post-pack activation log overstated coverage. Nsight Systems node traces at 122083 prompt tokens, 1792 generated tokens showed only six fused calls per GPU. The allocator frequently reuses the old residual exactly for normalized output. Permit matching addresses, shapes and strides because each thread reads its own float4 before storing. Reject other overlaps as before.
