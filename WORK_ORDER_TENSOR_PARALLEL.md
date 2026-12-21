@@ -2,6 +2,15 @@
 
 ## 0. Current State & Handoff Summary
 
+### QSA mask reuse and Qwen4 HC post packing, 2026-12-20
+
+Both experiments default off and accept matching --no- switches. Long runs used 122083 prompt tokens and 8192 forced decode tokens, loop 2, tail 2048, tensor split, Q4_0/Q8_0 target KV, DFlash2 n=7, seed 42 and temperature 0. All six long runs matched the full token hash (e16dd2c9 prefix), all three retrieval labels and 6105/14600 accepted proposals.
+
+- 0b4c0bf68, --cuda-fa-mask-bits. A temporary rank-0 probe sampled 124 eight-query masks. Existing wide tiles already share 16396 visits as 5015 mean distinct positions. This option saves the count pass ballots for scatter on a single wide GA10x list. Extra scratch is 15 KiB at 122880 cells. Control/bits/bits/control decode rates were 117.26/126.64/127.64/127.98 t/s at 48.8/18.5/11.6/13.2 percent CPU. No clear win under comparable CPU load. FLASH_ATTN_EXT kv=33280 passed both modes on both GPUs.
+- 901fb53c7, --cuda-hc-post-pack. In the earlier expert-profile-2 decode trace, hc_norm_pack immediately followed 11826/12750 GPU 0 post kernels. Fuse the identity sigmoid-gated update with the next RMSNorm and Q8 pack for eligible 5-8 token groups. Preserve the FP32 residual and normalized streams. Path logging confirmed use. HC_NORM_PACK passed 24/24 per device per mode. Fused/control decode was 128.00/129.17 t/s at 13.3/10.2 percent CPU. One pair does not establish a speedup. Measure kernel durations and register pressure before widening this path.
+
+Local runs are under %TEMP%/llama-event-graph-20261207 in qsa-1220, qsa-bits-1220 and hc-post-1220.
+
 ### CUDA recurrent preparation and expert packing, 2026-12-20
 
 Code commit `ccc66f086`. The MMVQ output row bound and RMSNorm/RoPE fusion safety checks are unconditional. Three opt-in experiments accept matching `--no-` switches.
