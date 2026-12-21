@@ -360,10 +360,12 @@ private:
 
     struct {
         llama_dflash_check check;
+        std::vector<llama_token> prev;
         llama_pos pos = -1;
         llama_seq_id seq = -1;
         int queued = 0;
         int checked = 0;
+        int ready = 0;
         int mismatches = 0;
     } dflash_shadow;
 

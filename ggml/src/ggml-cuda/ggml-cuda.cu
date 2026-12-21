@@ -6256,7 +6256,7 @@ static bool ggml_backend_cuda_dflash_greedy(ggml_backend_t backend, const ggml_t
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (strcmp(name, "ggml_backend_cuda_dflash_shadow") == 0) {
+    if (strcmp(name, "ggml_backend_cuda_dflash_shadow_v2") == 0) {
         return (void *) ggml_backend_cuda_dflash_shadow;
     }
 #endif

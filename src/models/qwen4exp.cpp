@@ -1754,7 +1754,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     }
 
     if (auto * check = ubatch->dflash_check) {
-        check->match = check->api->check(check->state, prev.data(), ubatch->token, idx.data());
+        check->match = check->api->check(check->state, prev.data(), ubatch->token, idx.data(), &check->ready);
         check->checked = true;
     }
 

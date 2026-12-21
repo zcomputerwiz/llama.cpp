@@ -17,6 +17,7 @@ struct llama_dflash_check {
     const struct ggml_dflash_shadow_api * api = nullptr;
     void * state = nullptr;
     bool checked = false;
+    bool ready = false;
     bool match = false;
 };
 

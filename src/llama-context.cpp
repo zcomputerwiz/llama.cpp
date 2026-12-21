@@ -8,6 +8,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -2242,11 +2243,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             res->set_inputs(&inputs);
             if (check.checked) {
                 ++shadow.checked;
+                shadow.ready += check.ready;
+                if (shadow.checked == 1) {
+                    auto * gf = res->get_gf();
+                    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                        auto * node = ggml_graph_node(gf, i);
+                        if (node->op == GGML_OP_GET_ROWS && (node->src[0] == model.per_layer_tok_embd || node->src[0] == model.tok_embd)) {
+                            auto * backend = ggml_backend_sched_get_tensor_backend(active_sched(), node);
+                            LLAMA_LOG_INFO("DMTP shadow: %s gather on %s, indices in %s\n", node->src[0]->name,
+                                           backend ? ggml_backend_name(backend) : "unknown",
+                                           node->src[1]->buffer ? ggml_backend_buffer_name(node->src[1]->buffer) : "unknown");
+                        }
+                    }
+                }
                 if (!check.match) {
                     ++shadow.mismatches;
                     LLAMA_LOG_ERROR("DMTP shadow mismatch at position %d\n", ubatch.pos[0]);
                 } else if (shadow.checked == 1 || shadow.checked % 256 == 0) {
-                    LLAMA_LOG_INFO("DMTP shadow: checked %d blocks on two GPUs, mismatches %d\n", shadow.checked, shadow.mismatches);
+                    LLAMA_LOG_INFO("DMTP shadow: checked %d blocks on two GPUs, mismatches %d, ready before check %d\n", shadow.checked, shadow.mismatches, shadow.ready);
                 }
             }
         } else {
@@ -3002,7 +3016,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                         auto & check = shadow.check;
                         if (!check.api) {
                             auto get_api = reinterpret_cast<ggml_dflash_shadow_get_api>(
-                                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_shadow"));
+                                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_shadow_v2"));
                             if (get_api) {
                                 check.api = get_api();
                                 const auto & hp = target->model.hparams;
@@ -3022,10 +3036,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                             }
                         }
                         shadow.pos = -1;
-                        if (check.state && check.api->queue(check.state, backend_h, t_h_nextn, ubatch.token[0], ubatch.token[1])) {
-                            shadow.pos = ubatch.pos[0];
-                            shadow.seq = ubatch.seq_id[0][0];
-                            ++shadow.queued;
+                        auto * hybrid = dynamic_cast<llama_memory_hybrid *>(target->memory.get());
+                        if (check.state && hybrid && !ubatch.is_mixed()) {
+                            // Only the history before the anchor is needed. The device supplies all later IDs.
+                            auto anchor = ubatch;
+                            anchor.n_tokens = anchor.n_seq_tokens = 1;
+                            hybrid->get_mem_attn()->get_prev_tokens(anchor, target->model.hparams.ple_ngram_size - 1, shadow.prev);
+                            if (check.api->queue(check.state, backend_h, t_h_nextn, ubatch.token[0], ubatch.token[1], shadow.prev.data())) {
+                                shadow.pos = ubatch.pos[0];
+                                shadow.seq = ubatch.seq_id[0][0];
+                                ++shadow.queued;
+                            }
                         }
                     } else if (select && !shadow_enabled) {
                         selection->selected = select(backend_h, t_h_nextn, reinterpret_cast<int32_t *>(embd_nextn_out), selection->steps);

@@ -111,7 +111,7 @@ static bool check_invalid(ggml_backend_t backend, greedy_fn greedy) {
 
 static bool check_shadow(ggml_backend_t backend, ggml_backend_reg_t reg) {
     auto get_api = reinterpret_cast<ggml_dflash_shadow_get_api>(
-        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_shadow"));
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_shadow_v2"));
     if (!get_api || ggml_backend_reg_dev_count(reg) != 2) {
         return true;
     }
@@ -132,15 +132,18 @@ static bool check_shadow(ggml_backend_t backend, ggml_backend_reg_t reg) {
     int32_t rows[16] = {8, 15, 7, 30, 6, 21, 0, 23, 0, 11, 0, 11, 0, 11, 0, 11};
     bool ok = true;
     for (int i = 0; i < 5; ++i) {
-        ok &= api->queue(state, backend, t, i, 1);
+        ok &= api->queue(state, backend, t, i, 1, prev);
     }
     for (int i = 0; i < 4; ++i) {
-        ok &= api->queue(state, backend, t, 2, 3);
+        ok &= api->queue(state, backend, t, 2, 3, prev);
         rows[15] = i == 2 ? 12 : 11;
-        ok &= api->check(state, prev, ids, rows) == (i != 2);
-        ok &= !api->check(state, prev, ids, rows);
+        ok &= api->check(state, prev, ids, rows, nullptr) == (i != 2);
+        ok &= !api->check(state, prev, ids, rows, nullptr);
     }
-    ok &= api->queue(state, backend, t, 2, 3);
+    ok &= api->queue(state, backend, t, 2, 3, prev);
+    const int32_t stale[] = {-1, 4};
+    ok &= !api->check(state, stale, ids, rows, nullptr);
+    ok &= api->queue(state, backend, t, 2, 3, prev);
     api->destroy(state);
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
