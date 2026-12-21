@@ -1743,7 +1743,11 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
         const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
+        static const bool skip_small = [] {
+            const char * value = std::getenv("LLAMA_QWEN4_PLE_SKIP_PREFETCH");
+            return value && std::atoi(value) != 0;
+        }();
+        if (prefetch && (!skip_small || n_tokens > 8)) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
     }

@@ -586,6 +586,7 @@ public:
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
+    ggml_tensor * dense_mask_row = nullptr;
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 

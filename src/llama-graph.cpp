@@ -910,7 +910,16 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    if (dense_mask_row) {
+        // The scheduler can redirect the repeat source to a device copy. Fill the original host row.
+        auto mask = self_attn_mask;
+        mask.raw = dense_mask_row;
+        auto first = *ubatch;
+        first.n_tokens = first.n_seq_tokens = 1;
+        mctx->get_base()->set_input_attn_mask(mask, &first, false);
+    } else {
+        mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -927,6 +936,10 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
 
     this->mctx = mctx;
+
+    if (dense_mask_row && (params.ubatch.n_seqs_unq != 1 || params.cparams.causal_attn)) {
+        return false;
+    }
 
     bool res = true;
 
@@ -4156,7 +4169,24 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        const auto * base = mctx_cur->get_base();
+        static const bool repeat_mask = [] {
+            const char * value = std::getenv("LLAMA_DFLASH_REPEAT_MASK");
+            return value && std::atoi(value) != 0;
+        }();
+        // Non-causal dense attention uses identical rows for all queries of a single sequence.
+        if (repeat_mask && model.arch == LLM_ARCH_DFLASH && cparams.n_seq_max == 1 && ubatch.n_seqs_unq == 1 &&
+                !cparams.causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_ALL && !hparams.use_alibi &&
+                !(cparams.fused_kv_rows && cparams.kv_unified && base->get_n_kv_rows() > 0) &&
+                base->get_n_kv() >= 32768 && ubatch.n_tokens > 1 && ubatch.n_tokens <= 16) {
+            auto first = ubatch;
+            first.n_tokens = first.n_seq_tokens = 1;
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, base, first, cparams);
+            inp->dense_mask_row = inp->self_attn_mask.raw;
+            inp->self_attn_mask.raw = ggml_repeat_4d(ctx0, inp->dense_mask_row, base->get_n_kv(), ubatch.n_tokens, 1, 1);
+        } else {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, base, ubatch, cparams);
+        }
     }
 
     {

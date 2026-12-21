@@ -2,6 +2,14 @@
 
 ## 0. Current State & Handoff Summary
 
+### No-loop host gaps and DFlash mask expansion, 2026-12-21
+
+Both switches are opt-in with --no- counterparts. --dflash-repeat-mask uploads one dense mask row for single-sequence non-causal DFlash ISWA batches of 2-16 tokens at 32768+ KV cells. It expands that row with GGML_OP_REPEAT. The original host input must be retained separately because the scheduler can redirect the repeat source to its device copy. Sliding-window masks stay independent. --qwen4-ple-skip-prefetch skips the mapped row prefetch hint for up to eight tokens, preserving all lookups. Keep prefetch for cold files or memory pressure if testing shows a regression.
+
+Qwen4 tensor split, no loop adapter, --cuda-fa-balance, DFlash2 seven proposals, reasoning off. Across seven 122083-token normal-stop runs, all 6091 output token IDs matched (101f0462 prefix), 4738/9464 accepted. Decode t/s (CPU percent) in order: control 175.55 (45.7), skip prefetch 190.54 (17.5), single row 195.56 (9.1), both 197.43 (7.0), control 192.94 (11.6), control 192.42 (11.7), both 194.33 (11.7). The last pair gained 1.0 percent at matched load. No cold-cache or multi-user throughput claim.
+
+Paired Nsight Systems traces confirm the 1970176-byte dense upload fell to 246272 bytes (162 to 24 us). Time without recorded GPU work was 30.1 percent control and 30.5 percent combined at different CPU loads (47.8 and 60 percent). In control, median time from last stream sync return to next upload call was 549 us after the 65536-byte readback and 453 us after the 40-byte copy. Combined: 543 and 419 us. These intervals include host scheduling. Next investigate preparing position-only inputs while selector computation is outstanding. Do not mutate KV state or consume token-dependent rows before acceptance. Local evidence under %TEMP%/llama-event-graph-20261207/{gap-probe,gap-trace,gap-eos}.
+
 ### Muse Glimmer smoke tests and Qwen4 depth follow-up, 2026-12-20
 
 Muse Glimmer 1.5 30B is now available in the local Hugging Face cache, unsloth/Muse-Glimmer-1.5-30B-GGUF at 3fd47b689ebdc2e160b537717cae869a85e1811a. Pair Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf with dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf. Draft metadata reports block size 16. Use --spec-type draft-dflash2. Tensor split, 32768 context, Q4_0/Q8_0 KV, temperature 0. Chat completions returned 649 and C++20 std::popcount with natural stops. Seven proposals measured 149.77/118.73 t/s (math/code), fifteen 159.56/135.66. Different answer lengths, one sample each. No image test. Raw completions can include self-directed text. Use chat for user-visible responses.

@@ -3160,6 +3160,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_HC_POST_PACK"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--dflash-repeat-mask"}, {"--no-dflash-repeat-mask"},
+        "expand a single non-causal DFlash mask row for long single-sequence decoding (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_REPEAT_MASK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--qwen4-ple-skip-prefetch"}, {"--no-qwen4-ple-skip-prefetch"},
+        "skip mapped n-gram row prefetch for Qwen4 batches of up to eight tokens (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_QWEN4_PLE_SKIP_PREFETCH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--cuda-fa-balance"}, {"--no-cuda-fa-balance"},
         "balance single-tile sparse attention using the selected row count on GA10x (experimental, default: off)",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_BALANCE"] = value ? "1" : "0"; }
