@@ -1428,7 +1428,6 @@ struct ggml_backend_vk_context {
     // Per-graph / per-node state for optional Qwen4 expert cache.
     const void * expert_batch_state {};
     const ggml_tensor * expert_batch_ids {};
-    const ggml_tensor * expert_batch_activation {};
     const ggml_tensor * expert_override_src0_tensor {};
     vk_buffer expert_override_src0_buf {};
     size_t expert_override_src0_offset {};

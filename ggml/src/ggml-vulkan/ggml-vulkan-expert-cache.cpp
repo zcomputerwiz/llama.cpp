@@ -120,9 +120,7 @@ struct vk_expert_store : ggml_backend_vk_buffer_context {
                 if (p.dev_buf) {
                     ggml_vk_destroy_buffer(p.dev_buf);
                 }
-                if (p.host_buf) {
-                    ggml_vk_destroy_buffer(p.host_buf);
-                }
+                p.host_buf.reset();
                 if (p.host_ptr) {
                     ggml_vk_host_free(p.host_ptr);
                     p.host_ptr = nullptr;
@@ -342,7 +340,9 @@ ggml_backend_buffer_t ggml_vk_place_experts(ggml_context * ctx, ggml_backend_buf
                     GGML_LOG_WARN("Vulkan%zu expert host allocation failed, using normal placement\n", device->idx);
                     return nullptr;
                 }
-                p.host_buf = ggml_vk_buffer_from_host_ptr(device, p.host_ptr, p.host_alloc_bytes);
+                size_t host_offset = 0;
+                ggml_vk_host_get(device, p.host_ptr, p.host_buf, host_offset); // owned by the host allocation
+                GGML_ASSERT(host_offset == 0);
                 if (!p.host_buf) {
                     GGML_LOG_WARN("Vulkan%zu expert host buffer import failed, using normal placement\n", device->idx);
                     return nullptr;
@@ -411,7 +411,6 @@ ggml_backend_buffer_t ggml_vk_place_experts(ggml_context * ctx, ggml_backend_buf
 void ggml_vk_expert_cache_begin_graph(ggml_backend_vk_context * ctx) {
     ctx->expert_batch_state = nullptr;
     ctx->expert_batch_ids = nullptr;
-    ctx->expert_batch_activation = nullptr;
 }
 
 void ggml_vk_expert_cache_end_node(ggml_backend_vk_context * ctx) {
@@ -430,8 +429,6 @@ bool ggml_vk_expert_cache_prepare(
     vk_context & subctx,
     const ggml_tensor * src0,
     const ggml_tensor * ids,
-    const ggml_tensor * x,
-    ggml_tensor * dst,
     int & out_slots) {
     if (!src0->buffer || src0->buffer->iface.free_buffer != vk_free_expert_store) {
         return false;
@@ -503,7 +500,7 @@ bool ggml_vk_expert_cache_prepare(
     const bool reuse_plan = store.reuse &&
         ctx->expert_batch_state == &lc &&
         ctx->expert_batch_ids == ids &&
-        (plane == 1 || (plane == 2 && ctx->expert_batch_activation == x));
+        plane != 0;
 
     if (!reuse_plan) {
         const float decay = store.history ? 0.99f : 0.93f;
@@ -532,7 +529,6 @@ bool ggml_vk_expert_cache_prepare(
 
     ctx->expert_batch_state = (store.reuse && plane != 2) ? &lc : nullptr;
     ctx->expert_batch_ids = ids;
-    ctx->expert_batch_activation = dst;
 
     ctx->expert_override_src0_tensor = src0;
     ctx->expert_override_src0_buf = p.dev_buf;

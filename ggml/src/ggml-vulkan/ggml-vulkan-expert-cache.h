@@ -12,8 +12,6 @@ bool ggml_vk_expert_cache_prepare(
     vk_context & subctx,
     const ggml_tensor * src0,
     const ggml_tensor * ids,
-    const ggml_tensor * x,
-    ggml_tensor * dst,
     int & out_slots);
 
 void ggml_vk_expert_cache_end_node(ggml_backend_vk_context * ctx);

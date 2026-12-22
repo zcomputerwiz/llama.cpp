@@ -9360,7 +9360,7 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
     ggml_tensor * src2 = dst->src[2];
     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
     int cached_slots = 0;
-    const bool cached = ggml_vk_expert_cache_prepare(ctx, subctx, src0, src2, src1, dst, cached_slots);
+    const bool cached = ggml_vk_expert_cache_prepare(ctx, subctx, src0, src2, cached_slots);
     ggml_tensor cached_src0;
     if (cached) {
         cached_src0 = *src0;
