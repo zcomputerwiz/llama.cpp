@@ -2,6 +2,24 @@
 
 ## 0. Current State & Handoff Summary
 
+### Muse Glimmer 1.5 30B, full-depth verifier comparison
+
+Use the earlier Muse FP16 KV command with --dflash-gpu-greedy instead of --no-dflash-gpu-greedy. Keep --spec-draft-n-max 15. Add --muse-verifier 8 for the fastest observed 1M result. It computes all 15 proposals and verifies the anchor plus up to seven. This differs from changing the drafter block size. The default --muse-verifier full preserves the original width. Neither option enables graph caching by default.
+
+--muse-verifier adaptive selects 8 or 16 rows using the product of the first four conditional probabilities (cutoff 0.20), returning the length with the token IDs in one 64-byte readback. It requests --muse-graph-cache automatically. --no-muse-graph-cache explicitly disables that cache and makes adaptive fall back to full. Only single-sequence Muse greedy CUDA DFlash2 selection with 15 proposals, minimum <= 7 and p_min zero can shorten. Host lattice and probabilistic paths are unchanged.
+
+The cache uses at most two independent Meta scheduler/storage slots. Only 8/16 all-output batches qualify. Other sizes stay on the primary scheduler. New prompts and scheduler reservation clear slots. Input callbacks other than the empty sampler still block caching. A reported graph allocation failure disables caching and retries on the primary scheduler. This is a slot limit, not a hard byte limit. Failure injection was not tested.
+
+Six independent prefills of 1044480 tokens, 3072 outputs each, -c 1048576 -ub 1024 -b 2048, FP16 KV, two NVLink 3090s. One run per cell. Matched replay used a separate experimental binary that samples normally then supplies the full-width reference tokens to acceptance. All three replay hashes matched. Free generation changed continuation by width, retained all three codes and showed no duplicate 32-token subsequences. CPU load varied. No statistical speed guarantee.
+
+| Verifier | Free t/s | Replay t/s | Replay CPU | Replay accepted/drafted | Replay ms/round | Free peak MiB/GPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full | 50.42 | 49.89 | 32.3% | 2127/14148 | 65.21 | 19472 |
+| Adaptive | 54.29 | 54.99 | 18.8% | 2132/10377 | 59.48 | 19633 |
+| Fixed 8 | 73.28 | 63.16 | 14.1% | 2078/6944 | 48.96 | 19449 |
+
+Free prefill 616.05-618.95 t/s. Peak memory is sampled nvidia-smi usage, excluding out-of-range startup samples. Local captures in D:/DeepThought/llama-p2p/muse-adaptive/production and matched. Only production code from the repository belongs in deployment. Never deploy the replay binary. Final API compatibility and sampler guard tidy-up tested separately on short requests.
+
 ### Muse adaptive verification trial on dd6290d58
 
 Offline first-slot confidence (top score softmax within 16 candidates) predicted emitted length on 8547 held-out head-v2 decisions. Below 0.5 the mean was 1.99 tokens, above 0.99 it was 8.46. Keep the 15-proposal GPU drafter. In the isolated prototype, multiply the first four selected conditional probabilities in the existing greedy CUDA kernel. If the product is below 0.20, verify 8 rows including the anchor, otherwise 16. The same 60-byte transfer marks unused proposals. No new host wait.

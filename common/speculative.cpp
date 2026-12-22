@@ -1968,7 +1968,7 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         }
     }
 
-    int decode_lattice(int32_t steps, bool sample, llama_token * ids, bool & selected) {
+    int decode_lattice(int32_t steps, bool sample, llama_token * ids, bool & selected, int32_t * n_selected = nullptr) {
         static const bool enabled = [] {
             const char * value = std::getenv("LLAMA_DFLASH_GPU_GREEDY");
             return value && std::atoi(value) != 0;
@@ -1979,7 +1979,7 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             return value && std::atoi(value) != 0;
         }();
         if ((enabled || (shadow && steps == 6)) && n_seq == 1 && selector_top_k == 16 && !sample && params.p_min <= 0.0f && steps > 0 && steps <= 15) {
-            const int ret = llama_decode_dflash_greedy(params.ctx_dft, batch.get(), steps, ids, selected);
+            const int ret = llama_decode_dflash_greedy_n(params.ctx_dft, batch.get(), steps, ids, selected, n_selected);
             if (selected && !logged_gpu_greedy) {
                 SPC_INF("GPU greedy lattice active (%d steps)\n", steps);
                 logged_gpu_greedy = true;
@@ -2106,7 +2106,9 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
 
         llama_token ids[15];
         bool selected;
-        const int ret = decode_lattice(params.n_max, params.probabilistic && dparams[0].result_q, ids, selected);
+        int32_t n_selected = params.n_max;
+        const int ret = decode_lattice(params.n_max, params.probabilistic && dparams[0].result_q, ids, selected,
+                params.n_min <= 7 ? &n_selected : nullptr);
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -2125,7 +2127,7 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             const bool sample = params.probabilistic && dp.result_q;
 
             if (selected) {
-                result.insert(result.end(), ids, ids + n_block_tokens - 1);
+                result.insert(result.end(), ids, ids + n_selected);
             } else {
                 const float * lattice = llama_get_embeddings_nextn(ctx_dft);
                 GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");

@@ -173,6 +173,9 @@ struct llama_context {
     struct dflash_selection {
         int32_t steps;
         bool selected = false;
+        bool allow_short = false;
+        bool adaptive = false;
+        bool fixed_eight = false;
     };
     int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy,
                dflash_selection * selection = nullptr);
@@ -510,6 +513,10 @@ private:
     bool                          gf_cache_enabled = false;
     bool                          gf_cache_meta = false;
     bool                          gf_cache_meta_mtp = false;
+    bool                          gf_cache_muse = false;
+    bool                          gf_cache_muse_failed = false;
+    bool                          muse_adaptive = false;
+    bool                          muse_fixed_eight = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

@@ -6222,6 +6222,7 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+template<bool adaptive = false>
 static __global__ void ggml_cuda_dflash_greedy_kernel(const float * lattice, int64_t width, int32_t * out, int n_steps, int anchor = -1, int t1 = -1) {
     // Each step and predecessor has an independent argmax. Only the final lookups are sequential.
     __shared__ int choices[15][16];
@@ -6235,6 +6236,16 @@ static __global__ void ggml_cuda_dflash_greedy_kernel(const float * lattice, int
         }
     }
     choices[step][pred] = best;
+    __shared__ float confidence[adaptive ? 4 : 1][16];
+    if constexpr (adaptive) {
+        if (step < 4) {
+            float sum = 0.0f;
+            for (int k = 0; k < 16; ++k) {
+                sum += expf(scores[k] - scores[best]);
+            }
+            confidence[step][pred] = 1.0f / sum;
+        }
+    }
     __syncthreads();
     if (step == 0 && pred == 0) {
         if (anchor >= 0) {
@@ -6242,13 +6253,24 @@ static __global__ void ggml_cuda_dflash_greedy_kernel(const float * lattice, int
             *out++ = t1;
         }
         int predecessor = 0;
+        float prefix = 1.0f;
         for (int i = 0; i < n_steps; ++i) {
+            if constexpr (adaptive) {
+                if (i < 4) {
+                    prefix *= confidence[i][predecessor];
+                }
+            }
             predecessor = choices[i][predecessor];
             out[i] = (int32_t) lattice[(i + 1)*width + predecessor];
+        }
+        if constexpr (adaptive) {
+            // Include the draft length in the same readback as the token IDs.
+            out[n_steps] = prefix < 0.20f ? 7 : 15;
         }
     }
 }
 
+template<bool adaptive>
 static bool ggml_backend_cuda_dflash_greedy(ggml_backend_t backend, const ggml_tensor * lattice, int32_t * host_ids, int32_t n_steps) {
     if (!backend || !ggml_backend_is_cuda(backend) || !lattice || !host_ids || !lattice->buffer || !lattice->data ||
         lattice->type != GGML_TYPE_F32 || !ggml_is_contiguous(lattice) || lattice->ne[0] < 272 ||
@@ -6260,11 +6282,15 @@ static bool ggml_backend_cuda_dflash_greedy(ggml_backend_t backend, const ggml_t
         return false;
     }
     ggml_cuda_set_device(ctx->device);
-    ggml_cuda_pool_alloc<int32_t> result(ctx->pool(), n_steps);
+    if (adaptive && n_steps != 15) {
+        return false;
+    }
+    const int count = n_steps + int(adaptive);
+    ggml_cuda_pool_alloc<int32_t> result(ctx->pool(), count);
     cudaStream_t stream = ctx->stream();
-    ggml_cuda_dflash_greedy_kernel<<<1, dim3(16, n_steps), 0, stream>>>((const float *) lattice->data, lattice->ne[0], result.ptr, n_steps);
+    ggml_cuda_dflash_greedy_kernel<adaptive><<<1, dim3(16, n_steps), 0, stream>>>((const float *) lattice->data, lattice->ne[0], result.ptr, n_steps);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaMemcpyAsync(host_ids, result.ptr, n_steps * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(host_ids, result.ptr, count * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
     return true;
 }
 
@@ -6280,7 +6306,10 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
 #endif
     if (strcmp(name, "ggml_backend_cuda_dflash_greedy") == 0) {
-        return (void *) ggml_backend_cuda_dflash_greedy;
+        return (void *) ggml_backend_cuda_dflash_greedy<false>;
+    }
+    if (strcmp(name, "ggml_backend_cuda_dflash_adaptive") == 0) {
+        return (void *) ggml_backend_cuda_dflash_greedy<true>;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

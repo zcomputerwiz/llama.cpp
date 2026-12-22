@@ -13,7 +13,7 @@
 
 using greedy_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *, int32_t);
 
-static bool check_case(ggml_backend_t backend, greedy_fn greedy, int steps, int mode) {
+static bool check_case(ggml_backend_t backend, greedy_fn greedy, int steps, int mode, bool adaptive = false) {
     const int width = mode == 3 ? 280 : 272;
     constexpr int rows = 16;
     ggml_init_params params = { ggml_tensor_overhead() + 1024, nullptr, true };
@@ -65,9 +65,12 @@ static bool check_case(ggml_backend_t backend, greedy_fn greedy, int steps, int 
         pred = best;
     }
     ggml_backend_tensor_set(tensor, data.data(), 0, data.size() * sizeof(float));
-    std::array<int32_t, 15> actual = {};
+    std::array<int32_t, 16> actual = {};
     bool ok = greedy(backend, tensor, actual.data(), steps);
     ggml_backend_synchronize(backend);
+    if (adaptive) {
+        ok &= actual[15] == (mode == 1 ? 7 : 15);
+    }
     for (int i = 0; ok && i < steps; ++i) {
         if (actual[i] != expected[i]) {
             std::fprintf(stderr, "mode %d steps %d row %d: got %d expected %d\n",
@@ -80,7 +83,7 @@ static bool check_case(ggml_backend_t backend, greedy_fn greedy, int steps, int 
     return ok;
 }
 
-static bool check_invalid(ggml_backend_t backend, greedy_fn greedy) {
+static bool check_invalid(ggml_backend_t backend, greedy_fn greedy, bool adaptive = false) {
     ggml_init_params params = { 5 * ggml_tensor_overhead() + 1024, nullptr, true };
     ggml_context * ctx = ggml_init(params);
     if (!ctx) {
@@ -96,8 +99,9 @@ static bool check_invalid(ggml_backend_t backend, greedy_fn greedy) {
         ggml_free(ctx);
         return false;
     }
-    int32_t ids[15] = {};
-    bool ok = !greedy(backend, valid, ids, 0) &&
+    int32_t ids[16] = {};
+    bool ok = (!adaptive || !greedy(backend, valid, ids, 7)) &&
+              !greedy(backend, valid, ids, 0) &&
               !greedy(backend, valid, ids, 16) &&
               !greedy(backend, strided, ids, 1) &&
               !greedy(backend, narrow, ids, 1) &&
@@ -171,6 +175,12 @@ int main() {
     }
     bool ok = check_invalid(backend, greedy);
     ok &= check_shadow(backend, reg);
+    auto adaptive = reinterpret_cast<greedy_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_adaptive"));
+    ok &= adaptive && check_invalid(backend, adaptive, true);
+    for (int mode = 0; mode < 3; ++mode) {
+        ok &= adaptive && check_case(backend, adaptive, 15, mode, true);
+    }
     for (int mode = 0; mode < 4; ++mode) {
         for (int steps : { 1, 6, 15 }) {
             ok = check_case(backend, greedy, steps, mode) && ok;

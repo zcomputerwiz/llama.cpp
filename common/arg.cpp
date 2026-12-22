@@ -3179,6 +3179,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_MMQ_FEW_CACHE"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--muse-graph-cache"}, {"--no-muse-graph-cache"},
+        "cache up to two Muse tensor verifier graphs (default: on for adaptive verification only)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_GRAPH_CACHE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--muse-verifier"}, "{full,8,adaptive}",
+        "Muse CUDA greedy DFlash2 verifier width with 15 proposals; adaptive requires graph cache (experimental, default: full)",
+        [](common_params & params, const std::string & value) {
+            if (value != "full" && value != "8" && value != "adaptive") {
+                throw std::invalid_argument("expected full, 8 or adaptive");
+            }
+            params.startup_env["LLAMA_MUSE_VERIFIER"] = value;
+        }
+    ).set_startup());
+    add_opt(common_arg(
         {"--muse-causal-mask"}, {"--no-muse-causal-mask"},
         "expand Muse single-sequence dense attention masks from KV positions on the backend (experimental, default: off)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_CAUSAL_MASK"] = value ? "1" : "0"; }

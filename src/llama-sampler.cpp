@@ -4343,13 +4343,14 @@ struct llama_sampler * llama_sampler_init_logit_bias(
     );
 }
 
-bool llama_sampler_backend_can_cache_graph(const llama_sampler * sampler) {
+bool llama_sampler_backend_can_cache_graph(const llama_sampler * sampler, bool allow_empty) {
     if (sampler->iface != &llama_sampler_chain_i) {
         return false;
     }
     const auto * chain = static_cast<const llama_sampler_chain *>(sampler->ctx);
-    return std::none_of(chain->samplers.begin(), chain->samplers.end(), [](const auto & entry) {
-        return entry.is_backend && entry.ptr->iface->backend_set_input != nullptr;
+    return std::none_of(chain->samplers.begin(), chain->samplers.end(), [allow_empty](const auto & entry) {
+        return entry.is_backend && entry.ptr->iface->backend_set_input != nullptr &&
+               !(allow_empty && entry.ptr->iface == &llama_sampler_empty_i);
     });
 }
 

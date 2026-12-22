@@ -999,6 +999,20 @@ void llama_context::sched_reserve() {
                 has_meta = true;
             }
         }
+        const char * cache = std::getenv("LLAMA_MUSE_GRAPH_CACHE");
+        const char * verifier = std::getenv("LLAMA_MUSE_VERIFIER");
+        muse_adaptive    = verifier && std::strcmp(verifier, "adaptive") == 0;
+        muse_fixed_eight = verifier && std::strcmp(verifier, "8") == 0;
+        const bool request_cache = cache ? std::atoi(cache) != 0 : muse_adaptive;
+        gf_cache_muse = request_cache && !gf_cache_muse_failed && !graph_reuse_disable && has_meta &&
+                        model.arch == LLM_ARCH_MUSE_GLIMMER && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                        cparams.n_seq_max == 1 && !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel &&
+                        std::all_of(sampling.samplers.begin(), sampling.samplers.end(), [](const auto & entry) {
+                            return llama_sampler_backend_can_cache_graph(entry.second, true);
+                        });
+        if (request_cache && model.arch == LLM_ARCH_MUSE_GLIMMER) {
+            LLAMA_LOG_INFO("%s: Muse verifier graph cache %s\n", __func__, gf_cache_muse ? "enabled" : "unavailable");
+        }
         gf_cache_meta_mtp = has_meta && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.n_seq_max == 1 &&
                             model.arch == LLM_ARCH_QWEN4EXP &&
                             cparams.meta_mtp_cache &&
@@ -1006,8 +1020,8 @@ void llama_context::sched_reserve() {
                                 return llama_sampler_backend_can_cache_graph(entry.second);
                             });
         gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel &&
-                           (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp) &&
-                           (gf_cache_meta_mtp || total_compute_bytes <= (size_t) 96 * 1024 * 1024);
+                           (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp || gf_cache_muse) &&
+                           (gf_cache_meta_mtp || gf_cache_muse || total_compute_bytes <= (size_t) 96 * 1024 * 1024);
         gf_cache_meta = gf_cache_enabled && has_meta;
     }
 
@@ -2071,9 +2085,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     llm_graph_result * res = nullptr;
 
-    // Cache small MTP graphs. Large prompt batches reuse the primary scheduler.
-    constexpr uint32_t max_cached_mtp_tokens = 16;
-    if (gf_cache_enabled && !graph_reuse_disable && (!gf_cache_meta_mtp || ubatch.n_tokens <= max_cached_mtp_tokens)) {
+    // Keep prompt batches and short tails on the primary scheduler.
+    const bool cache_shape = gf_cache_muse ? (ubatch.n_tokens == 8 || ubatch.n_tokens == 16) && n_outputs == ubatch.n_tokens :
+                             !gf_cache_meta_mtp || ubatch.n_tokens <= 16;
+    if (gf_cache_enabled && !graph_reuse_disable && cache_shape) {
         const auto gparams_key = graph_params(nullptr, ubatch, mctx, gtype, skip_loop_pp);
         graph_cache_slot * hit = nullptr;
         for (auto & slot : gf_cache) {
@@ -2089,7 +2104,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             res           = hit->res.get();
             n_reused++;
         } else {
-            size_t max_cache_slots = gf_cache_meta_mtp ? 12 : 6;
+            size_t max_cache_slots = gf_cache_muse ? 2 : gf_cache_meta_mtp ? 12 : 6;
             if (gf_cache_meta_mtp && !gf_cache.empty() && gf_cache.size() < max_cache_slots) {
                 static const size_t budget = []() -> size_t {
                     const char * mib = std::getenv("LLAMA_META_MTP_CACHE_MIB");
@@ -2119,7 +2134,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             graph_cache_slot * target = nullptr;
             if (gf_cache.size() < max_cache_slots) {
-                const bool need_own_sched = gf_cache_meta_mtp || !gf_cache.empty();
+                const bool need_own_sched = gf_cache_muse || gf_cache_meta_mtp || !gf_cache.empty();
                 gf_cache.emplace_back();
                 target = &gf_cache.back();
                 target->res = std::make_unique<llm_graph_result>(graph_max_nodes());
@@ -2166,23 +2181,32 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             target->meta_storage.reset(gf_cache_meta ? ggml_backend_meta_graph_storage_new() : nullptr);
             const bool alloc_ok = target->meta_storage ? ggml_backend_meta_sched_alloc_graph(target_sched, gf, target->meta_storage.get()) :
                                                         ggml_backend_sched_alloc_graph(target_sched, gf);
-            if (!alloc_ok) {
+            if (!alloc_ok && gf_cache_muse) {
+                LLAMA_LOG_WARN("%s: disabling Muse graph cache after allocation failure\n", __func__);
+                gf_cache_reset();
+                gf_cache_muse_failed = true;
+                gf_cache_muse = gf_cache_enabled = gf_cache_meta = false;
+                gf_res_prev_active = nullptr;
+            } else if (!alloc_ok) {
                 LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
                 ret = GGML_STATUS_ALLOC_FAILED;
                 return nullptr;
             }
 
-            // attach realloc trace after the slot's first alloc so initial allocation is not counted as realloc
-            if (target->sched && !target->had_first_alloc) {
-                ggml_backend_sched_set_realloc_callback(target_sched, sched_graph_realloc, this);
-                target->had_first_alloc = true;
-            }
+            if (alloc_ok) {
+                // Do not count initial allocation as reallocation.
+                if (target->sched && !target->had_first_alloc) {
+                    ggml_backend_sched_set_realloc_callback(target_sched, sched_graph_realloc, this);
+                    target->had_first_alloc = true;
+                }
 
-            target->valid    = true;
-            target->last_use = ++gf_cache_tick;
-            res              = target->res.get();
+                target->valid    = true;
+                target->last_use = ++gf_cache_tick;
+                res              = target->res.get();
+            }
         }
-    } else {
+    }
+    if (!res) {
         sched_active = sched.get();
 
         res = get_gf_res_prev();
@@ -2677,8 +2701,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
     embd_seq.clear();
     embd_span.clear();
 
-    // A new or cleared sequence must not inherit the previous prompt's Meta MTP graph slots.
-    if (gf_cache_meta_mtp && !gf_cache.empty() && n_tokens_all > 0) {
+    // A new sequence must not inherit the previous prompt's Meta graph slots.
+    if ((gf_cache_meta_mtp || gf_cache_muse) && !gf_cache.empty() && n_tokens_all > 0) {
         const auto & batch = balloc->get_batch();
         const llama_seq_id seq_id = batch.seq_id[0][0];
         if (batch.pos[0] == 0 || memory->seq_pos_max(seq_id) < 0) {
@@ -3005,11 +3029,22 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                     using select_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *, int32_t);
                     auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_h));
                     auto select = reg ? reinterpret_cast<select_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_greedy")) : nullptr;
+                    auto * target = cparams.ctx_other;
+                    if (reg && selection->allow_short && selection->steps == 15 && target &&
+                            target->model.arch == LLM_ARCH_MUSE_GLIMMER && target->cparams.n_seq_max == 1) {
+                        selection->fixed_eight = target->muse_fixed_eight;
+                        if (target->muse_adaptive && target->gf_cache_muse) {
+                            auto adaptive = reinterpret_cast<select_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_adaptive"));
+                            if (adaptive) {
+                                select = adaptive;
+                                selection->adaptive = true;
+                            }
+                        }
+                    }
                     static const bool shadow_enabled = [] {
                         const char * value = std::getenv("LLAMA_DFLASH_DEVICE_SHADOW");
                         return value && std::atoi(value) != 0;
                     }();
-                    auto * target = cparams.ctx_other;
                     if (shadow_enabled && selection->steps == 6 && n_rows == 8 && ubatch.token &&
                             llama_model_dflash_has_mtp_prefix(&model) && target && target->model.arch == LLM_ARCH_QWEN4EXP &&
                             target->model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && target->cparams.n_seq_max == 1 && reg) {
@@ -5790,12 +5825,26 @@ void llama_opt_epoch(
 }
 
 int32_t llama_decode_dflash_greedy(llama_context * ctx, llama_batch_ext * batch, int32_t steps, llama_token * ids, bool & selected) {
+    return llama_decode_dflash_greedy_n(ctx, batch, steps, ids, selected, nullptr);
+}
+
+int32_t llama_decode_dflash_greedy_n(llama_context * ctx, llama_batch_ext * batch, int32_t steps, llama_token * ids, bool & selected, int32_t * n_selected) {
     selected = false;
     llama_context::dflash_selection selection{steps};
+    selection.allow_short = n_selected != nullptr;
     const int32_t ret = ctx->decode(*batch, llama_loop_prefill_mode::legacy, &selection);
     if (ret == 0 && selection.selected) {
         ctx->synchronize();
-        std::memcpy(ids, ctx->get_embeddings_nextn(), steps*sizeof(llama_token));
+        const float * data = ctx->get_embeddings_nextn();
+        if (n_selected) {
+            *n_selected = selection.fixed_eight ? 7 : steps;
+            if (selection.adaptive) {
+                std::memcpy(n_selected, data + steps, sizeof(int32_t));
+                GGML_ASSERT(*n_selected == 7 || *n_selected == 15);
+            }
+            steps = *n_selected;
+        }
+        std::memcpy(ids, data, steps*sizeof(llama_token));
         selected = true;
     }
     return ret;

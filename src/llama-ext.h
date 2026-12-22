@@ -16,6 +16,10 @@
 LLAMA_API int32_t llama_decode_dflash_greedy(struct llama_context * ctx, struct llama_batch_ext * batch,
         int32_t steps, llama_token * ids, bool & selected);
 
+// A non-null n_selected allows a shorter Muse verifier batch when selection succeeds.
+LLAMA_API int32_t llama_decode_dflash_greedy_n(struct llama_context * ctx, struct llama_batch_ext * batch,
+        int32_t steps, llama_token * ids, bool & selected, int32_t * n_selected);
+
 // Decode one server prefill batch with an explicit Qwen4 loop depth.
 LLAMA_API int32_t llama_decode_loop_prefill(struct llama_context * ctx, struct llama_batch_ext * batch, bool prefix);
 

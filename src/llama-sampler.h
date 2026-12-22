@@ -47,7 +47,7 @@ struct llama_sampler_chain {
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
-bool llama_sampler_backend_can_cache_graph(const llama_sampler * sampler);
+bool llama_sampler_backend_can_cache_graph(const llama_sampler * sampler, bool allow_empty = false);
 ggml_tensor * llama_sampler_backend_get_shard_input(llama_sampler * sampler);
 void llama_sampler_backend_set_graph_input(
         llama_sampler * sampler,
