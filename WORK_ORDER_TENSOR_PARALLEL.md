@@ -2,6 +2,16 @@
 
 ## 0. Current State & Handoff Summary
 
+### Muse Glimmer 1.5 30B, review of 652e93165
+
+Use the full-context command below with --dflash-gpu-greedy in place of --no-dflash-gpu-greedy. Keep peer slots off. The 4x16 tile and activation cache default on. Use --no-cuda-fa-gqa16 and --no-cuda-mmq-few-cache for controls. The tile requires SM 8.6, 128-wide heads, 16 queries, 16 Q heads per single KV head, aligned dense GQA and at least 32768 KV positions. Indexed KV stays on the original path.
+
+- GPU 0 microbenchmark at 1044480 KV positions, FP16 8x8 / 4x16 / experimental 8x16 took 2288 / 2242 / 2425 us. The 4x16 output matched byte for byte. Dropped 8x16. Q8_0 took 3150 us on the original path.
+- 116428 input and 2048 generated before enabling 4x16, FP16 cache on / off gave 88.60 / 88.52 t/s, identical tokens and 1397/9718 accepted. Q8_0 dense with FP16 SWA gave 81.35 t/s and 1358/10273 accepted.
+- Matched traced 995736fce vs reviewed build with 4x16, 1044480 input and 3072 generated. Prefill 615.01 vs 614.51 t/s, decode 59.65 vs 60.75 t/s. Both accepted 2300/11512, retrieved all three labels and matched token SHA256. System CPU during decode 21.2% vs 40.2%. Single runs, do not infer an untraced throughput gain.
+- Nsight Systems 5116 vs 5127 ms, 969 long dense kernels on GPU 0 took 2210.6 vs 2164.5 ms. Quantization calls fell from 34584 to 17362 and 85.4 to 40.4 ms. Fused RMSNorm/RoPE already active, unchanged at 24.3 ms. New trace includes 75 GPU greedy calls and 74 batched 16 KiB candidate copies on rank 0.
+- Both devices without kernels or copies for 731.8 vs 836.4 ms, of which gaps over 1 ms account for 102.9 vs 228.8 ms. The 208 KiB copy to AllReduce add gap remains 270.6 vs 301.5 ms. Peer slots removed copies in a shorter trace but retained waits. Next isolate the 60-byte greedy readback to 64-byte upload gap (137.5 ms) under matched host load. Local captures in %TEMP%/llama-event-graph-20261207/muse-dense/old.sqlite and muse-review/new.sqlite.
+
 ### Muse Glimmer 1.5 30B, full-context trial
 
 Target unsloth UD-Q4_K_XL and matching dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf on two NVLink RTX 3090s. CUDA_SCALE_LAUNCH_QUEUES=4x. Append to the target and draft arguments:

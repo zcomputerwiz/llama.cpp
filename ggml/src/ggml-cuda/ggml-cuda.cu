@@ -3594,19 +3594,6 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
-static size_t ggml_cuda_tensor_write_span(const ggml_tensor * t) {
-    const size_t nbytes = ggml_nbytes(t);
-    if (nbytes == 0 || ggml_is_contiguous(t)) {
-        return nbytes;
-    }
-    const int64_t blck = ggml_blck_size(t->type);
-    return ((size_t) (t->ne[0] - 1) / (size_t) blck) * t->nb[0]
-         + (size_t) (t->ne[1] - 1) * t->nb[1]
-         + (size_t) (t->ne[2] - 1) * t->nb[2]
-         + (size_t) (t->ne[3] - 1) * t->nb[3]
-         + ggml_type_size(t->type);
-}
-
 static bool ggml_cuda_eval_node(
         ggml_backend_cuda_context * cuda_ctx,
         ggml_cgraph               * cgraph,
@@ -3634,7 +3621,7 @@ static bool ggml_cuda_eval_node(
                 ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
         for (int k = i; k <= i + nodes_to_skip; ++k) {
-            cuda_ctx->mmq_few_src1_cache.invalidate_range(cgraph->nodes[k]->data, ggml_cuda_tensor_write_span(cgraph->nodes[k]));
+            cuda_ctx->mmq_few_src1_cache.invalidate_write(cgraph->nodes[k]);
         }
         i += nodes_to_skip;
         return false;
@@ -3657,7 +3644,7 @@ static bool ggml_cuda_eval_node(
 #endif  // NDEBUG
 
     bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
-    cuda_ctx->mmq_few_src1_cache.invalidate_range(node->data, ggml_cuda_tensor_write_span(node));
+    cuda_ctx->mmq_few_src1_cache.invalidate_write(node);
     if (ok && node->op == GGML_OP_ARGSORT) {
         ggml_cuda_expert_trace_node(*cuda_ctx, node);
     }
@@ -3827,12 +3814,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
 
 #ifdef USE_CUDA_GRAPH
-        if (!use_cuda_graph || cuda_graph_update_required) {
-        cuda_ctx->mmq_few_src1_cache.ensure_alloc(cuda_ctx->device);
-        cuda_ctx->mmq_few_src1_cache.reset_key();
-    }
-
-    if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
+        if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
 
             // drop the chunks left over from a longer graph

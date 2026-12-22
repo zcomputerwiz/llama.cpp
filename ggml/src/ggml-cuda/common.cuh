@@ -1649,8 +1649,13 @@ struct ggml_backend_cuda_context {
             src1_data = nullptr;
         }
 
-        void invalidate_range(const void * data, size_t nbytes) {
-            if (src1_data == nullptr || data == nullptr || nbytes == 0) {
+        void invalidate_write(const ggml_tensor * tensor) {
+            if (!src1_data) {
+                return;
+            }
+            const void * data = tensor->data;
+            const size_t nbytes = ggml_nbytes(tensor);
+            if (!data || nbytes == 0) {
                 return;
             }
             const uintptr_t a0 = reinterpret_cast<uintptr_t>(src1_data);
@@ -1662,12 +1667,25 @@ struct ggml_backend_cuda_context {
             }
         }
 
+        bool attempted = false;
+
         void ensure_alloc(int dev) {
-            if (dev_ptr != nullptr) {
+            if (attempted) {
+                return;
+            }
+            attempted = true;
+            const char * value = std::getenv("GGML_CUDA_MMQ_FEW_CACHE");
+            if (value && std::atoi(value) == 0) {
                 return;
             }
             ggml_cuda_set_device(dev);
-            CUDA_CHECK(cudaMalloc(&dev_ptr, CAPACITY));
+            const auto status = cudaMalloc(&dev_ptr, CAPACITY);
+            if (status == cudaErrorMemoryAllocation) {
+                (void) cudaGetLastError();
+                dev_ptr = nullptr;
+                return;
+            }
+            CUDA_CHECK(status);
         }
 
         void free_mem(int dev) {

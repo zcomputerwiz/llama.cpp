@@ -1634,22 +1634,8 @@ static void ggml_cuda_mul_mat_q_few_impl(ggml_backend_cuda_context & ctx, const 
         const size_t s12 = (size_t) (nb12 / nb10);
         const size_t s13 = (size_t) (nb13 / nb10);
 
-        static const bool cache_enabled = []() {
-            const char * env = std::getenv("GGML_CUDA_MMQ_FEW_CACHE");
-            return env == nullptr || std::atoi(env) != 0;
-        }();
         auto & cache = ctx.mmq_few_src1_cache;
-        bool use_cache = cache_enabled && ctx.curr_stream_no == 0 && q_bytes <= cache.CAPACITY;
-        if (use_cache && cache.dev_ptr == nullptr) {
-            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status == cudaStreamCaptureStatusNone) {
-                cache.ensure_alloc(ctx.device);
-            } else {
-                use_cache = false;
-            }
-        }
-
-        if (use_cache && cache.dev_ptr != nullptr) {
+        if (ctx.curr_stream_no == 0 && cache.dev_ptr && q_bytes <= cache.CAPACITY) {
             src1_q_ptr = cache.dev_ptr;
             const size_t src1_bytes = ggml_nbytes(src1);
             const bool hit = cache.src1_data == src1->data

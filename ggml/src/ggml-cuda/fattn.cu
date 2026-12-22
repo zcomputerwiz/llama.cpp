@@ -415,16 +415,12 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     if constexpr (DKQ == 128 && DV == 128 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
-        static const int width = getenv("GGML_CUDA_FA_GQA16") ? atoi(getenv("GGML_CUDA_FA_GQA16")) : 0;
+        static const bool enabled = !getenv("GGML_CUDA_FA_GQA16") || atoi(getenv("GGML_CUDA_FA_GQA16")) != 0;
         const auto * q = dst->src[0];
         const auto * k = dst->src[1];
-        if (width && cc == GGML_CUDA_CC_AMPERE_GA10X && ncols2 == 8 && q->ne[1] == 16 && q->ne[2] == 16 &&
+        if (enabled && cc == GGML_CUDA_CC_AMPERE_GA10X && ncols2 == 8 && q->ne[1] == 16 && q->ne[2] == 16 &&
                 k->ne[2] == 1 && k->ne[1] >= 32768 && !dst->src[5] && !ggml_flash_attn_ext_has_bias(dst)) {
-            if (width == 8) {
-                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 8, 16, type_K, type_V>(ctx, dst);
-            } else {
-                ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 16, type_K, type_V>(ctx, dst);
-            }
+            ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 16, type_K, type_V>(ctx, dst);
             return;
         }
     }

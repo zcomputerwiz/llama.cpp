@@ -3169,6 +3169,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_HC_POST_PACK"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--cuda-fa-gqa16"}, {"--no-cuda-fa-gqa16"},
+        "use a 4x16 dense attention tile for compatible 16-token batches on SM 8.6 (default: on)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_GQA16"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-mmq-few-cache"}, {"--no-cuda-mmq-few-cache"},
+        "reuse quantized activations across compatible small CUDA matrix products (default: on)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_MMQ_FEW_CACHE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--muse-causal-mask"}, {"--no-muse-causal-mask"},
         "expand Muse single-sequence dense attention masks from KV positions on the backend (experimental, default: off)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_CAUSAL_MASK"] = value ? "1" : "0"; }
@@ -3185,7 +3195,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_startup());
     add_opt(common_arg(
         {"--dflash-gpu-greedy"}, {"--no-dflash-gpu-greedy"},
-        "select greedy DFlash2 candidates on CUDA for a single sequence (experimental, default: off)",
+        "select greedy DFlash2 candidates on CUDA for a single sequence (default on for tensor-split DFlash2)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_GPU_GREEDY"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
