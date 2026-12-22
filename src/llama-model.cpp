@@ -2170,9 +2170,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     }
                 }
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
-                if (placed && buf) {
-                    ggml_backend_buffer_t parts[] = { buf, placed.release() };
-                    buf = ggml_backend_multi_buffer_alloc_buffer(parts, 2);
+                if (placed) {
+                    bufs.push_back(std::move(placed));
                 }
             }
             if (buf == nullptr) {
