@@ -1002,6 +1002,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
     vk_pipeline pipeline_topk_radix_f32;
     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
+    vk_pipeline pipeline_expert_cache_plan;
+    vk_pipeline pipeline_expert_cache_copy;
+    vk_pipeline pipeline_expert_cache_finish;
     vk_pipeline pipeline_sum_rows_f32;
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
@@ -1421,6 +1424,19 @@ struct ggml_backend_vk_context {
     std::vector<int> query_node_idx;
     int32_t num_queries {};
     int32_t query_idx {};
+
+    // Per-graph / per-node state for optional Qwen4 expert cache.
+    const void * expert_batch_state {};
+    const ggml_tensor * expert_batch_ids {};
+    const ggml_tensor * expert_batch_activation {};
+    const ggml_tensor * expert_override_src0_tensor {};
+    vk_buffer expert_override_src0_buf {};
+    size_t expert_override_src0_offset {};
+    size_t expert_override_src0_size {};
+    const ggml_tensor * expert_override_ids_tensor {};
+    vk_buffer expert_override_ids_buf {};
+    size_t expert_override_ids_offset {};
+    size_t expert_override_ids_size {};
 };
 
 struct ggml_backend_vk_buffer_context {

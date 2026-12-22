@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-vulkan-expert-cache.h"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -4286,6 +4287,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+    ggml_vk_create_pipeline2(device, device->pipeline_expert_cache_plan, "expert_cache_plan", expert_cache_plan_len, expert_cache_plan_data, "main", 2, 24, {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline2(device, device->pipeline_expert_cache_copy, "expert_cache_copy", expert_cache_copy_len, expert_cache_copy_data, "main", 4, 16, {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline2(device, device->pipeline_expert_cache_finish, "expert_cache_finish", expert_cache_finish_len, expert_cache_finish_data, "main", 2, 20, {256, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_short_f32, "sum_rows_short_f32", sum_rows_short_f32_len, sum_rows_short_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {256, 1, 1}, { 256 }, 1, true);
@@ -6789,6 +6793,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
 vk_subbuffer ggml_vk_tensor_subbuffer(
     const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, bool allow_misalign) {
 
+    if (ctx->expert_override_src0_tensor == tensor && ctx->expert_override_src0_buf) {
+        return vk_subbuffer{ctx->expert_override_src0_buf, ctx->expert_override_src0_offset, ctx->expert_override_src0_size};
+    }
+    if (ctx->expert_override_ids_tensor == tensor && ctx->expert_override_ids_buf) {
+        return vk_subbuffer{ctx->expert_override_ids_buf, ctx->expert_override_ids_offset, ctx->expert_override_ids_size};
+    }
+
     vk_buffer buffer = nullptr;
     size_t offset = 0;
     if (ctx->device->uma) {
@@ -8742,8 +8753,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const uint64_t nei0 = ids->ne[0];
     const uint64_t nei1 = ids->ne[1];
 
-    const uint32_t nbi0 = ids->nb[0];
-    const uint32_t nbi1 = ids->nb[1];
+    const bool ids_overridden = ctx->expert_override_ids_tensor == ids && ctx->expert_override_ids_buf;
+    const uint32_t nbi0 = ids_overridden ? uint32_t(sizeof(int32_t)) : uint32_t(ids->nb[0]);
+    const uint32_t nbi1 = ids_overridden ? uint32_t(nei0 * sizeof(int32_t)) : uint32_t(ids->nb[1]);
 
     const uint64_t ne20 = dst->ne[0];
     const uint64_t ne21 = dst->ne[1];
@@ -8752,8 +8764,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     const uint64_t n_as = ne02;
 
+    const bool src0_overridden = ctx->expert_override_src0_tensor == src0 && ctx->expert_override_src0_buf;
     ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
-    ggml_backend_vk_buffer_context * src0_buf_ctx = (ggml_backend_vk_buffer_context *)src0->buffer->context;
+    ggml_backend_vk_buffer_context * src0_buf_ctx = src0_overridden ? nullptr : (ggml_backend_vk_buffer_context *)src0->buffer->context;
     ggml_backend_vk_buffer_context * src1_buf_ctx = (ggml_backend_vk_buffer_context *)src1->buffer->context;
 
     vk_buffer d_Qx = nullptr;
@@ -8764,10 +8777,16 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     bool src0_uma = false;
     bool src1_uma = false;
 
-    if (ctx->device->uma) {
+    if (src0_overridden) {
+        d_Qx = ctx->expert_override_src0_buf;
+        qx_buf_offset = ctx->expert_override_src0_offset;
+        src0_uma = true;
+    } else if (ctx->device->uma) {
         ggml_vk_host_get(ctx->device, src0->data, d_Qx, qx_buf_offset);
-        ggml_vk_host_get(ctx->device, src1->data, d_Qy, qy_buf_offset);
         src0_uma = d_Qx != nullptr;
+    }
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, src1->data, d_Qy, qy_buf_offset);
         src1_uma = d_Qy != nullptr;
     }
 
@@ -8977,7 +8996,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                            (uint32_t)nei1,
                                            (uint32_t)(nbi0 / ggml_type_size(ids->type)),
                                            (uint32_t)(nbi1 / ggml_type_size(ids->type)),
-                                           (uint32_t)(get_misalign_bytes(ctx, ids) / ggml_type_size(ids->type)),
+                                           ids_overridden ? 0u : (uint32_t)(get_misalign_bytes(ctx, ids) / ggml_type_size(ids->type)),
                                            (uint32_t)n_as,
                                            0, 0, bn, (uint32_t)row_ids_offset,
                                            (uint32_t)ne01,
@@ -9100,7 +9119,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     const uint64_t nei0 = ids->ne[0];
     const uint64_t nei1 = ids->ne[1];
-    const uint32_t nbi1 = (uint32_t)(ids->nb[1] / sizeof(int));
+    const bool ids_overridden = ctx->expert_override_ids_tensor == ids && ctx->expert_override_ids_buf;
+    const uint32_t nbi1 = ids_overridden ? (uint32_t)nei0 : (uint32_t)(ids->nb[1] / sizeof(int));
 
     const uint64_t ne20 = dst->ne[0];
     const uint64_t ne21 = dst->ne[1];
@@ -9339,12 +9359,27 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
     ggml_tensor * src1 = dst->src[1];
     ggml_tensor * src2 = dst->src[2];
     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
+    int cached_slots = 0;
+    const bool cached = ggml_vk_expert_cache_prepare(ctx, subctx, src0, src2, src1, dst, cached_slots);
+    ggml_tensor cached_src0;
+    if (cached) {
+        cached_src0 = *src0;
+        cached_src0.ne[2] = cached_slots;
+        cached_src0.nb[3] = size_t(cached_slots) * cached_src0.nb[2];
+    }
     bool folded = false;
     if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
         folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[3]);
     } else {
-        ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst);
+        if (cached) {
+            ctx->expert_override_src0_tensor = &cached_src0;
+        }
+        ggml_vk_mul_mat_id_q_f16(ctx, subctx, cached ? &cached_src0 : src0, src1, src2, dst);
+    }
+
+    if (cached) {
+        ggml_vk_expert_cache_end_node(ctx);
     }
 
     if (dst->src[3] != nullptr && !folded) {
@@ -16491,6 +16526,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->prealloc_size_add_rms_partials_offset = 0;
     ctx->do_add_rms_partials = false;
     ctx->do_add_rms_partials_offset_calculation = false;
+    ggml_vk_expert_cache_begin_graph(ctx);
 
     int last_node = cgraph->n_nodes - 1;
 
@@ -18569,6 +18605,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
         return (void *) ggml_backend_vk_fusion_set_enabled;
+    }
+    if (strcmp(name, "ggml_backend_vk_place_experts") == 0) {
+        return (void *) ggml_vk_place_experts;
+    }
+    if (strcmp(name, "ggml_backend_vk_expert_cache_stats") == 0) {
+        return (void *) ggml_vk_expert_cache_stats;
     }
     return nullptr;
 }

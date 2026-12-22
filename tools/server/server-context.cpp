@@ -3031,7 +3031,7 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
-        if (slots.size() == 1 && std::getenv("GGML_CUDA_EXPERT_STATS")) {
+        if (slots.size() == 1 && (std::getenv("GGML_CUDA_EXPERT_STATS") || std::getenv("GGML_VK_EXPERT_STATS"))) {
 #ifdef LLAMA_SERVER_EXPERT_PREDICTOR
             if (forecast) {
                 SRV_INF("expert forecasts applied: %d, accepted route hash: %016" PRIx64 "\n", forecast->forecasts(), forecast->route_hash());
@@ -3039,6 +3039,11 @@ private:
 #endif
             if (auto reg = ggml_backend_reg_by_name("CUDA")) {
                 if (auto stats = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_expert_cache_stats")) {
+                    stats();
+                }
+            }
+            if (auto reg = ggml_backend_reg_by_name("Vulkan")) {
+                if (auto stats = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_expert_cache_stats")) {
                     stats();
                 }
             }

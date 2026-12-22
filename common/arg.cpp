@@ -3275,6 +3275,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_startup());
     add_opt(common_arg(
+        {"--vk-qwen4-expert-cache"}, "N",
+        "enable Qwen4 expert residency cache on Vulkan (0 = off, 32..252 slots per layer)",
+        [](common_params & params, int value) {
+            if (value != 0 && (value < 32 || value > 252)) {
+                throw std::invalid_argument("--vk-qwen4-expert-cache must be 0 or between 32 and 252");
+            }
+            params.startup_env["GGML_VK_QWEN4_EXPERT_CACHE"] = value == 0 ? "" : std::to_string(value);
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--vk-expert-layout"}, "COUNTS",
+        "40 comma-separated Vulkan Qwen4 expert cache slot counts (32..252 per layer, empty to reset to uniform)",
+        [](common_params & params, const std::string & value) {
+            if (!value.empty()) {
+                const auto parts = string_split<std::string>(value, ',');
+                bool valid = parts.size() == 40;
+                for (const auto & item : parts) {
+                    if (!valid || item.empty() || item[0] < '0' || item[0] > '9') {
+                        valid = false;
+                        break;
+                    }
+                    size_t pos = 0;
+                    const int slots = std::stoi(item, &pos);
+                    if (pos != item.size() || slots < 32 || slots > 252) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) {
+                    throw std::invalid_argument("--vk-expert-layout must be 40 comma-separated slot counts between 32 and 252");
+                }
+            }
+            params.startup_env["GGML_VK_EXPERT_LAYOUT"] = value;
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--vk-expert-stats"}, {"--no-vk-expert-stats"},
+        "log cumulative Vulkan expert cache statistics on final response in single-slot server",
+        [](common_params & params, bool value) {
+            params.startup_env["GGML_VK_EXPERT_STATS"] = value ? "1" : "";
+        }
+    ).set_startup());
+    add_opt(common_arg(
         {"--cuda-expert-reuse"}, {"--no-cuda-expert-reuse"},
         "reuse Qwen4 expert cache plans across matching gate/up and down projections",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_REUSE"] = value ? "1" : "0"; }

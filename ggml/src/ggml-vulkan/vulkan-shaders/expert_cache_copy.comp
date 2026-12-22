@@ -1,0 +1,101 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint EXPERTS = 256u;
+const uint MAX_SLOTS = 252u;
+const uint ROUTES = 64u;
+const uint MAX_LOAD = 256u - 32u;
+
+layout(push_constant) uniform parameter {
+    int mode;       // 0 = fill_routes, 1 = seed_slots, 2 = stage_plane
+    int slots;
+    uint bytes;
+    uint n_experts;
+} p;
+
+layout(binding = 0) buffer State {
+    int ids[ROUTES];
+    int slot_plus_one[EXPERTS];
+    int owner_plus_one[MAX_SLOTS];
+    float score[EXPERTS];
+    int load[MAX_LOAD];
+    int count;
+    uvec2 calls;
+    uvec2 misses;
+    uvec2 bytes;
+    uvec2 bulk_bytes;
+    uvec2 bulk_calls;
+} s;
+
+layout(binding = 1) readonly buffer HostPlane {
+    uvec4 src_host[];
+};
+
+layout(binding = 2) buffer DevicePlane {
+    uvec4 dev_slots[];
+};
+
+layout(binding = 3) writeonly buffer OutPlane {
+    uvec4 dst_out[];
+};
+
+void main() {
+    const uint vecs = p.bytes / 16u;
+    const uint tid = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+    if (p.mode == 0) {
+        const int count = s.count;
+        if (count <= 0) {
+            return;
+        }
+        for (int j = 0; j < count; ++j) {
+            const uint e = uint(s.load[j]);
+            const uint slot = uint(s.slot_plus_one[e] - 1);
+            const uint dst_base = slot * vecs;
+            const uint src_base = e * vecs;
+            for (uint t = tid; t < vecs; t += stride) {
+                dev_slots[dst_base + t] = src_host[src_base + t];
+            }
+        }
+    } else if (p.mode == 1) {
+        if (s.bulk_calls.x != 0u || s.bulk_calls.y != 0u) {
+            return;
+        }
+        const uint e = gl_WorkGroupID.y;
+        if (e >= p.n_experts) {
+            return;
+        }
+        if (gl_LocalInvocationID.x == 0u && gl_WorkGroupID.x == 0u) {
+            s.slot_plus_one[e] = (int(e) < p.slots) ? int(e + 1u) : 0;
+            if (int(e) < p.slots) {
+                s.owner_plus_one[e] = int(e + 1u);
+            }
+        }
+        if (int(e) < p.slots) {
+            const uint base = e * vecs;
+            for (uint t = tid; t < vecs; t += stride) {
+                dev_slots[base + t] = src_host[base + t];
+            }
+        }
+    } else if (p.mode == 2) {
+        const uint e = gl_WorkGroupID.y;
+        if (e >= p.n_experts) {
+            return;
+        }
+        const int slot = s.slot_plus_one[e] - 1;
+        const uint dst_base = e * vecs;
+        if (slot >= 0) {
+            const uint src_base = uint(slot) * vecs;
+            for (uint t = tid; t < vecs; t += stride) {
+                dst_out[dst_base + t] = dev_slots[src_base + t];
+            }
+        } else {
+            const uint src_base = e * vecs;
+            for (uint t = tid; t < vecs; t += stride) {
+                dst_out[dst_base + t] = src_host[src_base + t];
+            }
+        }
+    }
+}

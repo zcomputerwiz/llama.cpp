@@ -1,0 +1,66 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint EXPERTS = 256u;
+const uint MAX_SLOTS = 252u;
+const uint ROUTES = 64u;
+const uint MAX_LOAD = 256u - 32u;
+
+layout(push_constant) uniform parameter {
+    int stride;
+    int n;
+    uint bytes;
+    uint seed_bytes;
+    int slots;
+} p;
+
+layout(binding = 0) buffer State {
+    int ids[ROUTES];
+    int slot_plus_one[EXPERTS];
+    int owner_plus_one[MAX_SLOTS];
+    float score[EXPERTS];
+    int load[MAX_LOAD];
+    int count;
+    uvec2 calls;
+    uvec2 misses;
+    uvec2 bytes;
+    uvec2 bulk_bytes;
+    uvec2 bulk_calls;
+} s;
+
+layout(binding = 1) readonly buffer Ids {
+    int in_ids[];
+};
+
+shared int hits[EXPERTS];
+
+void add_u64(inout uvec2 v, uint add) {
+    uint lo = v.x + add;
+    v.y += (lo < v.x) ? 1u : 0u;
+    v.x = lo;
+}
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    hits[i] = 0;
+    barrier();
+
+    for (int j = int(i); j < p.n * 8; j += int(EXPERTS)) {
+        const int e = in_ids[(j / 8) * p.stride + (j % 8)];
+        if (e >= 0 && e < int(EXPERTS)) {
+            atomicAdd(hits[e], 1);
+        }
+    }
+    barrier();
+
+    s.score[i] = 0.5 * s.score[i] + float(hits[i]) * (64.0 / float(p.n));
+
+    if (i == 0u) {
+        if (s.bulk_calls.x == 0u && s.bulk_calls.y == 0u) {
+            add_u64(s.bulk_bytes, uint(p.slots) * p.seed_bytes);
+        }
+        add_u64(s.bulk_calls, 1u);
+        add_u64(s.bulk_bytes, uint(int(EXPERTS) - p.slots) * p.bytes);
+    }
+}

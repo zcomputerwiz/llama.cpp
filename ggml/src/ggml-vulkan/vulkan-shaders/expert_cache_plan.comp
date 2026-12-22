@@ -1,0 +1,127 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint EXPERTS = 256u;
+const uint MAX_SLOTS = 252u;
+const uint ROUTES = 64u;
+const uint MAX_LOAD = 256u - 32u;
+
+layout(push_constant) uniform parameter {
+    int stride;
+    int n;
+    uint bytes;
+    int slots;
+    int paired;
+    float decay;
+} p;
+
+layout(binding = 0) buffer State {
+    int ids[ROUTES];
+    int slot_plus_one[EXPERTS];
+    int owner_plus_one[MAX_SLOTS];
+    float score[EXPERTS];
+    int load[MAX_LOAD];
+    int count;
+    uvec2 calls;
+    uvec2 misses;
+    uvec2 bytes;
+    uvec2 bulk_bytes;
+    uvec2 bulk_calls;
+} s;
+
+layout(binding = 1) readonly buffer Ids {
+    int in_ids[];
+};
+
+shared int hits[EXPERTS];
+shared uint miss_prefix[EXPERTS];
+shared float priority[EXPERTS];
+shared int demand[ROUTES];
+
+void add_u64(inout uvec2 v, uint add) {
+    uint lo = v.x + add;
+    v.y += (lo < v.x) ? 1u : 0u;
+    v.x = lo;
+}
+
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    bool cached = false;
+
+    hits[i] = 0;
+    barrier();
+
+    if (int(i) < p.n) {
+        const int e = in_ids[(int(i) / 8) * p.stride + (int(i) % 8)];
+        demand[i] = (e >= 0 && e < int(EXPERTS)) ? e : -1;
+        if (demand[i] >= 0) {
+            cached = s.slot_plus_one[e] != 0;
+            atomicAdd(hits[e], 1);
+        }
+    }
+    barrier();
+
+    const int previous = s.slot_plus_one[i];
+    const uint is_miss = (hits[i] > 0 && previous == 0) ? 1u : 0u;
+    miss_prefix[i] = is_miss;
+    s.score[i] = p.decay * s.score[i] + float(hits[i]);
+    if (p.paired != 0) {
+        s.score[i] = p.decay * s.score[i] + float(hits[i]);
+    }
+    barrier();
+
+    // Deterministic inclusive scan over 256 threads without subgroup-size assumptions.
+    for (uint offset = 1u; offset < EXPERTS; offset <<= 1u) {
+        uint val = (i >= offset) ? miss_prefix[i - offset] : 0u;
+        barrier();
+        miss_prefix[i] += val;
+        barrier();
+    }
+
+    if (is_miss != 0u) {
+        s.load[miss_prefix[i] - 1u] = int(i);
+    }
+    if (i == EXPERTS - 1u) {
+        s.count = int(miss_prefix[i]);
+    }
+    barrier();
+
+    float prio = 1e10;
+    if (int(i) < p.slots) {
+        int e = s.owner_plus_one[i] - 1;
+        prio = (e < 0) ? -1.0 : ((hits[e] > 0) ? 1e10 : s.score[e]);
+    }
+    priority[i] = prio;
+    barrier();
+
+    if (s.count > 0 && int(i) < p.slots && priority[i] < 1e10) {
+        int pos = 0;
+        for (int j = 0; j < p.slots; ++j) {
+            if (priority[j] < priority[i] || (priority[j] == priority[i] && j < int(i))) {
+                ++pos;
+            }
+        }
+        if (pos < s.count) {
+            int e = s.load[pos];
+            int victim = s.owner_plus_one[i] - 1;
+            if (victim >= 0) {
+                s.slot_plus_one[victim] = 0;
+            }
+            s.owner_plus_one[i] = e + 1;
+            s.slot_plus_one[e] = int(i) + 1;
+        }
+    }
+    barrier();
+
+    if (int(i) < p.n) {
+        int slot = (demand[i] < 0) ? -1 : (s.slot_plus_one[demand[i]] - 1);
+        s.ids[i] = slot;
+    }
+
+    if (i == 0u) {
+        add_u64(s.calls, 1u);
+        add_u64(s.misses, uint(s.count));
+        add_u64(s.bytes, uint(s.count) * p.bytes);
+    }
+}

@@ -2160,7 +2160,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
                 }
             } else {
+                ggml_backend_buffer_ptr placed;
+                if (std::getenv("GGML_VK_QWEN4_EXPERT_CACHE") || std::getenv("GGML_CUDA_QWEN4_EXPERT_CACHE")) {
+                    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+                    using place_fn = ggml_backend_buffer_t (*)(ggml_context *, ggml_backend_buffer_type_t);
+                    auto place = reg ? reinterpret_cast<place_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_place_experts")) : nullptr;
+                    if (place) {
+                        placed.reset(place(ctx, buft));
+                    }
+                }
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                if (placed && buf) {
+                    ggml_backend_buffer_t parts[] = { buf, placed.release() };
+                    buf = ggml_backend_multi_buffer_alloc_buffer(parts, 2);
+                }
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));

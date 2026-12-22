@@ -1122,6 +1122,9 @@ void process_shaders() {
 
     string_to_spv("count_experts", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}}));
     string_to_spv("count_experts_subgroup", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"USE_SUBGROUPS", "1"}}));
+    string_to_spv("expert_cache_plan", "expert_cache_plan.comp", {});
+    string_to_spv("expert_cache_copy", "expert_cache_copy.comp", {});
+    string_to_spv("expert_cache_finish", "expert_cache_finish.comp", {});
 
     for (std::string dim_str : {"", "_3d"}) {
         for (bool bda : {false, true}) {
