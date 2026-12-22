@@ -2,6 +2,22 @@
 
 ## 0. Current State & Handoff Summary
 
+### Muse adaptive verification trial on dd6290d58
+
+Offline first-slot confidence (top score softmax within 16 candidates) predicted emitted length on 8547 held-out head-v2 decisions. Below 0.5 the mean was 1.99 tokens, above 0.99 it was 8.46. Keep the 15-proposal GPU drafter. In the isolated prototype, multiply the first four selected conditional probabilities in the existing greedy CUDA kernel. If the product is below 0.20, verify 8 rows including the anchor, otherwise 16. The same 60-byte transfer marks unused proposals. No new host wait.
+
+116428 input / 2048 output, 1M allocation, FP16 KV, single sequence. Free generation changed continuation across verifier widths. Matched replay sampled normally then substituted the reference IDs for acceptance. All 15 locked runs reproduced the complete reference token hash. Only runs starting 093226 or later with cache in the name actually enabled the cache at request time. The prior no-op sampler input callback prevented eligibility. The trial exempted only the empty callback and reused the Meta scheduler cache with a three-slot limit. For the same 8/16 policy and token stream, scheduler reallocations including prefill fell from 376 to 133 (fixed 16 cached 126).
+
+| Cached width | Locked tokens/s | Free tokens/s |
+| --- | ---: | ---: |
+| 16 | 66.73 (3 runs) | 66.84 |
+| 8 | 67.88 (1 run) | 77.27 |
+| 8 or 16 | 68.08 (3 runs) | 77.76 |
+
+CPU 99.8-100 percent during cached decode. Adaptive saved about 2 percent vs 16 on this replay, with no compelling lead over fixed 8. A three-width policy scored 67.76 once. Free runs matched the uncached tokens for each respective policy, retrieved all three codes and had no repeated 32-token sequence. No general quality or speed conclusion. At lower CPU load without graph caching, fixed 4/8/16 and adaptive 8/16 replay measured 93.73/92.92/90.08/80.59 tokens/s, respectively, with higher CPU load on adaptive. Avoid dynamic shapes without caching.
+
+Local evidence D:/DeepThought/llama-p2p/muse-adaptive. runs and controlled both contain free generations (controlled used the wrong binary). locked is reference replay, cached-natural is normal sampling. trial.patch and cache2.patch are research prototypes only. Never deploy replay.patch. No production changes. Next compare fixed eight and cached adaptive on distinct reference streams under low CPU load and at actual 1M depth. Validate cache ownership across requests and bound VRAM before shipping.
+
 ### Muse DFlash2 first-token head plan
 
 Replay on the 116428-token coding prompt, 2048 output tokens, greedy, 15 proposals. Q4_K_M first-slot top 1/2/4/16 covered 436/530/590/630 of 650 rounds. BF16 covered 446/533/602/656 of 680. These are coverage ceilings on different generation paths. After correcting in-set misses offline, the next conditional row chose the reference second token 82/194 and 81/210 times. Fixed suffix boosts and best-continuation lookahead did not consistently win. Preserve the original scorer as the control.
