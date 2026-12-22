@@ -4412,7 +4412,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
-        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 6, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
 
     {
@@ -12251,6 +12251,7 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2];
     const ggml_tensor * m = dst->src[3];
+    const ggml_tensor * indices = dst->src[4];
 
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
@@ -12288,10 +12289,17 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         w_nb1, w_nb3,
         m_nb1, m_nb3,
         d_nb1, d_nb3,
+        indices ? 1u : 0u,
     };
 
+    vk_subbuffer d_k = ggml_vk_tensor_subbuffer(ctx, k);
+    if (indices && k->view_src) {
+        // the indices can select any row of the storage behind the view
+        d_k.size = ggml_nbytes(k->view_src) - k->view_offs;
+    }
+
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
+        {ggml_vk_tensor_subbuffer(ctx, q), d_k, ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst), ggml_vk_tensor_subbuffer(ctx, indices ? indices : w)},
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 
@@ -18258,6 +18266,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 const ggml_tensor * k = op->src[1];
                 const ggml_tensor * w = op->src[2];
                 const ggml_tensor * m = op->src[3];
+                const ggml_tensor * indices = op->src[4];
 
                 // the q/w/m types and the shape relationships between q, k, w, m and dst
                 // are already asserted in ggml_lightning_indexer()
@@ -18267,6 +18276,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 
                 // the shader block size is hardcoded to head size 128
                 if (q->ne[0] != 128) {
+                    return false;
+                }
+
+                if (indices && (indices->type != GGML_TYPE_I32 || !ggml_is_contiguous(indices) || ggml_nelements(indices) != k->ne[2] ||
+                        (vk_tensor_offset(indices) + indices->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0)) {
                     return false;
                 }
 

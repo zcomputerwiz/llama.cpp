@@ -799,6 +799,7 @@ struct vk_op_lightning_indexer_push_constants {
     uint32_t m_nb3;
     uint32_t d_nb1;
     uint32_t d_nb3;
+    uint32_t indirect;
 };
 
 static_assert(sizeof(vk_op_lightning_indexer_push_constants) <= 128);

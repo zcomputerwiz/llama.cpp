@@ -11766,9 +11766,14 @@ struct test_lightning_indexer : public test_case {
         ggml_set_param(q);
         ggml_set_name(q, "q");
 
-        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, kv, ns);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_K, hsk, 1, indirect ? 2*kv : kv, ns);
         ggml_set_param(k);
         ggml_set_name(k, "k");
+        if (indirect) {
+            // the indices reach past the view, into the rest of the storage
+            k = ggml_view_4d(ctx, k, hsk, 1, kv, ns, k->nb[1], k->nb[2], k->nb[3], 0);
+            ggml_set_name(k, "k_view");
+        }
 
         ggml_tensor * w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, nh, nb, 1, ns);
         ggml_set_param(w);
@@ -11794,7 +11799,7 @@ struct test_lightning_indexer : public test_case {
             if (strcmp(t->name, "indices") == 0) {
                 std::vector<int32_t> indices(kv);
                 for (int64_t i = 0; i < kv; ++i) {
-                    indices[i] = (int32_t) ((i * 17) % kv);
+                    indices[i] = (int32_t) ((i * 17) % kv * 2 + 1);
                 }
                 ggml_backend_tensor_set(t, indices.data(), 0, indices.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "m") == 0) {

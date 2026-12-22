@@ -33,6 +33,7 @@ layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
 layout(binding = 2) readonly buffer WBuf { float weights[]; };
 layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
 layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+layout(binding = 5) readonly buffer IBuf { int k_rows[]; }; // only read if indirect
 
 layout(push_constant) uniform PushConstants {
     uint n_kv;
@@ -50,6 +51,7 @@ layout(push_constant) uniform PushConstants {
     uint m_nb3;
     uint d_nb1;
     uint d_nb3;
+    uint indirect;
 };
 
 // the row padding keeps the keys of consecutive invocations in distinct banks
@@ -78,7 +80,8 @@ void main() {
 
         vec4 v = vec4(0.0);
         if (ik0 + r < n_kv) {
-            const uint k_offset = (ik0 + r) * k_nb2 + s * k_nb3;
+            const uint row = indirect != 0 ? uint(k_rows[ik0 + r]) : ik0 + r;
+            const uint k_offset = row * k_nb2 + s * k_nb3;
             const uint e = k_offset / k_elem_bytes + c4 * 4;
 
             if (FaTypeK == GGML_TYPE_F16) {
