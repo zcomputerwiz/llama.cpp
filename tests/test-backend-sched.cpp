@@ -2006,6 +2006,8 @@ int main(int argc, char ** argv) {
             set_peer_slots(true);
             case_begin("test_meta_allreduce_peer_slots_replay");
             case_end(test_meta_allreduce_replay(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), 3, meta_post::none, 128, 128));
+            case_begin("test_meta_allreduce_peer_slots_replay_208k");
+            case_end(test_meta_allreduce_replay(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), 3, meta_post::none, 256, 416));
             set_peer_slots(false);
         }
         case_begin("test_meta_allreduce_shape_switch");

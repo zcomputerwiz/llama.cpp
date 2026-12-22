@@ -95,14 +95,14 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
+            // keep each Q/K norm immediately before its RoPE so CUDA can fuse rms_norm+rope
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
-            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
             cb(Qcur, "Qcur_normed", il);
-            cb(Kcur, "Kcur_normed", il);
-
             Qcur = build_rope(Qcur, inp_pos, il);
             cb(Qcur, "Qcur_rope", il);
 
+            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
+            cb(Kcur, "Kcur_normed", il);
             Kcur = build_rope(Kcur, inp_pos, il);
             cb(Kcur, "Kcur_rope", il);
 

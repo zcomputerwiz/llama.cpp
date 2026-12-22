@@ -553,12 +553,13 @@ llama_context::llama_context(
     // init the memory module
     if (!hparams.vocab_only) {
         llama_memory_params params_mem = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
-            /*.swa_full  =*/ params.swa_full,
-            /*.ctx_type  =*/ cparams.ctx_type,
-            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
-            /*.no_alloc  =*/ model.no_alloc(),
+            /*.type_k     =*/ params.type_k,
+            /*.type_v     =*/ params.type_v,
+            /*.swa_full   =*/ params.swa_full,
+            /*.kv_swa_f16 =*/ params.kv_swa_f16,
+            /*.ctx_type   =*/ cparams.ctx_type,
+            /*.mem_other  =*/ llama_get_memory(cparams.ctx_other),
+            /*.no_alloc   =*/ model.no_alloc(),
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -5039,6 +5040,7 @@ llama_context_params llama_context_default_params() {
         /*.no_perf                     =*/ true,
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
+        /*.kv_swa_f16                  =*/ false,
         /*.kv_unified                  =*/ false,
         /*.meta_mtp_cache              =*/ getenv("LLAMA_TEST_META_MTP_CACHE") != nullptr,
         /*.batch_candidates            =*/ true,

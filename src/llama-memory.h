@@ -23,6 +23,9 @@ struct llama_memory_params {
     // use full-size SWA cache
     bool swa_full;
 
+    // keep SWA KV cache in F16 when base KV is quantized
+    bool kv_swa_f16;
+
     llama_context_type ctx_type;
 
     llama_memory_t mem_other;

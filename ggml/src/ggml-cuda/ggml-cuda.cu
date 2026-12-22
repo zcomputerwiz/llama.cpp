@@ -1159,6 +1159,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    mmq_few_src1_cache.free_mem(device);
     if (h2d_stage_buf != nullptr) {
         ggml_cuda_set_device(device);
         for (int i = 0; i < H2D_STAGE_NCHUNKS; ++i) {
@@ -3593,6 +3594,19 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+static size_t ggml_cuda_tensor_write_span(const ggml_tensor * t) {
+    const size_t nbytes = ggml_nbytes(t);
+    if (nbytes == 0 || ggml_is_contiguous(t)) {
+        return nbytes;
+    }
+    const int64_t blck = ggml_blck_size(t->type);
+    return ((size_t) (t->ne[0] - 1) / (size_t) blck) * t->nb[0]
+         + (size_t) (t->ne[1] - 1) * t->nb[1]
+         + (size_t) (t->ne[2] - 1) * t->nb[2]
+         + (size_t) (t->ne[3] - 1) * t->nb[3]
+         + ggml_type_size(t->type);
+}
+
 static bool ggml_cuda_eval_node(
         ggml_backend_cuda_context * cuda_ctx,
         ggml_cgraph               * cgraph,
@@ -3619,6 +3633,9 @@ static bool ggml_cuda_eval_node(
                 nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                 ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+        for (int k = i; k <= i + nodes_to_skip; ++k) {
+            cuda_ctx->mmq_few_src1_cache.invalidate_range(cgraph->nodes[k]->data, ggml_cuda_tensor_write_span(cgraph->nodes[k]));
+        }
         i += nodes_to_skip;
         return false;
     }
@@ -3640,6 +3657,7 @@ static bool ggml_cuda_eval_node(
 #endif  // NDEBUG
 
     bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+    cuda_ctx->mmq_few_src1_cache.invalidate_range(node->data, ggml_cuda_tensor_write_span(node));
     if (ok && node->op == GGML_OP_ARGSORT) {
         ggml_cuda_expert_trace_node(*cuda_ctx, node);
     }
@@ -3762,6 +3780,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
+                    cuda_ctx->mmq_few_src1_cache.reset_key();
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -3808,7 +3827,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
 
 #ifdef USE_CUDA_GRAPH
-        if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
+        if (!use_cuda_graph || cuda_graph_update_required) {
+        cuda_ctx->mmq_few_src1_cache.ensure_alloc(cuda_ctx->device);
+        cuda_ctx->mmq_few_src1_cache.reset_key();
+    }
+
+    if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
 
             // drop the chunks left over from a longer graph
@@ -3906,6 +3930,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    if (!use_cuda_graph || cuda_graph_update_required) {
+        cuda_ctx->mmq_few_src1_cache.ensure_alloc(cuda_ctx->device);
+        cuda_ctx->mmq_few_src1_cache.reset_key();
+    }
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -3935,6 +3964,7 @@ static bool ggml_cuda_meta_graph_enabled() {
 }
 
 static void ggml_cuda_eval_subgraph_nodes(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int first = 0) {
+    cuda_ctx->mmq_few_src1_cache.reset_key();
     ggml_cuda_expert_batch expert_batch;
     const bool integrated = ggml_cuda_info().devices[cuda_ctx->device].integrated;
     for (int i = first; i < cgraph->n_nodes; ++i) {
@@ -4592,6 +4622,10 @@ static bool ggml_backend_cuda_comm_graph_compute(
         auto * pipeline = comm_ctx->ar_pipeline;
         const cudaStream_t streams[2] = {cuda_ctxs[0]->stream(), cuda_ctxs[1]->stream()};
         const int root_device = cuda_ctxs[0]->device;
+        for (int j = 0; j < 2; ++j) {
+            cuda_ctxs[j]->mmq_few_src1_cache.ensure_alloc(cuda_ctxs[j]->device);
+            cuda_ctxs[j]->mmq_few_src1_cache.reset_key();
+        }
         const int64_t started = prep_stats ? ggml_time_us() : 0;
         ggml_cuda_set_device(root_device);
         cudaGraph_t graph = nullptr;
@@ -4617,6 +4651,7 @@ static bool ggml_backend_cuda_comm_graph_compute(
                     const int first = i > 0 ? fused_at(i - 1) : 0;
                     if (fork_shared) {
                         auto * next = i + 1 < n_subgraphs && !fused ? subgraphs[j*n_subgraphs + i + 1] : nullptr;
+                        cuda_ctxs[j]->mmq_few_src1_cache.reset_key();
                         branches[j].eval(*cuda_ctxs[j], cg, first, next);
                     } else {
                         ggml_cuda_eval_subgraph_nodes(cuda_ctxs[j], cg, first);
@@ -4793,6 +4828,8 @@ static bool ggml_backend_cuda_comm_graph_compute(
         std::array<int64_t, 2> capture_us{};
         const auto record_rank = [&](int j) {
             ggml_cuda_set_device(cuda_ctxs[j]->device);
+            cuda_ctxs[j]->mmq_few_src1_cache.ensure_alloc(cuda_ctxs[j]->device);
+            cuda_ctxs[j]->mmq_few_src1_cache.reset_key();
             const int64_t start = prep_stats ? ggml_time_us() : 0;
             {
                 std::lock_guard<std::mutex> lock(ggml_cuda_lock);

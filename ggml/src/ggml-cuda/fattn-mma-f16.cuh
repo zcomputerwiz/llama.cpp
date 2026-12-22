@@ -70,6 +70,7 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 16, 128, 2,  64,  64,  64,  64, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 32, 128, 2,  64,  64,  64,  64, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128, 64, 128, 2,  64,  64,  64,  64, 2, true);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(128, 128,128, 256, 1,  32,  64,  64,  64, 2, true);
 
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128,  8,  64, 4,  64,  96,  64,  64, 2, true);
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(192, 128, 16,  64, 4,  32,  96,  64,  64, 2, true);
@@ -546,7 +547,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
     // FIXME this is causing performance regressions on AMD/V100.
 #ifdef TURING_MMA_AVAILABLE
-    constexpr bool KV_indirection = true;
+    constexpr bool KV_indirection = !(DKQ == 128 && ncols2 == 16);
 #else
     constexpr bool KV_indirection = use_sparse;
 #endif // TURING_MMA_AVAILABLE
@@ -1210,7 +1211,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     // FIXME this is causing performance regressions on AMD/V100.
 #ifdef TURING_MMA_AVAILABLE
-    constexpr bool KV_indirection = true;
+    constexpr bool KV_indirection = !(DKQ == 128 && ncols2 == 16);
 #else
     constexpr bool KV_indirection = use_sparse;
 #endif // TURING_MMA_AVAILABLE

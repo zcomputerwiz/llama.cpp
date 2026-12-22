@@ -470,6 +470,8 @@ static constexpr size_t GGML_CUDA_AR_MAX_BYTES = 1024 * 1024; // 1 MB
 // dev_tmp allocation size.
 static constexpr size_t GGML_CUDA_AR_COPY_MAX_BYTES = 32 * 1024 * 1024; // 32 MB
 static constexpr size_t GGML_CUDA_AR_GRAPH_SCRATCH_BYTES = 4 * 1024 * 1024;
+// One BF16 Muse verifier block per slot. Smaller Qwen blocks use the same stride.
+static constexpr size_t GGML_CUDA_AR_SLOT_BYTES = 6656 * 16 * sizeof(nv_bfloat16);
 
 // AR wire size at which the copy-engine path takes over from the chunked-
 // kernel path.  Override via GGML_CUDA_AR_COPY_THRESHOLD.
@@ -1544,7 +1546,7 @@ bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * p) {
             return false;
         }
         if (p->graph_peer_slots &&
-                (cudaMalloc(reinterpret_cast<void **>(&p->graph_outbound[j]), 2*32768) != cudaSuccess ||
+                (cudaMalloc(reinterpret_cast<void **>(&p->graph_outbound[j]), 2*GGML_CUDA_AR_SLOT_BYTES) != cudaSuccess ||
                  cudaEventCreateWithFlags(&p->graph_outbound_consumed[j][0], cudaEventDisableTiming) != cudaSuccess ||
                  cudaEventCreateWithFlags(&p->graph_outbound_consumed[j][1], cudaEventDisableTiming) != cudaSuccess)) {
             (void) cudaGetLastError();
@@ -1587,11 +1589,11 @@ cudaError_t ggml_cuda_ar_graph_reduce(
     const size_t wire_bytes = ne*ggml_type_size(use_bf16 ? GGML_TYPE_BF16 : type);
     GGML_ASSERT(wire_bytes <= GGML_CUDA_AR_GRAPH_SCRATCH_BYTES);
     GGML_ASSERT(!p->graph_pingpong || wire_bytes <= GGML_CUDA_AR_GRAPH_SCRATCH_BYTES/2);
-    const bool slotted_peer = p->graph_peer_slots && use_bf16 && wire_bytes == 32768;
+    const bool slotted_peer = p->graph_peer_slots && use_bf16 && (wire_bytes == 32768 || wire_bytes == GGML_CUDA_AR_SLOT_BYTES);
     static const bool log_paths = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
     static std::atomic<bool> logged_peer_slots{false};
     if (slotted_peer && log_paths && !logged_peer_slots.exchange(true)) {
-        GGML_LOG_WARN("optimization path: 32 KiB AllReduce peer slots captured\n");
+        GGML_LOG_WARN("optimization path: %zu KiB AllReduce peer slots captured\n", wire_bytes/1024);
     }
     const bool peer_read = slotted_peer || (use_bf16 && wire_bytes <= p->graph_peer_read_bytes);
     const bool protect_outbound = use_bf16 && p->graph_peer_read_bytes > 0;
@@ -1615,7 +1617,7 @@ cudaError_t ggml_cuda_ar_graph_reduce(
         }
         if (use_bf16) {
             auto * wire = reinterpret_cast<nv_bfloat16 *>(slotted_peer ?
-                p->graph_outbound[j] + (index % 2)*32768 : p->graph_scratch[j] + GGML_CUDA_AR_GRAPH_SCRATCH_BYTES);
+                p->graph_outbound[j] + (index % 2)*GGML_CUDA_AR_SLOT_BYTES : p->graph_scratch[j] + GGML_CUDA_AR_GRAPH_SCRATCH_BYTES);
             ggml_get_to_bf16_cuda(GGML_TYPE_F32)(src, wire, ne, streams[j]);
             CUDA_CHECK(cudaGetLastError());
             src = wire;
@@ -1639,7 +1641,7 @@ cudaError_t ggml_cuda_ar_graph_reduce(
         // Any local outgoing copy precedes the in-place reduction on the same stream.
         CUDA_CHECK(cudaStreamWaitEvent(streams[j], p->graph_edge[1 - j], 0));
         void * dst = tensors[j]->data;
-        const void * peer = slotted_peer ? p->graph_outbound[1 - j] + (index % 2)*32768 :
+        const void * peer = slotted_peer ? p->graph_outbound[1 - j] + (index % 2)*GGML_CUDA_AR_SLOT_BYTES :
             peer_read ? p->graph_scratch[1 - j] + GGML_CUDA_AR_GRAPH_SCRATCH_BYTES : p->graph_scratch[j] + receive_offset;
         if (posts[j]) {
             GGML_ASSERT(type == GGML_TYPE_F32);

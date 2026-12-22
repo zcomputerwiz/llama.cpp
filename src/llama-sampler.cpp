@@ -821,7 +821,7 @@ static void llama_sampler_chain_shard_input(llama_sampler_chain * chain, ggml_co
 }
 
 ggml_tensor * llama_sampler_chain_gather_batch(llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * logits) {
-    if (smpl->iface->backend_apply != llama_sampler_chain_backend_apply || logits->ne[1] <= 1 || logits->ne[1] > 8) {
+    if (smpl->iface->backend_apply != llama_sampler_chain_backend_apply || logits->ne[1] <= 1 || logits->ne[1] > 16) {
         return nullptr;
     }
     auto * chain = (llama_sampler_chain *) smpl->ctx;

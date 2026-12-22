@@ -605,6 +605,7 @@ struct common_params {
     bool show_timings      = true;  // show timing information on CLI
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
+    bool kv_swa_f16        = false; // keep SWA KV cache in F16 even when base KV is quantized
     bool kv_unified        = false; // enable unified KV cache
     std::map<std::string, std::string> startup_env;
     std::optional<bool> tensor_dflash_defaults;

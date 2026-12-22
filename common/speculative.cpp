@@ -1990,6 +1990,34 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
     }
 
     bool logged_gpu_greedy = false;
+    uint64_t n_device_updates_early = 0;
+
+    ~common_speculative_impl_draft_dflash2() override {
+        if (n_device_updates_early > 0) {
+            LOG_INF("%s: DFlash2 queued %llu early device state updates\n", __func__, (unsigned long long) n_device_updates_early);
+        }
+    }
+
+    std::optional<bool> queue_device_state(const common_batch & batch_in) {
+        if (n_seq != 1 || !use_dev_features || !batch_in.has_token() || batch_in.has_embd() ||
+                batch_in.size() > 16 || batch_in.size() > (int32_t) llama_n_ubatch(params.ctx_dft)) {
+            return std::nullopt;
+        }
+        for (const auto & token : batch_in.tokens) {
+            if (token.seq_id != 0 || !token.seq_ids_extra.empty() || !token.output || token.id == LLAMA_TOKEN_NULL) {
+                return std::nullopt;
+            }
+        }
+
+        if (n_device_updates_early++ == 0) {
+            LOG_INF("%s: DFlash2 early device state update active\n", __func__);
+        }
+        return common_speculative_impl_draft_dflash2::process(batch_in);
+    }
+
+    virtual bool finish_device_state(const common_batch & /*batch_in*/) {
+        return true;
+    }
 
     void walk_lattice(
             llama_seq_id seq_id,
@@ -3165,7 +3193,6 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     bool     mask_consecutive = false;
     bool     t1_hidden_dev    = false;
     uint32_t tail_slots       = 0;
-    uint64_t n_device_updates_early = 0;
 
     std::vector<float> block_state;
 
@@ -3210,9 +3237,6 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     }
 
     ~common_speculative_impl_draft_dmtp() override {
-        if (n_device_updates_early > 0) {
-            LOG_INF("%s: DMTP queued %llu early device state updates\n", __func__, (unsigned long long) n_device_updates_early);
-        }
         llama_set_dflash_max_tail(this->params.ctx_dft, 0);
         if (t1_hidden_dev) {
             llama_set_ctx_state_src(this->params.ctx_dft, nullptr);
@@ -3231,21 +3255,9 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         return common_speculative_impl_draft_dflash2::process(batch_in);
     }
 
-    std::optional<bool> queue_device_state(const common_batch & batch_in) {
-        if (n_seq != 1 || !use_dev_features || !batch_in.has_token() || batch_in.has_embd() ||
-                batch_in.size() > 16 || batch_in.size() > (int32_t) llama_n_ubatch(params.ctx_dft)) {
-            return std::nullopt;
-        }
-        for (const auto & token : batch_in.tokens) {
-            if (token.seq_id != 0 || !token.seq_ids_extra.empty() || !token.output || token.id == LLAMA_TOKEN_NULL) {
-                return std::nullopt;
-            }
-        }
-
-        if (n_device_updates_early++ == 0) {
-            LOG_INF("%s: DMTP early device state update active\n", __func__);
-        }
-        return common_speculative_impl_draft_dflash2::process(batch_in);
+    bool finish_device_state(const common_batch & batch_in) override {
+        // The MTP update can read the pending verifier row back to the host.
+        return mtp->process(batch_in);
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
@@ -4529,22 +4541,21 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
-static common_speculative_impl_draft_dmtp * common_speculative_single_dmtp(common_speculative * spec) {
+static common_speculative_impl_draft_dflash2 * common_speculative_single_dflash2(common_speculative * spec) {
     return spec && spec->impls.size() == 1
-        ? dynamic_cast<common_speculative_impl_draft_dmtp *>(spec->impls.front().get())
+        ? dynamic_cast<common_speculative_impl_draft_dflash2 *>(spec->impls.front().get())
         : nullptr;
 }
 
 std::optional<bool> common_speculative_queue_device_state(common_speculative * spec, const common_batch & batch) {
-    auto * dmtp = common_speculative_single_dmtp(spec);
-    return dmtp ? dmtp->queue_device_state(batch) : std::nullopt;
+    auto * dflash2 = common_speculative_single_dflash2(spec);
+    return dflash2 ? dflash2->queue_device_state(batch) : std::nullopt;
 }
 
 bool common_speculative_finish_device_state(common_speculative * spec, const common_batch & batch) {
-    auto * dmtp = common_speculative_single_dmtp(spec);
-    GGML_ASSERT(dmtp);
-    // The MTP update can read the pending verifier row back to the host.
-    return dmtp->mtp->process(batch);
+    auto * dflash2 = common_speculative_single_dflash2(spec);
+    GGML_ASSERT(dflash2);
+    return dflash2->finish_device_state(batch);
 }
 
 void common_speculative_draft(common_speculative * spec) {

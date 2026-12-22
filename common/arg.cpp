@@ -950,6 +950,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
         };
         set_default("LLAMA_DFLASH_STATE_PREFIX", "1");
+        set_default("LLAMA_DFLASH_GPU_GREEDY", "1");
         set_default("LLAMA_DMTP_DEVICE_STATE_EARLY", "1");
         set_default("GGML_CUDA_P2P", "1");
         set_default("CUDA_SCALE_LAUNCH_QUEUES", "4x");
@@ -1744,6 +1745,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.swa_full = true;
         }
     ).set_env("LLAMA_ARG_SWA_FULL"));
+    add_opt(common_arg(
+        {"--kv-swa-f16"},
+        {"--no-kv-swa-f16"},
+        string_format("keep SWA KV cache in F16 even when base KV cache is quantized (default: %s)", params.kv_swa_f16 ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.kv_swa_f16 = value;
+        }
+    ).set_env("LLAMA_ARG_KV_SWA_F16"));
     add_opt(common_arg(
         {"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"}, "N",
         string_format("max number of context checkpoints to create per slot (default: %d)"
@@ -3380,7 +3389,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cuda-ar-peer-slots"},
         {"--no-cuda-ar-peer-slots"},
-        "use alternating outbound buffers for 32 KiB CUDA peer reductions",
+        "use alternating outbound buffers for 32 and 208 KiB CUDA peer reductions",
         [](common_params & params, bool value) {
             params.cuda_ar_peer_slots = value;
         }

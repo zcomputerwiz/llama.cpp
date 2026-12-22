@@ -1624,6 +1624,61 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // Cache the quantized src1 activations on stream 0 so sibling GEMMs on the same layer reuse Q8_1 inputs.
+    struct mmq_few_src1_cache_state {
+        static constexpr size_t CAPACITY = 2 * 1024 * 1024;
+
+        int4 *       dev_ptr     = nullptr;
+        const void * src1_data   = nullptr;
+        size_t       src1_bytes  = 0;
+        ggml_type    src1_type   = GGML_TYPE_COUNT;
+        int          ds_layout   = -1;
+        bool         nvfp4_order = false;
+        int64_t      ne10        = 0;
+        int64_t      ne11        = 0;
+        int64_t      ne12        = 0;
+        int64_t      ne13        = 0;
+        size_t       s11         = 0;
+        size_t       s12         = 0;
+        size_t       s13         = 0;
+        int          nunits      = 0;
+        int          ncg         = 0;
+
+        void reset_key() {
+            src1_data = nullptr;
+        }
+
+        void invalidate_range(const void * data, size_t nbytes) {
+            if (src1_data == nullptr || data == nullptr || nbytes == 0) {
+                return;
+            }
+            const uintptr_t a0 = reinterpret_cast<uintptr_t>(src1_data);
+            const uintptr_t a1 = a0 + src1_bytes;
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(data);
+            const uintptr_t b1 = b0 + nbytes;
+            if (a0 < b1 && b0 < a1) {
+                src1_data = nullptr;
+            }
+        }
+
+        void ensure_alloc(int dev) {
+            if (dev_ptr != nullptr) {
+                return;
+            }
+            ggml_cuda_set_device(dev);
+            CUDA_CHECK(cudaMalloc(&dev_ptr, CAPACITY));
+        }
+
+        void free_mem(int dev) {
+            if (dev_ptr != nullptr) {
+                ggml_cuda_set_device(dev);
+                CUDA_CHECK(cudaFree(dev_ptr));
+                dev_ptr = nullptr;
+            }
+            reset_key();
+        }
+    } mmq_few_src1_cache;
 };
 
 struct ggml_cuda_mm_fusion_args_host {
