@@ -15,7 +15,7 @@ namespace {
 
 constexpr int kLayers = 40;
 constexpr int kExperts = 256;
-constexpr int kMinSlots = 32;
+constexpr int kMinSlots = 64; // a small batch can route to 64 distinct experts
 constexpr int kMaxSlots = 252;
 constexpr int kRoutes = 64;
 constexpr int kMaxLoad = kExperts - 32;
@@ -36,12 +36,15 @@ struct vk_route_state {
     float score[kExperts];
     int32_t load[kMaxLoad];
     int32_t count;
+    int32_t pad; // uvec2 is 8-byte aligned in std430
     vk_u64_pair calls;
     vk_u64_pair misses;
     vk_u64_pair bytes;
     vk_u64_pair bulk_bytes;
     vk_u64_pair bulk_calls;
 };
+
+static_assert(offsetof(vk_route_state, calls) == 4216 && sizeof(vk_route_state) == 4256, "must match std430 layout");
 
 static constexpr size_t kIdsOffset = 0;
 
@@ -89,7 +92,8 @@ struct vk_expert_location {
     int projection;
 };
 
-struct vk_expert_store {
+struct vk_expert_store : ggml_backend_vk_buffer_context {
+    vk_expert_store(vk_device dev, std::string name) : ggml_backend_vk_buffer_context(dev, vk_buffer(), name) {}
     vk_device device;
     bool reuse = true;
     bool history = false;
@@ -301,7 +305,7 @@ ggml_backend_buffer_t ggml_vk_place_experts(ggml_context * ctx, ggml_backend_buf
         layout = nullptr;
     }
 
-    std::unique_ptr<vk_expert_store> store(new vk_expert_store);
+    std::unique_ptr<vk_expert_store> store(new vk_expert_store(device, "expert_cache"));
     store->device = device;
     const char * reuse_env = getenv("GGML_CUDA_EXPERT_REUSE");
     store->reuse = !reuse_env || atoi(reuse_env) != 0;
