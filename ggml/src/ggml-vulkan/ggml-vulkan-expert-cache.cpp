@@ -365,7 +365,7 @@ ggml_backend_buffer_t ggml_vk_place_experts(ggml_context * ctx, ggml_backend_buf
 
     ggml_backend_buffer_i iface = {};
     iface.free_buffer = vk_free_expert_store;
-    iface.get_base = [](ggml_backend_buffer_t) -> void * { return nullptr; };
+    iface.get_base = nullptr; // no single base address
     iface.set_tensor_2d = vk_expert_set_rows;
     iface.set_tensor = [](ggml_backend_buffer_t b, ggml_tensor * t, const void * src, size_t off, size_t n) {
         vk_expert_set_rows(b, t, src, off, n, 1, n, n);
