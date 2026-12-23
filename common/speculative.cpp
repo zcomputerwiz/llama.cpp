@@ -4161,8 +4161,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
     if (has_block_draft) {
-        if (result.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-            // block drafts (DFlash/DSpark) do not support Meta tensor splitting; keep on one GPU
+        const char * tp = std::getenv("LLAMA_MUSE_DRAFT_TP");
+        const bool draft_tp = tp && (std::strcmp(tp, "ffn") == 0 || std::strcmp(tp, "full") == 0) && std::all_of(
+                params.speculative.types.begin(), params.speculative.types.end(), [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+                });
+        if (result.split_mode == LLAMA_SPLIT_MODE_TENSOR && !draft_tp) {
             result.split_mode = LLAMA_SPLIT_MODE_NONE;
         }
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
@@ -4213,6 +4217,17 @@ common_speculative_init_result::common_speculative_init_result(
 
     std::string model_path;
     if (has_draft) {
+        if (mparams.split_mode == LLAMA_SPLIT_MODE_TENSOR && std::find(params.speculative.types.begin(),
+                params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end()) {
+            char arch[64] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            if (std::strcmp(arch, "muse-glimmer") != 0) {
+                LOG_WRN("%s: draft tensor split requires Muse Glimmer, using one device\n", __func__);
+                mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
+            } else if (const char * mode = std::getenv("LLAMA_MUSE_DRAFT_TP")) {
+                LOG_INF("%s: Muse draft tensor split = %s\n", __func__, mode);
+            }
+        }
         model_path = params.speculative.draft.mparams.path;
         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
 

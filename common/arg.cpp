@@ -3184,6 +3184,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_GRAPH_CACHE"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--muse-draft-tp"}, "{off,ffn,full}",
+        "split Muse DFlash2 FFN or FFN and attention with -sm tensor (experimental, default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value != "off" && value != "ffn" && value != "full") {
+                throw std::invalid_argument("expected off, ffn or full");
+            }
+            params.startup_env["LLAMA_MUSE_DRAFT_TP"] = value;
+        }
+    ).set_startup());
+    add_opt(common_arg(
         {"--muse-draft-prefix"}, {"--no-muse-draft-prefix"},
         "score only the seven used DFlash2 predictions with --muse-verifier 8 (default: on)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_DRAFT_PREFIX"] = value ? "1" : "0"; }

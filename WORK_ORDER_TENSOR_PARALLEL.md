@@ -2,6 +2,28 @@
 
 ## 0. Current State & Handoff Summary
 
+### Muse Glimmer 1.5 30B, experimental DFlash2 tensor split
+
+Use --muse-draft-tp off (default), ffn or full with -sm tensor and --spec-type draft-dflash2. Leave the target settings and --muse-verifier 8 unchanged. LLAMA_MUSE_DRAFT_TP accepts the same values. A single explicitly pinned draft device, mixed speculative stages or a different target do not opt into this path. Look for "Muse draft tensor split" and the second Meta() model buffer at load time.
+
+- ffn splits gate/up output channels and matching down input channels. Replicate attention, KV and convolution to keep FFN inputs local. Five FFN reductions per block.
+- full also splits attention heads and KV. Ten reductions per block. The target vocabulary projection is already sharded in the off control.
+- Tested with the same 116428 prompt, 2048 generated tokens, 1M allocation and dual 3090 settings as the prefix study below. Initial development runs (before final CLI wiring) all gave token hash prefix ea3ec54d and all three validation codes. Draft rounding changed proposal counts. This tests greedy output parity on this workload only.
+
+| Draft | Decode t/s | CPU decode | Accepted | Rounds | Draft ms/round | Draft model MiB on primary | Draft KV MiB on primary |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| off | 98.36 | 17.4% | 1415/4417 | 632 | 5.012 | 1784.23 | 45 |
+| ffn | 93.68 | 47.5% | 1418/4396 | 629 | 4.802 | 1249.51 | 45 |
+| full | 95.19 | 35.9% | 1416/4410 | 631 | 4.880 | 1158.10 | 22.5 |
+
+The split reduces primary GPU memory pressure but increases total model memory because some tensors are replicated. CPU load varied. Do not infer a throughput gain from lower cumulative draft time.
+
+Nsight Systems at 116K, earlier prefix control vs --muse-draft-tp ffn. On GPU 0, median summed time of the 15 FFN quantized matrix kernels went from 1705 to 913 us across 143 and 135 complete rounds. Both ranks launched gate/up grids of 312 blocks instead of a single 624-block grid. From first draft convolution projection start to vocabulary projection start the median fell from 3645 to 3372 us. This interval includes the transition to vocabulary scoring. FFN trace decode was 85.43 t/s with 83.1% CPU load. Same token hash and acceptance as the untraced FFN run.
+
+In graph 17 the five 212992-byte reduction copies totaled 34.6 us per round on GPU 0 (median sum). Median summed gaps after conversion before copies and from copy end to add start were 297.4 and 373.2 us respectively. Add kernels totaled 12.8 us. GPU 1 started its first convolution projection 159.5 us later than GPU 0 at median, falling to 4.3 us skew at the first reduction add. This skew overlaps the measured gaps. Check graph launch and stream dependencies before attributing the gaps to any single cause. Local trace: D:/DeepThought/llama-p2p/muse-adaptive/prefix/220948-01-base-n15-half-gpu-width8-trace-ffntp-0-decode.nsys-rep.
+
+Final CLI checks confirmed both split modes loaded their expected Meta() buffers. FFN repeat at 116K matched the earlier FFN tokens and acceptance at 88.49 t/s with 84.4% CPU load. Full split matched the short code/math/code control hashes. No filled 1M prompt test of sharding yet. Keep off for throughput until matched CPU trials show a win.
+
 ### Muse Glimmer 1.5 30B, fixed-eight draft projection
 
 Keep --spec-draft-n-max 15 --dflash-gpu-greedy --muse-verifier 8. The draft still runs all 16 noncausal positions. Only the seven usable proposals need output projection and selection. Reducing n-max changes the draft inputs. Use --no-muse-draft-prefix for the previous path. Full (default), adaptive, probabilistic, DMTP and Qwen4 paths are unchanged. A separate graph type protects replay. Both GPU selection and the fallback host walk stop before padded rows.

@@ -253,6 +253,7 @@ static void test(void) {
             "GGML_CUDA_HC_POST_PACK",
             "LLAMA_DFLASH_GPU_GREEDY",
             "LLAMA_DFLASH_REPEAT_MASK",
+            "LLAMA_MUSE_DRAFT_TP",
             "LLAMA_MUSE_DRAFT_PREFIX",
             "LLAMA_MUSE_VERIFIER",
             "LLAMA_QWEN4_PLE_SKIP_PREFETCH",
@@ -301,7 +302,7 @@ static void test(void) {
             "--cuda-hc-post-pack",
             "--dflash-gpu-greedy",
             "--dflash-repeat-mask",
-            "--muse-verifier", "8", "--muse-draft-prefix",
+            "--muse-verifier", "8", "--muse-draft-prefix", "--muse-draft-tp", "ffn",
             "--qwen4-ple-skip-prefetch",
             "--cuda-fa-balance",
             "--cuda-fa-mask-bits",
@@ -338,6 +339,14 @@ static void test(void) {
         assert(common_get_env("LLAMA_DFLASH_REPEAT_MASK") == "1");
         assert(common_get_env("LLAMA_MUSE_VERIFIER") == "8");
         assert(common_get_env("LLAMA_MUSE_DRAFT_PREFIX") == "1");
+        assert(common_get_env("LLAMA_MUSE_DRAFT_TP") == "ffn");
+        common_params tp;
+        tp.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+        tp.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+        assert(common_base_params_to_speculative(tp).split_mode == LLAMA_SPLIT_MODE_TENSOR);
+        tp.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+        assert(common_base_params_to_speculative(tp).split_mode == LLAMA_SPLIT_MODE_NONE);
+        tp.speculative.types.pop_back();
         assert(common_get_env("LLAMA_QWEN4_PLE_SKIP_PREFETCH") == "1");
         assert(common_get_env("GGML_CUDA_FA_BALANCE") == "1");
         assert(common_get_env("GGML_CUDA_FA_MASK_BITS") == "1");
@@ -372,7 +381,7 @@ static void test(void) {
             "--no-cuda-hc-post-pack",
             "--no-dflash-gpu-greedy",
             "--no-dflash-repeat-mask",
-            "--no-muse-draft-prefix",
+            "--no-muse-draft-prefix", "--muse-draft-tp", "off",
             "--no-qwen4-ple-skip-prefetch",
             "--no-cuda-fa-balance",
             "--no-cuda-fa-mask-bits",
@@ -407,6 +416,8 @@ static void test(void) {
         assert(common_get_env("LLAMA_DFLASH_GPU_GREEDY") == "0");
         assert(common_get_env("LLAMA_DFLASH_REPEAT_MASK") == "0");
         assert(common_get_env("LLAMA_MUSE_DRAFT_PREFIX") == "0");
+        assert(common_get_env("LLAMA_MUSE_DRAFT_TP") == "off");
+        assert(common_base_params_to_speculative(tp).split_mode == LLAMA_SPLIT_MODE_NONE);
         assert(common_get_env("LLAMA_QWEN4_PLE_SKIP_PREFETCH") == "0");
         assert(common_get_env("GGML_CUDA_FA_BALANCE") == "0");
         assert(common_get_env("GGML_CUDA_FA_MASK_BITS") == "0");
