@@ -990,6 +990,7 @@ void llama_context::sched_reserve() {
     }
 
     {
+        constexpr size_t max_cached_compute_bytes = 96 * 1024 * 1024;
         size_t total_compute_bytes = 0;
         bool has_meta = false;
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -999,15 +1000,19 @@ void llama_context::sched_reserve() {
                 has_meta = true;
             }
         }
+        const bool samplers_cacheable = std::all_of(sampling.samplers.begin(), sampling.samplers.end(), [](const auto & entry) {
+            return llama_sampler_backend_can_cache_graph(entry.second);
+        });
         gf_cache_meta_mtp = has_meta && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.n_seq_max == 1 &&
                             model.arch == LLM_ARCH_QWEN4EXP &&
                             cparams.meta_mtp_cache &&
-                            std::all_of(sampling.samplers.begin(), sampling.samplers.end(), [](const auto & entry) {
-                                return llama_sampler_backend_can_cache_graph(entry.second);
-                            });
+                            samplers_cacheable;
+        // drafters alternate between a few small batch shapes, cache only these when the prompt graph is large
+        gf_cache_small = !has_meta && total_compute_bytes > max_cached_compute_bytes && samplers_cacheable &&
+                         (model.arch == LLM_ARCH_DFLASH || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
         gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel &&
                            (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp) &&
-                           (gf_cache_meta_mtp || total_compute_bytes <= (size_t) 96 * 1024 * 1024);
+                           (gf_cache_meta_mtp || gf_cache_small || total_compute_bytes <= max_cached_compute_bytes);
         gf_cache_meta = gf_cache_enabled && has_meta;
     }
 
@@ -1665,7 +1670,7 @@ static void wait_for_shared_tensor(ggml_backend_event_t event, ggml_backend_t co
     if (consumer) {
         const auto dev = ggml_backend_get_device(consumer);
         const auto reg = ggml_backend_dev_backend_reg(dev);
-        if (reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0) {
+        if (reg && (strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 || strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0)) {
             if (!meta_simple) {
                 ggml_backend_event_wait(consumer, event);
                 return;
@@ -2071,9 +2076,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     llm_graph_result * res = nullptr;
 
-    // Cache small MTP graphs. Large prompt batches reuse the primary scheduler.
+    // Cache small draft graphs. Large prompt batches reuse the primary scheduler.
     constexpr uint32_t max_cached_mtp_tokens = 16;
-    if (gf_cache_enabled && !graph_reuse_disable && (!gf_cache_meta_mtp || ubatch.n_tokens <= max_cached_mtp_tokens)) {
+    if (gf_cache_enabled && !graph_reuse_disable && ((!gf_cache_meta_mtp && !gf_cache_small) || ubatch.n_tokens <= max_cached_mtp_tokens)) {
         const auto gparams_key = graph_params(nullptr, ubatch, mctx, gtype, skip_loop_pp);
         graph_cache_slot * hit = nullptr;
         for (auto & slot : gf_cache) {
@@ -2119,14 +2124,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             graph_cache_slot * target = nullptr;
             if (gf_cache.size() < max_cache_slots) {
-                const bool need_own_sched = gf_cache_meta_mtp || !gf_cache.empty();
+                const bool need_own_sched = gf_cache_meta_mtp || gf_cache_small || !gf_cache.empty();
                 gf_cache.emplace_back();
                 target = &gf_cache.back();
                 target->res = std::make_unique<llm_graph_result>(graph_max_nodes());
                 if (need_own_sched) {
+                    size_t max_nodes = sched_params_cur.max_nodes;
+                    if (gf_cache_small) {
+                        // max_nodes of an MTP context covers the full target model, about 20 KiB is reserved for each node
+                        size_t n_nodes = 4096;
+                        for (const auto & [seq_id, sampler] : sampling.samplers) {
+                            n_nodes += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+                        }
+                        max_nodes = std::min(max_nodes, n_nodes);
+                    }
                     target->sched.reset(ggml_backend_sched_new(
                             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
-                            sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+                            max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
                     ggml_backend_sched_set_meta_async_copy(target->sched.get(), model.arch == LLM_ARCH_DFLASH && cparams.dflash_meta_async_copy);
                     ggml_backend_sched_set_copy_callback(target->sched.get(), sched_copy_experts, this);
                 }

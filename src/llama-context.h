@@ -497,7 +497,7 @@ private:
     // Multi-shape cache for small contexts whose alternating batch shapes thrash single-slot reuse.
     struct graph_cache_slot {
         llm_graph_result_ptr   res;
-        ggml_backend_sched_ptr sched; // null for slot 0, which reuses primary sched
+        ggml_backend_sched_ptr sched; // null for slot 0 when it reuses the primary sched
         std::unique_ptr<ggml_backend_meta_graph_storage, decltype(&ggml_backend_meta_graph_storage_free)> meta_storage{
             nullptr, ggml_backend_meta_graph_storage_free};
         uint64_t               last_use        = 0;
@@ -510,6 +510,7 @@ private:
     bool                          gf_cache_enabled = false;
     bool                          gf_cache_meta = false;
     bool                          gf_cache_meta_mtp = false;
+    bool                          gf_cache_small = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
