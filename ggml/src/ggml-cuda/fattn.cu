@@ -414,7 +414,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if constexpr (DKQ == 128 && DV == 128 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+    if constexpr (DKQ == 128 && DV == 128) {
         static const bool enabled = !getenv("GGML_CUDA_FA_GQA16") || atoi(getenv("GGML_CUDA_FA_GQA16")) != 0;
         const auto * q = dst->src[0];
         const auto * k = dst->src[1];
@@ -588,6 +588,81 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+template <typename Fn>
+static bool ggml_cuda_flash_attn_ext_mma_f16_visit_native_kv(const ggml_tensor * dst, Fn && fn) {
+    static const bool enabled = !getenv("GGML_CUDA_FA_MMA_QKV") || atoi(getenv("GGML_CUDA_FA_MMA_QKV")) != 0;
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    if (Q->ne[0] != 128 || K->ne[0] != 128 || V->ne[0] != 128 || Q->ne[1] > 32) {
+        return false;
+    }
+
+    auto has_block_aligned_strides = [](const ggml_tensor * t) {
+        const size_t t_size = ggml_type_size(t->type);
+        const size_t div = t->type == GGML_TYPE_F16 ? sizeof(half2) : t_size;
+        return t->nb[0] == t_size && t->nb[1] % div == 0 && t->nb[2] % div == 0 && t->nb[3] % div == 0;
+    };
+    if (!has_block_aligned_strides(K) || !has_block_aligned_strides(V)) {
+        return false;
+    }
+
+#if defined(GGML_CUDA_FA_Q4_0_Q4_0) && GGML_CUDA_FA_Q4_0_Q4_0
+    if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{}, std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_Q8_0_Q8_0) && GGML_CUDA_FA_Q8_0_Q8_0
+    if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}, std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_Q4_0_Q8_0) && GGML_CUDA_FA_Q4_0_Q8_0
+    if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q8_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{}, std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_Q8_0_Q4_0) && GGML_CUDA_FA_Q8_0_Q4_0
+    if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}, std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_Q4_0_F16) && GGML_CUDA_FA_Q4_0_F16
+    if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_F16) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{}, std::integral_constant<ggml_type, GGML_TYPE_F16>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_F16_Q4_0) && GGML_CUDA_FA_F16_Q4_0
+    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_Q4_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_F16>{}, std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_Q8_0_F16) && GGML_CUDA_FA_Q8_0_F16
+    if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_F16) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}, std::integral_constant<ggml_type, GGML_TYPE_F16>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_F16_Q8_0) && GGML_CUDA_FA_F16_Q8_0
+    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_Q8_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_F16>{}, std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
+        return true;
+    }
+#endif
+    return false;
+}
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -597,6 +672,12 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
             ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
             return;
         }
+    }
+
+    if (ggml_cuda_flash_attn_ext_mma_f16_visit_native_kv(dst, [&](auto tk, auto tv) {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, decltype(tk)::value, decltype(tv)::value>(ctx, dst);
+        })) {
+        return;
     }
 
     // Fallback: convert K and V to F16.
@@ -1004,9 +1085,14 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     switch (kernel) {
         case BEST_FATTN_KERNEL_TILE:
-        case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
+            break;
+        case BEST_FATTN_KERNEL_MMA_F16:
+            if (!ggml_cuda_flash_attn_ext_mma_f16_visit_native_kv(dst, [](auto, auto) {})) {
+                need_f16_K = true;
+                need_f16_V = true;
+            }
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;

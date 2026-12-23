@@ -1486,9 +1486,9 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
-    static constexpr size_t H2D_STAGE_CHUNK_BYTES = 512 * 1024;
+    static constexpr size_t H2D_STAGE_CHUNK_BYTES = 2 * 1024 * 1024;
     static constexpr int    H2D_STAGE_NCHUNKS     = 4;
-    static constexpr size_t H2D_STAGE_MAX_COPY    = 256 * 1024;
+    static constexpr size_t H2D_STAGE_MAX_COPY    = 1024 * 1024;
 
     char *       h2d_stage_buf = nullptr;
     size_t       h2d_stage_off = 0;

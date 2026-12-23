@@ -167,7 +167,8 @@ struct llama_context {
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
                        ggml_status & ret,
-                              bool   skip_loop_pp = false);
+                              bool   skip_loop_pp = false,
+                              bool   compute = true);
 
     int encode(const llama_batch_ext & batch_inp);
     struct dflash_selection {
@@ -179,6 +180,9 @@ struct llama_context {
     };
     int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy,
                dflash_selection * selection = nullptr);
+
+    bool decode_prepare(const llama_batch_ext & batch_inp);
+    int  decode_launch(const llama_token * tokens, int32_t n_tokens);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -575,4 +579,14 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    struct verify_prep_state {
+        bool                     valid         = false;
+        uint32_t                 n_tokens_all  = 0;
+        uint32_t                 n_outputs_all = 0;
+        llama_memory_context_ptr mctx;
+        llama_ubatch             ubatch        = {};
+        llm_graph_result *       res           = nullptr;
+    };
+    verify_prep_state verify_prep;
 };

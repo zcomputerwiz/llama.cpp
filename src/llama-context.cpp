@@ -2083,7 +2083,7 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, bool skip_loop_pp) {
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret, bool skip_loop_pp, bool compute) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2300,6 +2300,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    if (!compute) {
+        ret = GGML_STATUS_SUCCESS;
+        return res;
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -5856,32 +5861,224 @@ int32_t llama_decode_dflash_greedy(llama_context * ctx, llama_batch_ext * batch,
     return llama_decode_dflash_greedy_n(ctx, batch, steps, ids, selected, nullptr);
 }
 
-int32_t llama_decode_dflash_greedy_n(llama_context * ctx, llama_batch_ext * batch, int32_t steps, llama_token * ids, bool & selected, int32_t * n_selected) {
-    selected = false;
+int32_t llama_decode_dflash_greedy_n_start(llama_context * ctx, llama_batch_ext * batch, int32_t steps, llama_dflash_greedy_pending * pending, int32_t * n_selected) {
+    *pending = {};
+    pending->req_steps   = steps;
+    pending->allow_short = n_selected != nullptr;
+
     llama_context::dflash_selection selection{steps};
-    selection.allow_short = n_selected != nullptr;
+    selection.allow_short = pending->allow_short;
     const int32_t ret = ctx->decode(*batch, llama_loop_prefill_mode::legacy, &selection);
+    pending->sel_steps   = selection.steps;
+    pending->selected    = selection.selected;
+    pending->adaptive    = selection.adaptive;
+    pending->fixed_eight = selection.fixed_eight;
     if (ret == 0 && n_selected) {
         // The host lattice fallback must stop before the padded rows too.
-        *n_selected = selection.steps;
+        *n_selected = selection.fixed_eight ? 7 : selection.steps;
     }
-    if (ret == 0 && selection.selected) {
-        ctx->synchronize();
-        const float * data = ctx->get_embeddings_nextn();
-        if (n_selected) {
-            if (selection.fixed_eight) {
-                *n_selected = 7;
-            }
-            if (selection.adaptive) {
-                std::memcpy(n_selected, data + steps, sizeof(int32_t));
-                GGML_ASSERT(*n_selected == 7 || *n_selected == 15);
-            }
-            steps = *n_selected;
+    return ret;
+}
+
+int32_t llama_decode_dflash_greedy_n_finish(llama_context * ctx, const llama_dflash_greedy_pending * pending, llama_token * ids, int32_t * n_selected) {
+    if (!pending->selected) {
+        return 0;
+    }
+    ctx->synchronize();
+    const float * data = ctx->get_embeddings_nextn();
+    int32_t steps = pending->req_steps;
+    if (n_selected) {
+        if (pending->fixed_eight) {
+            *n_selected = 7;
+        } else {
+            *n_selected = pending->sel_steps;
         }
-        std::memcpy(ids, data, steps*sizeof(llama_token));
+        if (pending->adaptive) {
+            std::memcpy(n_selected, data + pending->req_steps, sizeof(int32_t));
+            GGML_ASSERT(*n_selected == 7 || *n_selected == 15);
+        }
+        steps = *n_selected;
+    }
+    std::memcpy(ids, data, steps * sizeof(llama_token));
+    return 0;
+}
+
+int32_t llama_decode_dflash_greedy_n(llama_context * ctx, llama_batch_ext * batch, int32_t steps, llama_token * ids, bool & selected, int32_t * n_selected) {
+    llama_dflash_greedy_pending pending;
+    const int32_t ret = llama_decode_dflash_greedy_n_start(ctx, batch, steps, &pending, n_selected);
+    selected = false;
+    if (ret == 0 && pending.selected) {
+        llama_decode_dflash_greedy_n_finish(ctx, &pending, ids, n_selected);
         selected = true;
     }
     return ret;
+}
+
+bool llama_context::decode_prepare(const llama_batch_ext & batch_inp) {
+    verify_prep = {};
+    if (!memory || batch_inp.tokens.empty() || cparams.embeddings || !cparams.causal_attn || batch_inp.n_embd > 0) {
+        return false;
+    }
+    const auto & t0 = batch_inp.tokens[0];
+    if (t0.has_embd || t0.has_state || t0.embd_row >= 0 || t0.state_row >= 0) {
+        return false;
+    }
+    const bool has_samplers = !sampling.samplers.empty();
+    if (has_samplers && batch_inp.tokens.size() > cparams.n_outputs_max_per_seq) {
+        return false;
+    }
+    if (!balloc->init(batch_inp, model.vocab, false)) {
+        return false;
+    }
+    const uint32_t n_tokens_all  = balloc->get_n_tokens();
+    const uint32_t n_outputs_all = balloc->get_n_outputs();
+    if (n_tokens_all == 0 || n_outputs_all != n_tokens_all || n_tokens_all > cparams.n_batch || n_tokens_all > cparams.n_ubatch) {
+        return false;
+    }
+    const auto & out_ids = balloc->get_out_ids();
+    for (uint32_t i = 0; i < n_outputs_all; ++i) {
+        if (out_ids[i] != (int64_t) i) {
+            return false;
+        }
+    }
+    if (cparams.embeddings_nextn_dev && h_nextn_dev != nullptr) {
+        return false;
+    }
+    if (!embd_seq.empty() || !embd_span.empty()) {
+        synchronize();
+    }
+    embd_seq.clear();
+    embd_span.clear();
+
+    if ((gf_cache_meta_mtp || gf_cache_muse) && !gf_cache.empty()) {
+        const auto & batch = balloc->get_batch();
+        const llama_seq_id seq_id = batch.seq_id[0][0];
+        if (batch.pos[0] == 0 || memory->seq_pos_max(seq_id) < 0) {
+            gf_cache_reset();
+        }
+    }
+
+    if (t_compute_start_us == 0) {
+        t_compute_start_us = ggml_time_us();
+    }
+    output_swaps.clear();
+    embd_batch_idxs.clear();
+    sched_reserve();
+    memory_update(false);
+    finish_loop_pp_state();
+
+    auto mctx = memory->init_batch(*balloc, cparams.n_ubatch, false);
+    if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
+        return false;
+    }
+    const auto ubatch = mctx->get_ubatch();
+    if (ubatch.n_tokens != n_tokens_all || ubatch.is_mixed() || !ubatch.token) {
+        return false;
+    }
+    if (output_reserve(n_outputs_all) < n_outputs_all) {
+        return false;
+    }
+    n_queued_tokens += n_tokens_all;
+    for (const auto & entry : sampling.samplers) {
+        llama_sampler_backend_begin(entry.second);
+    }
+
+    n_outputs = (int32_t) n_outputs_all;
+    ggml_status status = GGML_STATUS_SUCCESS;
+    auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, false, false);
+    if (!res) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            memory->seq_rm(ubatch.seq_id[i][0], ubatch.pos[i], -1);
+        }
+        return false;
+    }
+
+    verify_prep.valid         = true;
+    verify_prep.n_tokens_all  = n_tokens_all;
+    verify_prep.n_outputs_all = n_outputs_all;
+    verify_prep.mctx          = std::move(mctx);
+    verify_prep.ubatch        = ubatch;
+    verify_prep.res           = res;
+    return true;
+}
+
+int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens) {
+    GGML_ASSERT(verify_prep.valid && n_tokens == (int32_t) verify_prep.n_tokens_all);
+    auto prep = std::move(verify_prep);
+    verify_prep = {};
+
+    std::memcpy(prep.ubatch.token, tokens, (size_t) n_tokens * sizeof(llama_token));
+
+    if (ggml_tensor * t_tok = prep.res->get_inp_tokens()) {
+        const size_t nbytes = (size_t) n_tokens * ggml_element_size(t_tok);
+        ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(active_sched(), t_tok);
+        if (bk) {
+            ggml_backend_tensor_set_async(bk, t_tok, tokens, 0, nbytes);
+        } else {
+            ggml_backend_tensor_set(t_tok, tokens, 0, nbytes);
+        }
+    }
+
+    if (layer_inp_dev && ev_layer_inp_read && ev_layer_inp_read_recorded) {
+        ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
+    }
+
+    const ggml_status status = graph_compute(prep.res->get_gf(), prep.ubatch.n_tokens > 1);
+    if (status != GGML_STATUS_SUCCESS) {
+        for (uint32_t i = 0; i < prep.ubatch.n_tokens; ++i) {
+            memory->seq_rm(prep.ubatch.seq_id[i][0], prep.ubatch.pos[i], -1);
+        }
+        switch (status) {
+            case GGML_STATUS_ABORTED:      return  2;
+            case GGML_STATUS_ALLOC_FAILED: return -2;
+            default:                       return -3;
+        }
+    }
+
+    const uint32_t n_outputs_u = prep.n_outputs_all;
+    auto * t_logits = prep.res->get_logits();
+    if (logits.data && t_logits && n_outputs_u > 0 && needs_raw_logits(prep.ubatch, sampling.samplers)) {
+        ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(active_sched(), t_logits);
+        GGML_ASSERT(backend_res != nullptr);
+        ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs_u * model.vocab.n_tokens() * sizeof(float));
+    }
+
+    bool extract_all_idxs = extract_layer_inputs(prep.res, 0, prep.ubatch.n_tokens);
+    if (extract_all_idxs) {
+        GGML_ASSERT(prep.ubatch.data && prep.ubatch.data->batch_idxs.size() == prep.ubatch.n_tokens);
+        embd_batch_idxs.insert(embd_batch_idxs.end(), prep.ubatch.data->batch_idxs.begin(), prep.ubatch.data->batch_idxs.end());
+    }
+
+    if (!sampling.samplers.empty()) {
+        const auto stride = model.vocab.n_tokens();
+        copy_tensor_async_rows(prep.res->t_sampled,        sampling.sampled,    1,      0, active_sched());
+        copy_tensor_async_rows(prep.res->t_sampled_logits, sampling.logits,     stride, 0, active_sched(), &sampling.logits_count);
+        copy_tensor_async_rows(prep.res->t_sampled_probs,  sampling.probs,      stride, 0, active_sched(), &sampling.probs_count);
+        copy_tensor_async_rows(prep.res->t_candidates,     sampling.candidates, stride, 0, active_sched(), &sampling.candidates_count);
+    }
+    sampling_pending |= n_outputs_u > 0;
+
+    if (layer_inp_dev && ev_layer_inp_written) {
+        ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+    }
+
+    n_outputs = prep.n_outputs_all;
+    if (n_outputs > 0) {
+        auto & out_ids = balloc->get_out_ids();
+        GGML_ASSERT(out_ids.size() == (size_t) n_outputs);
+        for (int64_t i = 0; i < n_outputs; ++i) {
+            output_ids[out_ids[i]] = i;
+        }
+    }
+    return 0;
+}
+
+bool llama_decode_prepare(llama_context * ctx, const llama_batch_ext * batch) {
+    return ctx->decode_prepare(*batch);
+}
+
+int32_t llama_decode_launch(llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {
+    return ctx->decode_launch(tokens, n_tokens);
 }
 
 int32_t llama_decode_loop_prefill(llama_context * ctx, llama_batch_ext * batch, bool prefix) {

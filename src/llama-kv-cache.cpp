@@ -834,6 +834,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         // remember the position that we found
         res.push_back(sinfo_new);
 
+        if (ubatches.size() == 1) {
+            break;
+        }
+
         // store the old state of the cells in the recovery stack
         {
             state_t state = { sinfo_new, v_heads, {} };
@@ -851,18 +855,20 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         apply_ubatch(sinfo_new, ubatch);
     }
 
-    GGML_ASSERT(!states.empty() || !success);
+    if (ubatches.size() > 1) {
+        GGML_ASSERT(!states.empty() || !success);
 
-    // iterate backwards and restore the cells to their original state
-    for (auto it = states.rbegin(); it != states.rend(); ++it) {
-        const auto & sinfo = it->sinfo;
+        // iterate backwards and restore the cells to their original state
+        for (auto it = states.rbegin(); it != states.rend(); ++it) {
+            const auto & sinfo = it->sinfo;
 
-        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            auto & cells = v_cells[sinfo.strm[s]];
-            auto & head  = v_heads[sinfo.strm[s]];
+            for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+                auto & cells = v_cells[sinfo.strm[s]];
+                auto & head  = v_heads[sinfo.strm[s]];
 
-            cells.set(sinfo.idxs[s], it->v_cells[s]);
-            head = it->v_heads_old[s];
+                cells.set(sinfo.idxs[s], it->v_cells[s]);
+                head = it->v_heads_old[s];
+            }
         }
     }
 
@@ -1347,7 +1353,10 @@ uint32_t llama_kv_cache::get_kv_bucket_size() const {
     if (other) {
         return other->get_kv_bucket_size();
     }
-    if (model.arch != LLM_ARCH_QWEN4EXP || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+    if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_MUSE_GLIMMER) || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        return 256;
+    }
+    if (model.arch == LLM_ARCH_MUSE_GLIMMER && get_size() < 128 * 1024) {
         return 256;
     }
     if (qwen4_kv_bucket == 256 || qwen4_kv_bucket == 512 || qwen4_kv_bucket == 1024 || qwen4_kv_bucket == 2048) {
@@ -1816,8 +1825,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
-    // Stage prototype rows in cached host memory to avoid reading back from pinned buffers.
+    // Stage prototype rows and cell indices in cached host memory to avoid per-call allocations.
     static thread_local std::vector<T> row_stage;
+    static thread_local std::vector<std::vector<uint32_t>> seq_idxs(LLAMA_MAX_SEQ);
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         int32_t seq_slot[LLAMA_MAX_SEQ];
@@ -1839,9 +1849,6 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 row_stage.resize(needed);
             }
         }
-
-        // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
-        std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
@@ -2083,7 +2090,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         if (!pos->buffer) {
             return;
         }
-        GGML_ASSERT(ggml_backend_buffer_is_host(pos->buffer) && causal_attn && swa_type == LLAMA_SWA_TYPE_NONE);
+        GGML_ASSERT(ggml_backend_buffer_is_host(pos->buffer) && causal_attn &&
+                (swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD));
         GGML_ASSERT(ubatch->n_seqs_unq == 1 && !ubatch->is_pos_2d() && !attn_mask.rows && !hparams.use_alibi);
         static thread_local bool logged = false;
         if (!logged && attn_mask.raw->buffer) {
@@ -2098,15 +2106,26 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         const auto & bits = cells.seq_bits_get(seq);
         const auto * src = cells.pos_data();
         auto * out = static_cast<int32_t *>(pos->data);
-        for (uint32_t i = 0; i < nk; i += 64) {
+        uint32_t i = 0;
+        while (i < nk) {
             const uint64_t word = i/64 < bits.size() ? bits[i/64] : 0;
-            const uint32_t count = std::min(64u, nk-i);
-            if (word == UINT64_MAX) {
-                std::memcpy(out+i, src+i, count*sizeof(int32_t));
-            } else {
-                for (uint32_t j = 0; j < count; ++j) {
-                    out[i+j] = (word >> j) & 1 ? src[i+j] : -1;
+            if (word == UINT64_MAX && i + 64 <= nk) {
+                const uint32_t run_start = i;
+                i += 64;
+                while (i + 64 <= nk && i/64 < bits.size() && bits[i/64] == UINT64_MAX) {
+                    i += 64;
                 }
+                std::memcpy(out + run_start, src + run_start, (i - run_start)*sizeof(int32_t));
+            } else {
+                const uint32_t count = std::min(64u, nk - i);
+                if (word == UINT64_MAX) {
+                    std::memcpy(out + i, src + i, count*sizeof(int32_t));
+                } else {
+                    for (uint32_t j = 0; j < count; ++j) {
+                        out[i+j] = (word >> j) & 1 ? src[i+j] : -1;
+                    }
+                }
+                i += count;
             }
         }
         std::memcpy(out+nk, ubatch->pos, ubatch->n_tokens*sizeof(int32_t));

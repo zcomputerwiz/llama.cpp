@@ -16,9 +16,29 @@
 LLAMA_API int32_t llama_decode_dflash_greedy(struct llama_context * ctx, struct llama_batch_ext * batch,
         int32_t steps, llama_token * ids, bool & selected);
 
+struct llama_dflash_greedy_pending {
+    int32_t req_steps   = 0;
+    int32_t sel_steps   = 0;
+    bool    selected    = false;
+    bool    allow_short = false;
+    bool    adaptive    = false;
+    bool    fixed_eight = false;
+};
+
 // A non-null n_selected allows a shorter Muse verifier batch. On success it bounds both IDs and host lattice rows after the anchor.
 LLAMA_API int32_t llama_decode_dflash_greedy_n(struct llama_context * ctx, struct llama_batch_ext * batch,
         int32_t steps, llama_token * ids, bool & selected, int32_t * n_selected);
+
+// Split async DFlash2 greedy decode so target batch preparation overlaps draft GPU execution.
+LLAMA_API int32_t llama_decode_dflash_greedy_n_start(struct llama_context * ctx, struct llama_batch_ext * batch,
+        int32_t steps, struct llama_dflash_greedy_pending * pending, int32_t * n_selected);
+
+LLAMA_API int32_t llama_decode_dflash_greedy_n_finish(struct llama_context * ctx,
+        const struct llama_dflash_greedy_pending * pending, llama_token * ids, int32_t * n_selected);
+
+// Prepare a single-ubatch token verification decode ahead of launching, then patch token IDs and compute.
+LLAMA_API bool llama_decode_prepare(struct llama_context * ctx, const struct llama_batch_ext * batch);
+LLAMA_API int32_t llama_decode_launch(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens);
 
 // Decode one server prefill batch with an explicit Qwen4 loop depth.
 LLAMA_API int32_t llama_decode_loop_prefill(struct llama_context * ctx, struct llama_batch_ext * batch, bool prefix);

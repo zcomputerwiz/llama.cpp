@@ -850,6 +850,220 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+template <int stride_tile, bool use_swizzle>
+static __device__ __forceinline__ half2 * flash_attn_tile_swizzle_ptr(
+        half2 * const __restrict__ tile_KV,
+        const int i,
+        const int blk,
+        const int c) {
+    if constexpr (use_swizzle) {
+        return ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + (blk*4 + c)*4, i);
+    } else {
+        return tile_KV + i*stride_tile + (blk*4 + c)*4;
+    }
+}
+
+template <typename T_src>
+static __device__ __forceinline__ void flash_attn_load_quant_raw(
+        const T_src * const __restrict__ b,
+        half2 & d_out,
+        uint32_t * qs_u32) {
+    if constexpr (std::is_same_v<T_src, block_q4_0>) {
+        if (((uintptr_t) b & 3) == 0) {
+            const uint32_t * p = (const uint32_t *) b;
+            const uint32_t w0 = p[0];
+            const uint32_t w1 = p[1];
+            const uint32_t w2 = p[2];
+            const uint32_t w3 = p[3];
+            const uint32_t w4 = *((const uint16_t *) (p + 4));
+            const uint16_t d16 = (uint16_t) w0;
+            half d_h;
+            memcpy(&d_h, &d16, sizeof(d_h));
+            d_out = __half2half2(d_h);
+            qs_u32[0] = (w0 >> 16) | (w1 << 16);
+            qs_u32[1] = (w1 >> 16) | (w2 << 16);
+            qs_u32[2] = (w2 >> 16) | (w3 << 16);
+            qs_u32[3] = (w3 >> 16) | (w4 << 16);
+        } else {
+            d_out = __half2half2(b->d);
+            const uint32_t * p = (const uint32_t *) b->qs;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qs_u32[i] = p[i];
+            }
+        }
+    } else if constexpr (std::is_same_v<T_src, block_q8_0>) {
+        if (((uintptr_t) b & 3) == 0) {
+            const uint32_t * p = (const uint32_t *) b;
+            uint32_t w_prev = p[0];
+            const uint16_t d16 = (uint16_t) w_prev;
+            half d_h;
+            memcpy(&d_h, &d16, sizeof(d_h));
+            d_out = __half2half2(d_h);
+#pragma unroll
+            for (int i = 0; i < 7; ++i) {
+                const uint32_t w_next = p[i + 1];
+                qs_u32[i] = (w_prev >> 16) | (w_next << 16);
+                w_prev = w_next;
+            }
+            const uint32_t w_tail = *((const uint16_t *) (p + 8));
+            qs_u32[7] = (w_prev >> 16) | (w_tail << 16);
+        } else {
+            d_out = __half2half2(b->d);
+            const uint32_t * p = (const uint32_t *) b->qs;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                qs_u32[i] = p[i];
+            }
+        }
+    } else {
+        static_assert(std::is_same_v<T_src, void>, "unsupported quant type");
+    }
+}
+
+static __device__ __forceinline__ void flash_attn_u8x4_to_half2(
+        const uint32_t u,
+        const half2 d,
+        const half2 offset_h2,
+        half2 & out0,
+        half2 & out1) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const uint32_t b01 = __byte_perm(u, 0x64006400u, 0x5150u);
+    const uint32_t b23 = __byte_perm(u, 0x64006400u, 0x5352u);
+    half2 h01;
+    half2 h23;
+    memcpy(&h01, &b01, sizeof(h01));
+    memcpy(&h23, &b23, sizeof(h23));
+    out0 = __hmul2(__hsub2(h01, offset_h2), d);
+    out1 = __hmul2(__hsub2(h23, offset_h2), d);
+#else
+    GGML_UNUSED_VARS(offset_h2);
+    const uint8_t * u8 = (const uint8_t *) &u;
+    out0 = d * make_half2(int(u8[0]) - 128, int(u8[1]) - 128);
+    out1 = d * make_half2(int(u8[2]) - 128, int(u8[3]) - 128);
+#endif
+}
+
+template <int stride_tile, bool use_swizzle, typename T_src>
+static __device__ __forceinline__ void flash_attn_load_quant_block(
+        const T_src * const __restrict__ b,
+        half2 * const __restrict__ tile_KV,
+        const int i,
+        const int blk) {
+#ifdef FP16_AVAILABLE
+    half2 d;
+    if constexpr (std::is_same_v<T_src, block_q4_0>) {
+        uint32_t qs_u32[4];
+        flash_attn_load_quant_raw(b, d, qs_u32);
+        const half2 offset_h2 = __float2half2_rn(1032.0f);
+
+#pragma unroll
+        for (int half_idx = 0; half_idx < 2; ++half_idx) {
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                __align__(16) half2 vals[4];
+#pragma unroll
+                for (int w = 0; w < 2; ++w) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                    const uint32_t raw = (qs_u32[2*c + w] >> (4*half_idx)) & 0x0F0F0F0Fu;
+                    flash_attn_u8x4_to_half2(raw, d, offset_h2, vals[2*w + 0], vals[2*w + 1]);
+#else
+                    const int q = __vsub4((qs_u32[2*c + w] >> (4*half_idx)) & 0x0F0F0F0Fu, 0x08080808);
+                    const int8_t * q8 = (const int8_t *) &q;
+                    vals[2*w + 0] = d * make_half2(q8[0], q8[1]);
+                    vals[2*w + 1] = d * make_half2(q8[2], q8[3]);
+#endif
+                }
+                ggml_cuda_memcpy_1<16>(flash_attn_tile_swizzle_ptr<stride_tile, use_swizzle>(tile_KV, i, blk, 2*half_idx + c), vals);
+            }
+        }
+    } else if constexpr (std::is_same_v<T_src, block_q8_0>) {
+        uint32_t qs_u32[8];
+        flash_attn_load_quant_raw(b, d, qs_u32);
+        const half2 offset_h2 = __float2half2_rn(1152.0f);
+
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            __align__(16) half2 vals[4];
+            flash_attn_u8x4_to_half2(qs_u32[2*c + 0] ^ 0x80808080u, d, offset_h2, vals[0], vals[1]);
+            flash_attn_u8x4_to_half2(qs_u32[2*c + 1] ^ 0x80808080u, d, offset_h2, vals[2], vals[3]);
+            ggml_cuda_memcpy_1<16>(flash_attn_tile_swizzle_ptr<stride_tile, use_swizzle>(tile_KV, i, blk, c), vals);
+        }
+    } else {
+        static_assert(std::is_same_v<T_src, void>, "unsupported quant type");
+    }
+#else
+    GGML_UNUSED_VARS(b, tile_KV, i, blk);
+    NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+}
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, int QK>
+struct flash_attn_load_tile_quant_impl {
+    static __device__ __forceinline__ void load(
+            const T_src * const __restrict__ KV,
+            half2 * const __restrict__ tile_KV,
+            const int D2,
+            const int64_t stride_KV,
+            const int k_VKQ_0,
+            const int i_sup,
+            const int32_t * __restrict__ indices) {
+        static_assert(!use_cp_async, "cp_async not supported for quantized KV");
+        static_assert(J % QK == 0, "J must be divisible by QK");
+        constexpr int nblocks = J / QK;
+        constexpr int stride_blk = warp_size < nblocks ? warp_size : nblocks;
+        constexpr int stride_i = warp_size / stride_blk;
+        static_assert(warp_size % stride_blk == 0, "warp_size must be divisible by stride_blk");
+
+        const int tid_row = threadIdx.x / stride_blk;
+        const int tid_blk = threadIdx.x % stride_blk;
+
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nwarps * stride_i) {
+            const int i = i0 + threadIdx.y * stride_i + tid_row;
+            if (i0 + nwarps * stride_i > I && i >= I) {
+                break;
+            }
+
+            int64_t row_idx = -1;
+            bool valid_row = false;
+            if constexpr (use_sparse) {
+                row_idx = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+                valid_row = row_idx >= 0;
+            } else if (!oob_check || i < i_sup) {
+                if constexpr (KV_indirection) {
+                    row_idx = indices ? max(indices[k_VKQ_0 + i], 0) : int64_t(k_VKQ_0 + i);
+                } else {
+                    row_idx = int64_t(k_VKQ_0 + i);
+                }
+                valid_row = true;
+            }
+
+#pragma unroll
+            for (int blk0 = 0; blk0 < nblocks; blk0 += stride_blk) {
+                const int blk = blk0 + tid_blk;
+                if (!valid_row || blk * (QK / 2) >= D2) {
+                    const __align__(16) half2 zero[4] = {{0.0f, 0.0f}};
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        ggml_cuda_memcpy_1<16>(flash_attn_tile_swizzle_ptr<stride_tile, use_swizzle>(tile_KV, i, blk, c), zero);
+                    }
+                    continue;
+                }
+                flash_attn_load_quant_block<stride_tile, use_swizzle>(KV + row_idx * stride_KV + blk, tile_KV, i, blk);
+            }
+        }
+    }
+};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q4_0, half2>
+    : flash_attn_load_tile_quant_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q4_0, QK4_0> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0, half2>
+    : flash_attn_load_tile_quant_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0, QK8_0> {};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, half2, float> {
     static __device__ __forceinline__ void load(
@@ -943,8 +1157,26 @@ template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     if constexpr (type == GGML_TYPE_F16) {
         return half2{};
+    } else if constexpr (type == GGML_TYPE_Q4_0) {
+        return block_q4_0{};
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        return block_q8_0{};
     } else {
         static_assert(type == -1, "bad type");
+    }
+}
+
+template <typename T>
+static __device__ __forceinline__ const T * flash_attn_kv_ptr_offset_h2(const T * ptr, const int offset_h2) {
+    if constexpr (std::is_same_v<T, half2>) {
+        return ptr + offset_h2;
+    } else if constexpr (std::is_same_v<T, block_q4_0>) {
+        return ptr + offset_h2 / (QK4_0 / 2);
+    } else if constexpr (std::is_same_v<T, block_q8_0>) {
+        return ptr + offset_h2 / (QK8_0 / 2);
+    } else {
+        static_assert(std::is_same_v<T, void>, "bad type");
+        return nullptr;
     }
 }
 

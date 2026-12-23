@@ -103,6 +103,19 @@ bool common_speculative_finish_device_state(common_speculative * spec, const com
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
+enum common_speculative_draft_async_status {
+    COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED = 0,
+    COMMON_SPECULATIVE_DRAFT_ASYNC_LAUNCHED    = 1,
+    COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED   = 2,
+};
+
+// Try to launch single-sequence DFlash2 GPU greedy drafting asynchronously.
+enum common_speculative_draft_async_status common_speculative_draft_async_start(
+        common_speculative * spec, int32_t & n_draft_expected);
+
+// Wait for an asynchronously launched DFlash2 draft and write its tokens into the registered draft vector.
+void common_speculative_draft_async_finish(common_speculative * spec);
+
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 

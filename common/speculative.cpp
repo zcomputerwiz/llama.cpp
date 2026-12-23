@@ -1968,11 +1968,16 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         }
     }
 
-    int decode_lattice(int32_t steps, bool sample, llama_token * ids, bool & selected, int32_t * n_selected = nullptr) {
+    static bool dflash_gpu_greedy_enabled() {
         static const bool enabled = [] {
             const char * value = std::getenv("LLAMA_DFLASH_GPU_GREEDY");
             return value && std::atoi(value) != 0;
         }();
+        return enabled;
+    }
+
+    int decode_lattice(int32_t steps, bool sample, llama_token * ids, bool & selected, int32_t * n_selected = nullptr) {
+        const bool enabled = dflash_gpu_greedy_enabled();
         selected = false;
         static const bool shadow = [] {
             const char * value = std::getenv("LLAMA_DFLASH_DEVICE_SHADOW");
@@ -1991,6 +1996,9 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
 
     bool logged_gpu_greedy = false;
     uint64_t n_device_updates_early = 0;
+    llama_dflash_greedy_pending async_pending = {};
+    int32_t async_n_selected = 0;
+    bool    async_active     = false;
 
     ~common_speculative_impl_draft_dflash2() override {
         if (n_device_updates_early > 0) {
@@ -2071,18 +2079,16 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         }
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
-        auto & ctx_dft = params.ctx_dft;
-
+    void build_draft_batch(
+            const common_speculative_draft_params_vec & dparams,
+            std::vector<int32_t> & i_block_beg,
+            std::vector<int32_t> & n_block) {
         batch.clear();
-
-        // build one batch holding every drafting sequence's noise block into a single decode
-        // record where each block starts and its size
-        std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
+        i_block_beg.assign(n_seq, -1);
+        n_block.assign(n_seq, 0);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            auto & dp = dparams[seq_id];
+            const auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
@@ -2090,7 +2096,6 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
-
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
@@ -2099,6 +2104,40 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
             }
         }
+    }
+
+    void finish_draft_block(
+            llama_seq_id seq_id,
+            int32_t beg,
+            int32_t n_block_tokens,
+            bool selected,
+            const llama_token * ids,
+            int32_t n_selected,
+            common_speculative_draft_params & dp) {
+        const int32_t n_tok = std::min(n_block_tokens, n_selected + 1);
+        auto & result = *dp.result;
+        const bool sample = params.probabilistic && dp.result_q;
+
+        if (selected) {
+            result.insert(result.end(), ids, ids + n_selected);
+        } else {
+            const float * lattice = llama_get_embeddings_nextn(params.ctx_dft);
+            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            walk_lattice(seq_id, lattice, beg, 1, n_tok, 0, dp);
+        }
+
+        if (result.size() < (size_t) params.n_min) {
+            result.clear();
+            if (sample) {
+                dp.result_q->clear();
+            }
+        }
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        std::vector<int32_t> i_block_beg;
+        std::vector<int32_t> n_block;
+        build_draft_batch(dparams, i_block_beg, n_block);
 
         if (batch.size() == 0) {
             return;
@@ -2118,29 +2157,66 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             if (i_block_beg[seq_id] < 0) {
                 continue;
             }
-            auto & dp = dparams[seq_id];
-
-            const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = std::min(n_block[seq_id], n_selected + 1);
-
-            auto & result = *dp.result;
-            const bool sample = params.probabilistic && dp.result_q;
-
-            if (selected) {
-                result.insert(result.end(), ids, ids + n_selected);
-            } else {
-                const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-                GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
-                walk_lattice(seq_id, lattice, beg, 1, n_block_tokens, 0, dp);
-            }
-
-            if (result.size() < (size_t) params.n_min) {
-                result.clear();
-                if (sample) {
-                    dp.result_q->clear();
-                }
-            }
+            finish_draft_block(seq_id, i_block_beg[seq_id], n_block[seq_id], selected, ids, n_selected, dparams[seq_id]);
         }
+    }
+
+    common_speculative_draft_async_status draft_async_start(
+            common_speculative_draft_params_vec & dparams,
+            int32_t & n_draft_expected) {
+        n_draft_expected = 0;
+        async_active = false;
+        if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || n_seq != 1 || !dparams[0].drafting ||
+                (dparams[0].n_max > 0 && dparams[0].n_max < params.n_max) ||
+                !dflash_gpu_greedy_enabled() || selector_top_k != 16 || params.p_min > 0.0f ||
+                params.n_max <= 0 || params.n_max > 15 || (params.probabilistic && dparams[0].result_q)) {
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED;
+        }
+
+        std::vector<int32_t> i_block_beg;
+        std::vector<int32_t> n_block;
+        build_draft_batch(dparams, i_block_beg, n_block);
+        if (batch.size() == 0) {
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
+        }
+
+        async_n_selected = params.n_max;
+        int32_t * n_sel_ptr = params.n_min <= 7 ? &async_n_selected : nullptr;
+        const int32_t ret = llama_decode_dflash_greedy_n_start(params.ctx_dft, batch.get(), params.n_max, &async_pending, n_sel_ptr);
+        if (ret == 0 && async_pending.selected && !logged_gpu_greedy) {
+            SPC_INF("GPU greedy lattice active (%d steps)\n", params.n_max);
+            logged_gpu_greedy = true;
+        }
+        if (ret != 0) {
+            LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
+        }
+        if (!async_pending.selected) {
+            llama_token ids[15];
+            finish_draft_block(0, i_block_beg[0], n_block[0], false, ids, async_n_selected, dparams[0]);
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
+        }
+        if (async_pending.adaptive || (n_sel_ptr && async_n_selected < params.n_min)) {
+            async_active = true;
+            draft_async_finish(dparams);
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
+        }
+
+        async_active = true;
+        n_draft_expected = n_sel_ptr ? async_n_selected : params.n_max;
+        return COMMON_SPECULATIVE_DRAFT_ASYNC_LAUNCHED;
+    }
+
+    void draft_async_finish(common_speculative_draft_params_vec & dparams) {
+        if (!async_active) {
+            return;
+        }
+        async_active = false;
+        dparams[0].result->clear();
+        llama_token ids[15];
+        int32_t * n_sel_ptr = async_pending.allow_short ? &async_n_selected : nullptr;
+        llama_decode_dflash_greedy_n_finish(params.ctx_dft, &async_pending, ids, n_sel_ptr);
+        finish_draft_block(0, 0, params.n_max + 1, true, ids, async_n_selected, dparams[0]);
     }
 };
 
@@ -4575,6 +4651,71 @@ bool common_speculative_finish_device_state(common_speculative * spec, const com
     return dflash2->finish_device_state(batch);
 }
 
+static void common_speculative_finalize_draft(
+        common_speculative * spec,
+        common_speculative_impl * impl,
+        llama_seq_id seq_id,
+        common_speculative_draft_params & dp) {
+    auto & result = *dp.result;
+    if (dp.drafting && !result.empty()) {
+        dp.drafting = false;
+        if (dp.n_max > 0 && (int) result.size() > dp.n_max) {
+            SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
+            result.resize(dp.n_max);
+            if (dp.result_q && !dp.result_q->empty()) {
+                dp.result_q->resize(dp.n_max);
+            }
+        }
+        if (!result.empty()) {
+            SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
+                    common_speculative_type_to_str(impl->type).c_str(), dp.prompt->size(),
+                    impl->n_call_draft, result.size());
+            spec->impl_last[seq_id] = impl;
+            impl->n_gen_drafts++;
+            impl->n_gen_tokens += result.size();
+        }
+    }
+}
+
+enum common_speculative_draft_async_status common_speculative_draft_async_start(
+        common_speculative * spec, int32_t & n_draft_expected) {
+    n_draft_expected = 0;
+    auto * dflash2 = common_speculative_single_dflash2(spec);
+    if (!dflash2) {
+        return COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED;
+    }
+    auto & dparams = spec->dparams;
+    GGML_ASSERT(!dparams[0].drafting || dparams[0].result->empty());
+
+    const int64_t t_start_us = ggml_time_us();
+    const auto status = dflash2->draft_async_start(dparams, n_draft_expected);
+    if (status == COMMON_SPECULATIVE_DRAFT_ASYNC_LAUNCHED) {
+        dflash2->n_call_draft++;
+        return status;
+    }
+    if (status == COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED) {
+        if (!dflash2->gen_perf) {
+            dflash2->t_draft_us += ggml_time_us() - t_start_us;
+        }
+        dflash2->n_call_draft++;
+        common_speculative_finalize_draft(spec, dflash2, 0, dparams[0]);
+        dparams[0].drafting = false;
+    }
+    return status;
+}
+
+void common_speculative_draft_async_finish(common_speculative * spec) {
+    auto * dflash2 = common_speculative_single_dflash2(spec);
+    GGML_ASSERT(dflash2);
+    auto & dparams = spec->dparams;
+    {
+        common_time_meas tm(dflash2->t_draft_us, !dflash2->gen_perf);
+        dflash2->draft_async_finish(dparams);
+    }
+    common_speculative_finalize_draft(spec, dflash2, 0, dparams[0]);
+    dparams[0].drafting = false;
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -4614,36 +4755,8 @@ void common_speculative_draft(common_speculative * spec) {
                 continue;
             }
 
-            auto & result = *dp.result;
-
             // a new draft has been sampled
-            if (dp.drafting && !result.empty()) {
-                dp.drafting = false;
-
-                if (dp.n_max > 0) {
-                    if (!result.empty() && (int) result.size() > dp.n_max) {
-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-                        result.resize(dp.n_max);
-
-                        // trim the candidates only if the drafter produced them (n-gram drafters do not)
-                        if (dp.result_q && !dp.result_q->empty()) {
-                            dp.result_q->resize(dp.n_max);
-                        }
-                    }
-                }
-
-                if (!result.empty()) {
-                    SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
-                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
-                            impl.get()->n_call_draft, result.size());
-
-                    // remember which implementation was used
-                    spec->impl_last[seq_id] = impl.get();
-
-                    impl->n_gen_drafts++;
-                    impl->n_gen_tokens += result.size();
-                }
-            }
+            common_speculative_finalize_draft(spec, impl.get(), seq_id, dp);
 
             if (dp.drafting) {
                 n_drafting++;

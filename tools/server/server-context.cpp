@@ -1174,7 +1174,7 @@ struct server_slot {
     }
 
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
-    void handle_last_sampled_token(server_batch & batch) {
+    void handle_last_sampled_token(server_batch & batch, bool defer_draft_tokens = false) {
         bool add_ok = true;
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
@@ -1226,7 +1226,9 @@ struct server_slot {
         GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled and draft tokens");
 
         prompt.tokens.push_back(tok_track);
-        prompt.tokens.insert(spec_draft);
+        if (!defer_draft_tokens) {
+            prompt.tokens.insert(spec_draft);
+        }
     }
 
     void release() {
@@ -1676,6 +1678,10 @@ private:
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
+    bool draft_async_active   = false;
+    bool draft_async_prepared = false;
+    int32_t draft_async_n     = 0;
+    std::vector<llama_token> draft_async_tokens;
 
     bool add_bos_token = true;
 
@@ -4297,7 +4303,28 @@ private:
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
                 batch.render(off, n_tokens);
+                if (draft_async_active && off == 0) {
+                    if (n_tokens == batch.size() && batch.size() == draft_async_n + 1) {
+                        draft_async_prepared = llama_decode_prepare(ctx_tgt, batch.view.get());
+                    }
+                    common_speculative_draft_async_finish(spec.get());
+                    auto & slot = slots.front();
+                    GGML_ASSERT((int32_t) slot.spec_draft.size() == draft_async_n);
+                    slot.prompt.tokens.insert(slot.spec_draft);
+                    for (int32_t i = 0; i < draft_async_n; ++i) {
+                        batch.tokens[1 + i].token   = slot.spec_draft[i];
+                        batch.view.tokens[1 + i].id = slot.spec_draft[i];
+                    }
+                    if (draft_async_prepared) {
+                        draft_async_tokens.resize(n_tokens);
+                        for (int32_t i = 0; i < n_tokens; ++i) {
+                            draft_async_tokens[i] = batch.tokens[i].token;
+                        }
+                    }
+                    draft_async_active = false;
+                }
                 bool ok = decode(n_batch, off);
+                draft_async_prepared = false;
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -4490,6 +4517,9 @@ private:
 
         // start populating the batch for this iteration
         batch.clear();
+        draft_async_active   = false;
+        draft_async_prepared = false;
+        draft_async_n        = 0;
 
         // track if given slot can be batched with slots already in the batch
         auto & slot_batched = batch.slot_batched;
@@ -4604,9 +4634,28 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
-            queue_tasks.yield_to_queue([&]() {
-                common_speculative_draft(spec.get());
-            });
+            auto async_status = COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED;
+            const bool can_overlap_draft =
+                slots.size() == 1 &&
+                drafting.size() == 1 &&
+                generating.size() == 1 &&
+                drafting.front() == generating.front() &&
+                batch.size() == 0 &&
+                params_base.loop_prefill_tail == 0 &&
+                drafting.front()->inp_embd.empty() &&
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                (!ctx_dft || ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART || common_speculative_manages_draft_kv(spec.get()));
+            if (can_overlap_draft) {
+                async_status = common_speculative_draft_async_start(spec.get(), draft_async_n);
+            }
+            if (async_status == COMMON_SPECULATIVE_DRAFT_ASYNC_LAUNCHED) {
+                draft_async_active = true;
+                drafting.front()->spec_draft.assign(draft_async_n, 0);
+            } else if (async_status == COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED) {
+                queue_tasks.yield_to_queue([&]() {
+                    common_speculative_draft(spec.get());
+                });
+            }
         }
 
         // make checkpoints if needed
@@ -4659,7 +4708,7 @@ private:
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
-            slot.handle_last_sampled_token(batch);
+            slot.handle_last_sampled_token(batch, draft_async_active);
         });
 
         // process in chunks of params.n_batch
@@ -5400,6 +5449,8 @@ private:
             }
             if (params_base.loop_prefill_tail > 0) {
                 ret = llama_decode_loop_prefill(ctx_tgt, batch.view.get(), batch.loop_prefill_prefix);
+            } else if (draft_async_prepared) {
+                ret = llama_decode_launch(ctx_tgt, draft_async_tokens.data(), (int32_t) draft_async_tokens.size());
             } else {
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             }
