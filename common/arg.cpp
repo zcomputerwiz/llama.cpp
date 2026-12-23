@@ -3286,7 +3286,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_startup());
     add_opt(common_arg(
         {"--vk-expert-layout"}, "COUNTS",
-        "40 comma-separated Vulkan Qwen4 expert cache slot counts (64..252 per layer, empty to reset to uniform)",
+        "40 comma-separated Vulkan Qwen4 expert cache slot counts (64..252 per layer, 256 to keep the layer in device memory, empty to reset to uniform)",
         [](common_params & params, const std::string & value) {
             if (!value.empty()) {
                 const auto parts = string_split<std::string>(value, ',');
@@ -3298,13 +3298,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                     }
                     size_t pos = 0;
                     const int slots = std::stoi(item, &pos);
-                    if (pos != item.size() || slots < 64 || slots > 252) {
+                    if (pos != item.size() || slots < 64 || (slots > 252 && slots != 256)) {
                         valid = false;
                         break;
                     }
                 }
                 if (!valid) {
-                    throw std::invalid_argument("--vk-expert-layout must be 40 comma-separated slot counts between 64 and 252");
+                    throw std::invalid_argument("--vk-expert-layout must be 40 comma-separated slot counts between 64 and 252, or 256");
                 }
             }
             params.startup_env["GGML_VK_EXPERT_LAYOUT"] = value;
