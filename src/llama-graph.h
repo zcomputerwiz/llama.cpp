@@ -988,7 +988,8 @@ struct llm_graph_params {
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset ||
-            cparams.dflash_max_tail != other.cparams.dflash_max_tail) {
+            cparams.dflash_max_tail != other.cparams.dflash_max_tail ||
+            cparams.draft_n_vocab   != other.cparams.draft_n_vocab) {
             return false;
         }
 
@@ -1224,6 +1225,9 @@ struct llm_graph_context {
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
+
+    // the part of the output matrix that a draft head scores, see llama_set_draft_n_vocab()
+    ggml_tensor * get_draft_head(ggml_tensor * output) const;
 
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(

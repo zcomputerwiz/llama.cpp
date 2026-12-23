@@ -34,6 +34,7 @@ struct llama_cparams {
 
     int32_t  nextn_layer_offset = 0;
     int32_t  dflash_max_tail    = 0;
+    int32_t  draft_n_vocab      = 0;     // see llama_set_draft_n_vocab()
 
     float rope_freq_base;
     float rope_freq_scale;

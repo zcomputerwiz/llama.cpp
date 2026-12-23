@@ -898,7 +898,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // raw logits are copied to the host with the full vocabulary size
+    bool all_sampled = true;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        all_sampled &= !ubatch.output[i] || samplers.count(ubatch.seq_id[i][0]) > 0;
+    }
+    cur = build_lora_mm(all_sampled ? get_draft_head(model.output) : model.output, cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

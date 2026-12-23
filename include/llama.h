@@ -1211,6 +1211,9 @@ extern "C" {
     // Cap the number of DFlash2 tail slots scored per draft block (0 = full model default).
     LLAMA_API void llama_set_dflash_max_tail(struct llama_context * ctx, int32_t max_tail);
 
+    // Score only the first n_vocab token ids in the MTP and DFlash2 draft heads (0 = all).
+    LLAMA_API void llama_set_draft_n_vocab(struct llama_context * ctx, int32_t n_vocab);
+
     // Output the normalized MTP head input (before lm_head) in h_nextn instead of the post-layer HC residual
     LLAMA_API void llama_set_embeddings_mtp_head(struct llama_context * ctx, bool value);
 

@@ -1926,6 +1926,13 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_draft_n_vocab(int32_t n_vocab) {
+    if (cparams.draft_n_vocab != n_vocab) {
+        cparams.draft_n_vocab = n_vocab;
+        sched_need_reserve = true;
+    }
+}
+
 void llama_context::set_dflash_max_tail(int32_t max_tail) {
     cparams.dflash_max_tail = std::max<int32_t>(0, max_tail);
 }
@@ -5396,6 +5403,10 @@ void llama_set_embeddings_layer_inp_for_draft(llama_context * ctx, uint32_t lid,
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
+}
+
+void llama_set_draft_n_vocab(llama_context * ctx, int32_t n_vocab) {
+    ctx->set_draft_n_vocab(n_vocab);
 }
 
 void llama_set_dflash_max_tail(llama_context * ctx, int32_t max_tail) {

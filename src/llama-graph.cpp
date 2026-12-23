@@ -1943,6 +1943,24 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+ggml_tensor * llm_graph_context::get_draft_head(ggml_tensor * output) const {
+    if (cparams.draft_n_vocab <= 0) {
+        return output;
+    }
+    // the samplers and the selector need at least top-k candidates
+    const int64_t n = std::max<int64_t>({ cparams.draft_n_vocab, 256, hparams.dflash_selector_top_k });
+
+    ggml_backend_meta_split_state ss = {};
+    size_t n_devs = 0;
+    // a view loses the scales, the split and a private data layout (extra), and the scheduler copies views of host weights to the device
+    if (n >= output->ne[1] || output->extra || output->buffer == nullptr || ggml_backend_buffer_is_host(output->buffer) ||
+            get_weight_scale(output) || get_input_scale(output) || (hdmd && hdmd->rot.count(output)) ||
+            ggml_backend_meta_tensor_split_state(output, &ss, &n_devs)) {
+        return output;
+    }
+    return ggml_view_2d(ctx0, output, output->ne[0], n, output->nb[1], 0);
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
