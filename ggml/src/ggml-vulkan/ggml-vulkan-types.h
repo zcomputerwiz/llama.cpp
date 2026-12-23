@@ -736,6 +736,8 @@ struct vk_device_struct {
     // Lock order is device->mutex -> compile_mutex, never the reverse.
     std::mutex compile_mutex;
     std::condition_variable compile_cv;
+    std::atomic<uint32_t> n_compiled {0};
+    std::atomic<int64_t>  t_compile_us {0};
 
     uint32_t debug_cmdbuf_idx {};
 

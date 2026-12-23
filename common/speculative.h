@@ -53,6 +53,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+// run the target (and the draft, if spec is not null) at the batch sizes used later, so that Vulkan compiles its shaders now
+// clears the memory of all contexts, call before the first request
+void common_speculative_warmup(common_speculative * spec, const common_params_speculative & params, llama_context * ctx_tgt);
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it

@@ -2124,6 +2124,12 @@ private:
             model_dft = nullptr;
         }
 
+        // the compiled shaders stay in the process after a sleep
+        if (params_base.warmup && !is_resume && !params_base.embedding && params_base.n_gpu_layers != 0 &&
+                llama_model_has_decoder(model_tgt) && !llama_model_has_encoder(model_tgt)) {
+            common_speculative_warmup(spec.get(), params_base.speculative, ctx_tgt);
+        }
+
 #ifdef LLAMA_SERVER_EXPERT_PREDICTOR
         forecast.reset();
         if (slots.size() == 1 && ctx_dft && model_dft && params_base.speculative.draft.n_max <= 7 &&

@@ -4506,6 +4506,148 @@ void common_speculative_free(common_speculative * spec) {
     delete spec;
 }
 
+void common_speculative_warmup(common_speculative * spec, const common_params_speculative & params, llama_context * ctx_tgt) {
+    const llama_model * model_tgt = llama_get_model(ctx_tgt);
+
+    // only Vulkan compiles its shaders on first use
+    bool has_vulkan = false;
+    for (int32_t i = 0; i < llama_model_n_devices(model_tgt); ++i) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(llama_model_get_device(model_tgt, i));
+        has_vulkan = has_vulkan || (reg && std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0);
+    }
+    if (!has_vulkan) {
+        return;
+    }
+
+    // the n-gram drafters use no shaders and would remember the dummy tokens
+    std::vector<common_speculative_impl *> impls;
+    if (spec) {
+        for (auto & impl : spec->impls) {
+            if (impl->type < COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) {
+                impls.push_back(impl.get());
+            }
+        }
+    }
+
+    llama_context * ctx_dft = impls.empty() ? nullptr : params.draft.ctx_dft;
+    llama_context * ctx_mtp = impls.empty() ? nullptr : params.draft.ctx_mtp;
+
+    const llama_seq_id seq_id   = 0;
+    const int32_t      n_ubatch = (int32_t) std::min(llama_n_ubatch(ctx_tgt), 512u);
+
+    // mat-vec shaders have a variant for each batch size up to 8, matmul shaders for up to 32, up to 64 and larger
+    const int32_t n_max    = std::min({ common_speculative_n_max(spec), 7, n_ubatch - 1 });
+    const int32_t n_prompt = std::min(n_ubatch, 16);
+
+    if (n_ubatch + 64 + (n_max + 1) * (n_max + 1) + common_speculative_n_max(spec) >= (int32_t) llama_n_ctx_seq(ctx_tgt)) {
+        LOG_WRN("%s: the context is too small, skipping\n", __func__);
+        return;
+    }
+
+    LOG_INF("%s: preparing prompt and draft batch sizes, slow on the first run while the GPU driver compiles shaders\n", __func__);
+
+    const int64_t t_start_us = ggml_time_us();
+
+    llama_token id = llama_vocab_bos(llama_model_get_vocab(model_tgt));
+    if (id == LLAMA_TOKEN_NULL) {
+        id = 0;
+    }
+
+    common_batch batch(ctx_tgt);
+    llama_tokens past;
+
+    const auto eval = [&](int32_t n, bool all_outputs) {
+        batch.clear();
+        for (int32_t i = 0; i < n; ++i) {
+            batch.add(id, (llama_pos) past.size(), seq_id, all_outputs || i == n - 1);
+            past.push_back(id);
+        }
+        bool ok = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0;
+        for (auto * impl : impls) {
+            ok = ok && impl->process(batch);
+        }
+        return ok;
+    };
+
+    const auto reset = [&]() {
+        for (auto * ctx : { ctx_tgt, ctx_dft, ctx_mtp }) {
+            if (ctx) {
+                llama_synchronize(ctx);
+                llama_memory_clear(llama_get_memory(ctx), true);
+            }
+        }
+        for (auto * impl : impls) {
+            impl->reset_state(seq_id);
+        }
+        past.clear();
+    };
+
+    const auto start = [&]() {
+        reset();
+        const bool ok = eval(n_prompt, false);
+        for (auto * impl : impls) {
+            impl->begin(seq_id, past);
+        }
+        return ok;
+    };
+
+    bool ok = true;
+    for (const int32_t n : { 48, n_ubatch }) {
+        ok = ok && (n > n_ubatch || eval(n, false));
+    }
+    ok = ok && start();
+
+    for (int32_t n = n_max; ok && n >= 0; --n) {
+        size_t n_draft = n;
+
+        for (auto * impl : impls) {
+            llama_tokens draft;
+            std::vector<std::vector<llama_token_data>> draft_q;
+
+            auto & dp = common_speculative_get_draft_params(spec, seq_id);
+            dp = {};
+            dp.drafting = true;
+            dp.pos0     = (llama_pos) past.size();
+            dp.id_last  = id;
+            dp.prompt   = &past;
+            dp.result   = &draft;
+            dp.result_q = params.draft.probabilistic ? &draft_q : nullptr;
+            impl->draft(spec->dparams);
+            dp = {};
+
+            n_draft = std::min(n_draft, draft.size());
+
+            if (ctx_dft && !impl->manages_draft_kv()) {
+                llama_memory_clear(llama_get_memory(ctx_dft), false);
+            }
+        }
+
+        // verify n tokens, the content does not matter
+        ok = eval(n + 1, true);
+        for (auto * impl : impls) {
+            impl->accept(seq_id, (uint16_t) n_draft, false);
+        }
+
+        // more tokens were verified than drafted, the drafter cannot continue from here
+        if (ok && n > 0 && n_draft < (size_t) n) {
+            ok = start();
+        }
+    }
+
+    reset();
+    for (auto * ctx : { ctx_tgt, ctx_dft, ctx_mtp }) {
+        if (ctx) {
+            llama_perf_context_reset(ctx);
+        }
+    }
+
+    if (ok) {
+        LOG_INF("%s: done in %.2f s (--no-warmup to disable)\n", __func__, (ggml_time_us() - t_start_us) / 1e6);
+    } else {
+        LOG_WRN("%s: failed, shaders may compile during the first requests\n", __func__);
+    }
+}
+
 common_speculative_draft_params & common_speculative_get_draft_params(
         common_speculative * spec,
         llama_seq_id seq_id) {

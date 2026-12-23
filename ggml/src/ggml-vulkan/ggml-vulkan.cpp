@@ -4866,10 +4866,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // at the end to flip compile_pending/compiled and notify waiters.
     if (has_claimed_task) {
         auto & task = claimed_task;
+        const int64_t t_start_us = ggml_time_us();
         ggml_vk_create_pipeline_func(device, task.pipeline, task.spv_size, task.spv_data,
                                      task.entrypoint, task.parameter_count, task.wg_denoms,
                                      task.specialization_constants, task.disable_robustness,
                                      task.require_full_subgroups, task.required_subgroup_size);
+        device->t_compile_us += ggml_time_us() - t_start_us;
+        device->n_compiled++;
     }
 
     // Another thread may be compiling the pipeline we need; block on it here.
@@ -16568,6 +16571,21 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
+// Logs the shaders that were compiled since the last call
+static void ggml_vk_log_compiled(vk_device & device) {
+    const uint32_t n_compiled = device->n_compiled.exchange(0);
+    if (n_compiled == 0) {
+        return;
+    }
+    const double t_ms = device->t_compile_us.exchange(0) / 1000.0;
+    // the driver cache makes most compiles fast, warn only when the stall is visible
+    if (t_ms >= 500.0) {
+        GGML_LOG_WARN("ggml_vulkan: compiled %u shaders in %.0f ms on %s\n", n_compiled, t_ms, device->name.c_str());
+    } else {
+        GGML_LOG_INFO("ggml_vulkan: compiled %u shaders in %.0f ms on %s\n", n_compiled, t_ms, device->name.c_str());
+    }
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -17079,6 +17097,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     if (!ctx->device->support_async) {
         ggml_vk_synchronize(ctx);
     }
+
+    ggml_vk_log_compiled(ctx->device);
 
     return GGML_STATUS_SUCCESS;
 
