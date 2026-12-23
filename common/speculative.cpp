@@ -3222,6 +3222,12 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         this->params.n_min = std::min(this->params.n_min, this->params.n_max);
         this->n_max        = this->params.n_max;
 
+        // slots past the last drafted token cost time and do not improve acceptance
+        // the longest draft keeps the trained size, the CUDA shadow check needs it
+        if (this->params.n_max < block_size - 1) {
+            block_size = std::min(block_size, std::max(4, this->params.n_max));
+        }
+
         const int32_t n_tail_max = std::min<int32_t>((int32_t) tail_slots, std::max<int32_t>(0, this->params.n_max - 1));
         llama_set_dflash_max_tail(this->params.ctx_dft, n_tail_max);
 
