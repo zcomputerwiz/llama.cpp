@@ -7889,6 +7889,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 }
 
+static bool ggml_vk_mmvq_needs_long_rows(ggml_type type) {
+    return type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
+           type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q6_K;
+}
+
 static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type) {
     if (device->mmvq_mode == 1) {
         return true;
@@ -7897,9 +7902,14 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     }
 
     // q6_k only has 2-byte alignment which makes it somewhat problematic,
-    // using MMVQ is only a win on Intel.
-    bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL;
+    // using MMVQ is only a win on Intel, and on AMD from 3 columns.
+    bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL || (device->vendor_id == VK_VENDOR_ID_AMD && n >= 3);
     if (src0_type == GGML_TYPE_Q6_K && !mmvq_q6) {
+        return false;
+    }
+
+    // Short rows leave half of the MMVQ threads idle, the dequant shader is faster
+    if (device->vendor_id == VK_VENDOR_ID_AMD && k < 2048 && ggml_vk_mmvq_needs_long_rows(src0_type)) {
         return false;
     }
 
@@ -8749,6 +8759,12 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
                ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
                get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 && get_misalign_bytes(ctx, dst) == 0) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);
+    // Short rows leave most mat-vec threads idle, the matrix path is faster on AMD from 4 columns
+    } else if (ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->num_additional_fused_ops == 0 && dst->src[2] == nullptr &&
+               src0->ne[0] <= 256 && dst->ne[1] >= 4 && dst->ne[1] <= mul_mat_vec_max_cols &&
+               ggml_vk_dim01_contiguous(src0) && ggml_vk_dim01_contiguous(src1) &&
+               (uint64_t) dst->ne[0] <= ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
+        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, false);
     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
     // when ne12 and ne13 are one.
     } else if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && src1->ne[2] * src1->ne[3] == 1)) &&
@@ -9164,6 +9180,11 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
     bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne12, ne10, src0->type);
+
+    // This path runs one column per dispatch, MMVQ for q6_k needs several columns to win on AMD
+    if (ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->mmvq_mode != 1 && src0->type == GGML_TYPE_Q6_K) {
+        quantize_y = false;
+    }
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
