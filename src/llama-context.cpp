@@ -1762,6 +1762,7 @@ bool llama_context::h_nextn_dev_alloc() {
         h_nextn_dev     = nullptr;
         h_nextn_dev_dev = nullptr;
         h_nextn_backend = nullptr;
+        h_nextn_host_rows = 0;
         buf_h_nextn_dev.reset();
         ctx_h_nextn_dev.reset();
         ev_h_nextn_written_recorded = false;
@@ -1837,6 +1838,12 @@ bool llama_context::set_embeddings_nextn_dev(bool value) {
 bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) {
     if (h_nextn_dev == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > h_nextn_dev->ne[1]) {
         return false;
+    }
+    if (row0 + n_rows <= h_nextn_host_rows) {
+        synchronize();
+        const int64_t n_embd = h_nextn_dev->ne[0];
+        std::copy_n(embd_nextn.data + row0*n_embd, n_rows*n_embd, out);
+        return true;
     }
     if (ev_h_nextn_written_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_written.get());
@@ -2837,6 +2844,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
+    // speculative decoding reads the rows of small target batches, copy them with the decode to save a transfer later. One sequence keeps the batch order
+    const bool copy_h_nextn = write_h_nextn && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.n_seq_max == 1 && n_tokens_all <= 32;
+    h_nextn_host_rows = 0;
 
     do {
         const auto & ubatch = mctx->get_ubatch();
@@ -3005,7 +3015,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
 
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && (!write_h_nextn || copy_h_nextn)) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(active_sched(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
@@ -3107,6 +3117,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
     if (write_h_nextn) {
         ggml_backend_event_record(ev_h_nextn_written.get(), h_nextn_backend);
         ev_h_nextn_written_recorded = true;
+        h_nextn_host_rows = copy_h_nextn && embd_nextn.data && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE ? n_tokens_all : 0;
     }
     if (state_src) {
         if (state_backend) {

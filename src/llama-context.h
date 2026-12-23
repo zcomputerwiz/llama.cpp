@@ -537,6 +537,7 @@ private:
     ggml_tensor *           h_nextn_dev = nullptr;
     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
     ggml_backend_t          h_nextn_backend = nullptr;
+    int64_t                 h_nextn_host_rows = 0; // rows of the last decode that are also in embd_nextn
     ggml_backend_event_ptr  ev_h_nextn_written;
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
