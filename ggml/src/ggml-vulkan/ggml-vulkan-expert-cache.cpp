@@ -192,7 +192,8 @@ static bool parse_layout(const char * layout, int default_slots, int out_slots[k
     for (int l = 0; l < kLayers; ++l) {
         char * end = nullptr;
         long val = strtol(layout, &end, 10);
-        if (val < kMinSlots || val > kMaxSlots || *end != (l + 1 == kLayers ? '\0' : ',')) {
+        // kExperts slots: the layer stays in device memory and is not cached
+        if (val < kMinSlots || (val > kMaxSlots && val != kExperts) || *end != (l + 1 == kLayers ? '\0' : ',')) {
             return false;
         }
         out_slots[l] = int(val);
@@ -223,6 +224,10 @@ void ggml_vk_expert_cache_stats() {
         std::string fills;
         vk_route_state state = {};
         for (int l = 0; l < kLayers; ++l) {
+            if (!store->layers[l].state_buf) {
+                fills += l ? ",0" : "0";
+                continue;
+            }
             ggml_vk_buffer_read(store->layers[l].state_buf, 0, &state, sizeof(state));
             if (!fills.empty()) {
                 fills += ',';
@@ -317,6 +322,9 @@ ggml_backend_buffer_t ggml_vk_place_experts(ggml_context * ctx, ggml_backend_buf
         for (int l = 0; l < kLayers; ++l) {
             auto & lc = store->layers[l];
             lc.slots = layer_slots[l];
+            if (lc.slots == kExperts) {
+                continue;
+            }
             lc.state_buf = ggml_vk_create_buffer_device(device, sizeof(vk_route_state));
             ggml_vk_buffer_memset(lc.state_buf, 0, 0, sizeof(vk_route_state));
             store->total_device_bytes += sizeof(vk_route_state);
@@ -387,7 +395,7 @@ ggml_backend_buffer_t ggml_vk_place_experts(ggml_context * ctx, ggml_backend_buf
 
     auto * buffer = ggml_backend_buffer_init(buft, iface, store.get(), store->total_device_bytes);
     for (int l = 0; l < kLayers; ++l) {
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < 3 && layer_slots[l] != kExperts; ++k) {
             auto * t = tensors[l][k];
             t->buffer = buffer;
             t->data = store->layers[l].planes[k].host_ptr;
