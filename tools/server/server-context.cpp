@@ -839,6 +839,7 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    common_speculative_tree spec_tree = {};
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -1217,16 +1218,24 @@ struct server_slot {
 
             auto pos0 = prompt.tokens.pos_next();
 
-            add_ok &= batch.add(id, sampled, pos0++, true, false);
-            for (auto token : spec_draft) {
-                add_ok &= batch.add(this->id, token, pos0++, true, false);
+            if (spec_tree.n_nodes > 1 && spec_tree.n_nodes == (int32_t) spec_draft.size() + 1) {
+                llama_set_verify_tree(ctx_tgt, spec_tree.parents, spec_tree.n_nodes);
+                add_ok &= batch.add(id, sampled, pos0, true, false);
+                for (int32_t i = 1; i < spec_tree.n_nodes; ++i) {
+                    add_ok &= batch.add(this->id, spec_tree.tokens[i], pos0 + spec_tree.depths[i], true, false);
+                }
+            } else {
+                add_ok &= batch.add(id, sampled, pos0++, true, false);
+                for (auto token : spec_draft) {
+                    add_ok &= batch.add(this->id, token, pos0++, true, false);
+                }
             }
         }
 
         GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled and draft tokens");
 
         prompt.tokens.push_back(tok_track);
-        if (!defer_draft_tokens) {
+        if (!defer_draft_tokens && spec_tree.n_nodes <= 1) {
             prompt.tokens.insert(spec_draft);
         }
     }
@@ -1680,8 +1689,10 @@ private:
     common_speculative_ptr spec;
     bool draft_async_active   = false;
     bool draft_async_prepared = false;
+    bool draft_async_is_tree  = false;
     int32_t draft_async_n     = 0;
     std::vector<llama_token> draft_async_tokens;
+    std::vector<llama_pos>   draft_async_pos;
 
     bool add_bos_token = true;
 
@@ -4304,16 +4315,43 @@ private:
 
                 batch.render(off, n_tokens);
                 if (draft_async_active && off == 0) {
+                    static const bool draft_tree_env = [] {
+                        const char * value = std::getenv("LLAMA_MUSE_DRAFT_TREE");
+                        return value && std::atoi(value) != 0;
+                    }();
                     if (n_tokens == batch.size() && batch.size() == draft_async_n + 1) {
+                        if (draft_tree_env && draft_async_n == 15) {
+                            static const int32_t dummy_parents[16] = { -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
+                            llama_set_verify_tree(ctx_tgt, dummy_parents, 16);
+                        }
                         draft_async_prepared = llama_decode_prepare(ctx_tgt, batch.view.get());
                     }
                     common_speculative_draft_async_finish(spec.get());
                     auto & slot = slots.front();
                     GGML_ASSERT((int32_t) slot.spec_draft.size() == draft_async_n);
-                    slot.prompt.tokens.insert(slot.spec_draft);
-                    for (int32_t i = 0; i < draft_async_n; ++i) {
-                        batch.tokens[1 + i].token   = slot.spec_draft[i];
-                        batch.view.tokens[1 + i].id = slot.spec_draft[i];
+                    draft_async_is_tree = false;
+                    if (const auto * tree = common_speculative_get_draft_tree(spec.get())) {
+                        if (tree->n_nodes == draft_async_n + 1) {
+                            draft_async_is_tree = true;
+                            slot.spec_tree = *tree;
+                            const llama_pos pos0 = slot.prompt.tokens.pos_next() - 1;
+                            draft_async_pos.resize(n_tokens);
+                            draft_async_pos[0] = pos0;
+                            for (int32_t i = 0; i < draft_async_n; ++i) {
+                                const llama_pos p = pos0 + tree->depths[1 + i];
+                                draft_async_pos[1 + i] = p;
+                                batch.tokens[1 + i].token       = slot.spec_draft[i];
+                                batch.view.tokens[1 + i].id     = slot.spec_draft[i];
+                                batch.view.tokens[1 + i].pos[0] = p;
+                            }
+                        }
+                    }
+                    if (!draft_async_is_tree) {
+                        slot.prompt.tokens.insert(slot.spec_draft);
+                        for (int32_t i = 0; i < draft_async_n; ++i) {
+                            batch.tokens[1 + i].token   = slot.spec_draft[i];
+                            batch.view.tokens[1 + i].id = slot.spec_draft[i];
+                        }
                     }
                     if (draft_async_prepared) {
                         draft_async_tokens.resize(n_tokens);
@@ -4325,6 +4363,7 @@ private:
                 }
                 bool ok = decode(n_batch, off);
                 draft_async_prepared = false;
+                draft_async_is_tree  = false;
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -4519,6 +4558,7 @@ private:
         batch.clear();
         draft_async_active   = false;
         draft_async_prepared = false;
+        draft_async_is_tree  = false;
         draft_async_n        = 0;
 
         // track if given slot can be batched with slots already in the batch
@@ -4708,6 +4748,14 @@ private:
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
+            slot.spec_tree.n_nodes = 0;
+            if (spec && !draft_async_active && !slot.spec_draft.empty()) {
+                if (const auto * tree = common_speculative_get_draft_tree(spec.get())) {
+                    if (tree->n_nodes == (int32_t) slot.spec_draft.size() + 1) {
+                        slot.spec_tree = *tree;
+                    }
+                }
+            }
             slot.handle_last_sampled_token(batch, draft_async_active);
         });
 
@@ -5436,8 +5484,10 @@ private:
             const char * value = std::getenv("LLAMA_DMTP_DEVICE_STATE_EARLY");
             return value == nullptr || (value[0] == '1' && value[1] == '\0');
         }();
+        const bool is_tree_batch = slots.size() == 1 && slots.front().spec_tree.n_nodes > 1;
         const bool queue_device_state = dmtp_device_state_early && slots.size() == 1 &&
-            slots.front().state == SLOT_STATE_GENERATING && !slots.front().spec_draft.empty();
+            slots.front().state == SLOT_STATE_GENERATING && !slots.front().spec_draft.empty() &&
+            !is_tree_batch;
         std::optional<bool> device_state;
         int ret = 0;
         // yield to the queue, so we can still handle metrics tasks while decoding
@@ -5450,7 +5500,12 @@ private:
             if (params_base.loop_prefill_tail > 0) {
                 ret = llama_decode_loop_prefill(ctx_tgt, batch.view.get(), batch.loop_prefill_prefix);
             } else if (draft_async_prepared) {
-                ret = llama_decode_launch(ctx_tgt, draft_async_tokens.data(), (int32_t) draft_async_tokens.size());
+                if (draft_async_is_tree) {
+                    ret = llama_decode_launch_tree(ctx_tgt, draft_async_tokens.data(), draft_async_pos.data(),
+                            slots.front().spec_tree.parents, (int32_t) draft_async_tokens.size());
+                } else {
+                    ret = llama_decode_launch(ctx_tgt, draft_async_tokens.data(), (int32_t) draft_async_tokens.size());
+                }
             } else {
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             }
@@ -5518,7 +5573,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (spec && !is_tree_batch) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = device_state.has_value()
@@ -5721,7 +5776,48 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                const bool use_tree_verify = (slot.spec_tree.n_nodes > 1 && slot.spec_tree.n_nodes == (int32_t) spec_i_batch.size());
+                uint32_t tree_accept_mask = 1u;
+                if (use_tree_verify) {
+                    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
+                    // handle_last_sampled_token already pushed the anchor token into prompt.tokens
+                    const llama_pos pos0 = slot.prompt.tokens.pos_next() - 1;
+                    int32_t accepted_rows[16];
+                    llama_pos accepted_pos[16];
+                    llama_token tree_target_next[16];
+                    for (int32_t i = 0; i < 16; ++i) {
+                        tree_target_next[i] = -1;
+                    }
+                    int32_t n_accepted_nodes = 0;
+                    int32_t cur = 0;
+                    while (true) {
+                        accepted_rows[n_accepted_nodes] = spec_i_batch[cur];
+                        accepted_pos[n_accepted_nodes]  = pos0 + slot.spec_tree.depths[cur];
+                        n_accepted_nodes++;
+                        const llama_token t = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[cur], false);
+                        tree_target_next[cur] = t;
+                        common_sampler_accept(slot.smpl.get(), t, true);
+                        accepted.push_back(t);
+                        if (llama_vocab_is_eog(vocab, t)) {
+                            break;
+                        }
+                        int32_t next_node = -1;
+                        for (int32_t c = cur + 1; c < slot.spec_tree.n_nodes; ++c) {
+                            if (slot.spec_tree.parents[c] == cur && slot.spec_tree.tokens[c] == t) {
+                                next_node = c;
+                                break;
+                            }
+                        }
+                        if (next_node < 0) {
+                            break;
+                        }
+                        tree_accept_mask |= (1u << next_node);
+                        cur = next_node;
+                    }
+                    common_speculative_record_tree_result(spec.get(), tree_accept_mask, tree_target_next, slot.spec_tree.n_nodes);
+                    llama_commit_verify_tree(slot.ctx_tgt, slot.id, tree_accept_mask);
+                    common_speculative_process_tree(spec.get(), slot.id, accepted_rows, accepted_pos, n_accepted_nodes);
+                } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
@@ -5805,13 +5901,19 @@ private:
             }
 
             // add accepted tokens to the prompt
-            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
-            slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+            if (slot.spec_tree.n_nodes > 1) {
+                slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
+                slot.sampled = ids.back();
+                slot.spec_tree.n_nodes = 0;
+            } else {
+                slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+                slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
-            slot.sampled = ids.back(); // last accepted token
-            SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
+                slot.sampled = ids.back(); // last accepted token
+                SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;

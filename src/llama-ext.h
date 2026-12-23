@@ -36,9 +36,18 @@ LLAMA_API int32_t llama_decode_dflash_greedy_n_start(struct llama_context * ctx,
 LLAMA_API int32_t llama_decode_dflash_greedy_n_finish(struct llama_context * ctx,
         const struct llama_dflash_greedy_pending * pending, llama_token * ids, int32_t * n_selected);
 
+LLAMA_API int32_t llama_decode_dflash_lattice_start(struct llama_context * ctx, struct llama_batch_ext * batch);
+LLAMA_API int32_t llama_decode_dflash_lattice_finish(struct llama_context * ctx);
+
 // Prepare a single-ubatch token verification decode ahead of launching, then patch token IDs and compute.
 LLAMA_API bool llama_decode_prepare(struct llama_context * ctx, const struct llama_batch_ext * batch);
 LLAMA_API int32_t llama_decode_launch(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens);
+LLAMA_API int32_t llama_decode_launch_tree(struct llama_context * ctx, const llama_token * tokens,
+        const llama_pos * pos, const int32_t * parents, int32_t n_tokens);
+
+// Configure a fixed-size verification tree (up to 32 nodes) for the next decode, then drop rejected KV cells.
+LLAMA_API void llama_set_verify_tree(struct llama_context * ctx, const int32_t * parents, int32_t n_nodes);
+LLAMA_API void llama_commit_verify_tree(struct llama_context * ctx, llama_seq_id seq_id, uint32_t accept_mask);
 
 // Decode one server prefill batch with an explicit Qwen4 loop depth.
 LLAMA_API int32_t llama_decode_loop_prefill(struct llama_context * ctx, struct llama_batch_ext * batch, bool prefix);

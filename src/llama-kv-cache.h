@@ -141,6 +141,9 @@ public:
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void copy_layer_state(int32_t src_il, int32_t dst_il) override;
     void set_qwen4_kv_options(uint32_t bucket_size, int8_t lookahead) override;
+    void set_verify_tree(const int32_t * parents, int32_t n_nodes);
+    void update_verify_tree(llama_seq_id seq_id, const llama_pos * pos, const int32_t * parents, int32_t n_nodes, uint32_t * out_mask);
+    void commit_verify_tree(llama_seq_id seq_id, uint32_t accept_mask);
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
@@ -357,6 +360,11 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    int32_t  tree_n = 0;
+    uint32_t tree_mask[32] = {};
+    uint32_t last_tree_cells[32] = {};
+    bool     tree_cells_valid = false;
 
     size_t total_size() const;
 

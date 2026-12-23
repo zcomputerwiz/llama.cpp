@@ -435,6 +435,66 @@ void llama_kv_cache::clear(bool data) {
     }
 }
 
+void llama_kv_cache::set_verify_tree(const int32_t * parents, int32_t n_nodes) {
+    if (!parents || n_nodes <= 0) {
+        tree_n = 0;
+        tree_cells_valid = false;
+        return;
+    }
+    GGML_ASSERT(n_nodes <= 32);
+    tree_n = n_nodes;
+    tree_cells_valid = false;
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        uint32_t m = (1u << i);
+        int32_t p = parents[i];
+        while (p >= 0 && p < i) {
+            m |= (1u << p);
+            p = parents[p];
+        }
+        tree_mask[i] = m;
+    }
+}
+
+void llama_kv_cache::update_verify_tree(llama_seq_id seq_id, const llama_pos * pos, const int32_t * parents, int32_t n_nodes, uint32_t * out_mask) {
+    GGML_ASSERT(n_nodes > 0 && n_nodes <= 32);
+    tree_n = n_nodes;
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        uint32_t m = (1u << i);
+        int32_t p = parents[i];
+        while (p >= 0 && p < i) {
+            m |= (1u << p);
+            p = parents[p];
+        }
+        tree_mask[i] = m;
+        if (out_mask) {
+            out_mask[i] = m;
+        }
+    }
+    if (tree_cells_valid && seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()) {
+        auto & cells = v_cells[seq_to_stream[seq_id]];
+        for (int32_t i = 0; i < n_nodes; ++i) {
+            cells.pos_set_raw(last_tree_cells[i], pos[i]);
+        }
+    }
+}
+
+void llama_kv_cache::commit_verify_tree(llama_seq_id seq_id, uint32_t accept_mask) {
+    if (tree_cells_valid && tree_n > 0 && seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()) {
+        auto & cells = v_cells[seq_to_stream[seq_id]];
+        auto & head  = v_heads[seq_to_stream[seq_id]];
+        for (int32_t i = 0; i < tree_n; ++i) {
+            if (!((accept_mask >> i) & 1)) {
+                const uint32_t cell = last_tree_cells[i];
+                if (cells.seq_rm(cell, seq_id) && cell < head) {
+                    head = cell;
+                }
+            }
+        }
+    }
+    tree_n = 0;
+    tree_cells_valid = false;
+}
+
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -1192,6 +1252,15 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     }
 
     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
+
+    if (tree_n > 0 && sinfo.n_stream() == 1 && (int32_t) sinfo.size() == tree_n) {
+        for (int32_t ii = 0; ii < tree_n; ++ii) {
+            last_tree_cells[ii] = sinfo.idxs[0][ii];
+        }
+        tree_cells_valid = true;
+    } else {
+        tree_cells_valid = false;
+    }
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
@@ -2100,7 +2169,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             logged = true;
         }
         const uint32_t nk = attn_mask.n_kv;
-        GGML_ASSERT(pos->ne[0] == int64_t(nk) + ubatch->n_tokens);
+        const bool has_tree_buf = (pos->ne[0] == int64_t(nk) + 2*int64_t(ubatch->n_tokens));
+        GGML_ASSERT(pos->ne[0] == int64_t(nk) + ubatch->n_tokens || has_tree_buf);
         const auto seq = ubatch->seq_id[0][0];
         const auto & cells = v_cells.at(seq_to_stream[seq]);
         const auto & bits = cells.seq_bits_get(seq);
@@ -2129,6 +2199,22 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             }
         }
         std::memcpy(out+nk, ubatch->pos, ubatch->n_tokens*sizeof(int32_t));
+        if (has_tree_buf) {
+            auto * out_mask = out + nk + ubatch->n_tokens;
+            if (tree_cells_valid && tree_n == (int32_t) ubatch->n_tokens) {
+                for (int32_t j = 0; j < tree_n; ++j) {
+                    const uint32_t cell = last_tree_cells[j];
+                    if (cell < nk) {
+                        out[cell] = -(2 + j);
+                    }
+                    out_mask[j] = (int32_t) tree_mask[j];
+                }
+            } else {
+                for (uint32_t q = 0; q < ubatch->n_tokens; ++q) {
+                    out_mask[q] = 0;
+                }
+            }
+        }
         return;
     }
 
@@ -2194,8 +2280,34 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         if (dst->type == GGML_TYPE_F16) {
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+            if (tree_cells_valid && tree_n == (int32_t) n_tokens && n_stream == 1) {
+                auto * data = (ggml_fp16_t *) dst->data;
+                const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+                const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+                for (int32_t qi = 0; qi < tree_n; ++qi) {
+                    auto * row = data + int64_t(qi) * n_kv;
+                    for (int32_t kj = 0; kj < tree_n; ++kj) {
+                        const uint32_t cell = last_tree_cells[kj];
+                        if (cell < (uint32_t) n_kv) {
+                            row[cell] = ((tree_mask[qi] >> kj) & 1) ? zero : ninf;
+                        }
+                    }
+                }
+            }
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+            if (tree_cells_valid && tree_n == (int32_t) n_tokens && n_stream == 1) {
+                auto * data = (float *) dst->data;
+                for (int32_t qi = 0; qi < tree_n; ++qi) {
+                    auto * row = data + int64_t(qi) * n_kv;
+                    for (int32_t kj = 0; kj < tree_n; ++kj) {
+                        const uint32_t cell = last_tree_cells[kj];
+                        if (cell < (uint32_t) n_kv) {
+                            row[cell] = ((tree_mask[qi] >> kj) & 1) ? 0.0f : -INFINITY;
+                        }
+                    }
+                }
+            }
         }
 
         //const int64_t t_end = ggml_time_us();

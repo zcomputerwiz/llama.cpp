@@ -9,6 +9,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -6002,12 +6003,71 @@ bool llama_context::decode_prepare(const llama_batch_ext & batch_inp) {
     return true;
 }
 
-int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens) {
+int32_t llama_decode_dflash_lattice_start(llama_context * ctx, llama_batch_ext * batch) {
+    return ctx->decode(*batch, llama_loop_prefill_mode::legacy, nullptr);
+}
+
+int32_t llama_decode_dflash_lattice_finish(llama_context * ctx) {
+    ctx->synchronize();
+    return 0;
+}
+
+int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens,
+        const llama_pos * pos, const int32_t * parents) {
     GGML_ASSERT(verify_prep.valid && n_tokens == (int32_t) verify_prep.n_tokens_all);
     auto prep = std::move(verify_prep);
     verify_prep = {};
 
     std::memcpy(prep.ubatch.token, tokens, (size_t) n_tokens * sizeof(llama_token));
+
+    if (pos && parents) {
+        GGML_ASSERT(n_tokens <= 32);
+        std::memcpy(prep.ubatch.pos, pos, (size_t) n_tokens * sizeof(llama_pos));
+        uint32_t mask[32] = {};
+        const llama_seq_id seq_id = prep.ubatch.seq_id[0][0];
+        auto * mem = get_memory();
+        if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+            if (iswa->get_base()) {
+                iswa->get_base()->update_verify_tree(seq_id, pos, parents, n_tokens, mask);
+            }
+            if (iswa->get_swa()) {
+                iswa->get_swa()->update_verify_tree(seq_id, pos, parents, n_tokens, mask);
+            }
+        } else if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
+            kv->update_verify_tree(seq_id, pos, parents, n_tokens, mask);
+        }
+
+        ggml_cgraph * gf = prep.res->get_gf();
+        if (ggml_tensor * t_pos = ggml_graph_get_tensor(gf, "inp_pos")) {
+            const size_t nbytes = (size_t) n_tokens * sizeof(int32_t);
+            ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(active_sched(), t_pos);
+            if (bk) {
+                ggml_backend_tensor_set_async(bk, t_pos, pos, 0, nbytes);
+            } else {
+                ggml_backend_tensor_set(t_pos, pos, 0, nbytes);
+            }
+        }
+        int32_t tail[64];
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            tail[i]            = pos[i];
+            tail[n_tokens + i] = (int32_t) mask[i];
+        }
+        for (const char * name : { "muse_causal_positions", "muse_causal_positions_swa" }) {
+            if (ggml_tensor * t_cp = ggml_graph_get_tensor(gf, name)) {
+                const int64_t nk = t_cp->ne[0] - 2 * n_tokens;
+                if (nk >= 0) {
+                    const size_t off    = (size_t) nk * sizeof(int32_t);
+                    const size_t nbytes = (size_t) (2 * n_tokens) * sizeof(int32_t);
+                    ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(active_sched(), t_cp);
+                    if (bk) {
+                        ggml_backend_tensor_set_async(bk, t_cp, tail, off, nbytes);
+                    } else {
+                        ggml_backend_tensor_set(t_cp, tail, off, nbytes);
+                    }
+                }
+            }
+        }
+    }
 
     if (ggml_tensor * t_tok = prep.res->get_inp_tokens()) {
         const size_t nbytes = (size_t) n_tokens * ggml_element_size(t_tok);
@@ -6079,6 +6139,39 @@ bool llama_decode_prepare(llama_context * ctx, const llama_batch_ext * batch) {
 
 int32_t llama_decode_launch(llama_context * ctx, const llama_token * tokens, int32_t n_tokens) {
     return ctx->decode_launch(tokens, n_tokens);
+}
+
+int32_t llama_decode_launch_tree(llama_context * ctx, const llama_token * tokens,
+        const llama_pos * pos, const int32_t * parents, int32_t n_tokens) {
+    return ctx->decode_launch(tokens, n_tokens, pos, parents);
+}
+
+void llama_set_verify_tree(llama_context * ctx, const int32_t * parents, int32_t n_nodes) {
+    auto * mem = ctx ? ctx->get_memory() : nullptr;
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        if (iswa->get_base()) {
+            iswa->get_base()->set_verify_tree(parents, n_nodes);
+        }
+        if (iswa->get_swa()) {
+            iswa->get_swa()->set_verify_tree(parents, n_nodes);
+        }
+    } else if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
+        kv->set_verify_tree(parents, n_nodes);
+    }
+}
+
+void llama_commit_verify_tree(llama_context * ctx, llama_seq_id seq_id, uint32_t accept_mask) {
+    auto * mem = ctx ? ctx->get_memory() : nullptr;
+    if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        if (iswa->get_base()) {
+            iswa->get_base()->commit_verify_tree(seq_id, accept_mask);
+        }
+        if (iswa->get_swa()) {
+            iswa->get_swa()->commit_verify_tree(seq_id, accept_mask);
+        }
+    } else if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
+        kv->commit_verify_tree(seq_id, accept_mask);
+    }
 }
 
 int32_t llama_decode_loop_prefill(llama_context * ctx, llama_batch_ext * batch, bool prefix) {

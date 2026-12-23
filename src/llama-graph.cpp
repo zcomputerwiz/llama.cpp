@@ -4180,14 +4180,20 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
                cache->get_n_kv() >= min_kv && ubatch.n_tokens >= 8;
     };
     const auto build_muse_causal = [&](llm_attn_mask & mask, const llama_kv_cache_context * cache, int32_t n_swa) {
+        static const bool draft_tree_env = [] {
+            const char * value = std::getenv("LLAMA_MUSE_DRAFT_TREE");
+            return value && std::atoi(value) != 0;
+        }();
+        const int32_t has_tree = (draft_tree_env && ubatch.n_tokens == 16) ? 1 : 0;
         mask.n_kv = cache->get_n_kv();
-        mask.causal_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int64_t(mask.n_kv) + ubatch.n_tokens);
+        mask.causal_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int64_t(mask.n_kv) + (has_tree ? 2 : 1) * ubatch.n_tokens);
         ggml_set_input(mask.causal_pos);
         ggml_set_name(mask.causal_pos, n_swa > 0 ? "muse_causal_positions_swa" : "muse_causal_positions");
         mask.raw = ggml_custom_4d(ctx0, GGML_TYPE_F16, mask.n_kv, ubatch.n_tokens, 1, 1,
                 &mask.causal_pos, 1, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_causal_mask"));
-        static_assert(GGML_INTERNAL_OP_PARAMS * sizeof(int32_t) + sizeof(int32_t) <= sizeof(mask.raw->op_params), "causal mask op_params fit");
+        static_assert((GGML_INTERNAL_OP_PARAMS + 2) * sizeof(int32_t) <= sizeof(mask.raw->op_params), "causal mask op_params fit");
         std::memcpy(&mask.raw->op_params[GGML_INTERNAL_OP_PARAMS], &n_swa, sizeof(n_swa));
+        std::memcpy(&mask.raw->op_params[GGML_INTERNAL_OP_PARAMS + 1], &has_tree, sizeof(has_tree));
         ggml_set_name(mask.raw, n_swa > 0 ? "muse_causal_mask_swa" : "muse_causal_mask");
     };
 

@@ -100,8 +100,33 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 std::optional<bool> common_speculative_queue_device_state(common_speculative * spec, const common_batch & batch);
 bool common_speculative_finish_device_state(common_speculative * spec, const common_batch & batch);
 
+struct common_speculative_tree {
+    int32_t n_nodes = 0;
+    int32_t parents[16] = {};
+    int32_t depths[16] = {};
+    llama_token tokens[16] = {};
+};
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
+
+// returns the active 16-node draft tree if built by the last draft call, else nullptr
+const common_speculative_tree * common_speculative_get_draft_tree(const common_speculative * spec);
+
+// injects only the accepted path of a verified draft tree into the draft context
+bool common_speculative_process_tree(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const int32_t * rows,
+        const llama_pos * pos,
+        int32_t n_rows);
+
+// records one verified draft tree round when LLAMA_DFLASH_RECORD_CONF is set
+void common_speculative_record_tree_result(
+        common_speculative * spec,
+        uint32_t accept_mask,
+        const llama_token * target_next,
+        int32_t n_nodes);
 
 enum common_speculative_draft_async_status {
     COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED = 0,

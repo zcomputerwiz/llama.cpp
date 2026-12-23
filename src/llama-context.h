@@ -182,7 +182,8 @@ struct llama_context {
                dflash_selection * selection = nullptr);
 
     bool decode_prepare(const llama_batch_ext & batch_inp);
-    int  decode_launch(const llama_token * tokens, int32_t n_tokens);
+    int  decode_launch(const llama_token * tokens, int32_t n_tokens,
+            const llama_pos * pos = nullptr, const int32_t * parents = nullptr);
 
     // compat version
     int encode(const llama_batch & batch_inp);
