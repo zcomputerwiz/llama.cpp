@@ -5,6 +5,8 @@
 struct ggml_backend_meta_graph_storage;
 GGML_API bool ggml_backend_meta_device_all_cuda(ggml_backend_dev_t dev);
 GGML_API bool ggml_backend_meta_clear_graphs(ggml_backend_t backend);
+// Borrow the first rank and its mirrored output until the next graph reset.
+GGML_API ggml_backend_t ggml_backend_meta_mirrored_output(ggml_backend_t backend, const ggml_tensor * tensor, const ggml_tensor ** output);
 GGML_API ggml_backend_meta_graph_storage * ggml_backend_meta_graph_storage_new();
 GGML_API void ggml_backend_meta_graph_storage_free(ggml_backend_meta_graph_storage * storage);
 

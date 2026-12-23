@@ -3047,7 +3047,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                         !masked && offset == 0 && n_rows == n_tokens_all && ubatch.n_seqs_unq == 1 &&
                         selection->steps > 0 && selection->steps < n_rows && selection->steps <= 15) {
                     using select_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *, int32_t);
-                    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_h));
+                    auto * select_backend = backend_h;
+                    const ggml_tensor * lattice = t_h_nextn;
+                    if (cparams.ctx_other && cparams.ctx_other->model.arch == LLM_ARCH_MUSE_GLIMMER &&
+                            ggml_backend_meta_device_all_cuda(ggml_backend_get_device(backend_h))) {
+                        if (auto * local = ggml_backend_meta_mirrored_output(backend_h, t_h_nextn, &lattice)) {
+                            select_backend = local;
+                        }
+                    }
+                    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(select_backend));
                     auto select = reg ? reinterpret_cast<select_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_greedy")) : nullptr;
                     auto * target = cparams.ctx_other;
                     if (reg && selection->allow_short && selection->steps == 15 && target &&
@@ -3105,7 +3113,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                             }
                         }
                     } else if (select && !shadow_enabled) {
-                        selection->selected = select(backend_h, t_h_nextn, reinterpret_cast<int32_t *>(embd_nextn_out), selection->steps);
+                        selection->selected = select(select_backend, lattice, reinterpret_cast<int32_t *>(embd_nextn_out), selection->steps);
                     }
                 }
                 if (!selection || !selection->selected) {

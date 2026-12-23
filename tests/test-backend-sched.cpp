@@ -1880,6 +1880,131 @@ static test_result test_meta_distributed_topk_and_split_state(
     return run_case(1);
 }
 
+static ggml_backend_meta_split_state meta_mirrored_output_split(const ggml_tensor * t, void *) {
+    ggml_backend_meta_split_state split = {};
+    split.nr[0] = 1;
+    split.n_segments = 1;
+    if (std::strcmp(t->name, "w_split") == 0) {
+        split.axis = GGML_BACKEND_SPLIT_AXIS_0;
+        split.ne[0] = t->ne[0] / 2;
+        split.ne[1] = t->ne[0] / 2;
+        return split;
+    }
+    split.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    return split;
+}
+
+static test_result test_meta_mirrored_output(ggml_backend_t b0, ggml_backend_t b1, ggml_backend_t cpu) {
+    ggml_backend_dev_t devices[2] = { ggml_backend_get_device(b0), ggml_backend_get_device(b1) };
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(devices, 2, meta_mirrored_output_split, nullptr);
+    ggml_backend_ptr meta(ggml_backend_dev_init(meta_dev, nullptr));
+    if (!meta) {
+        return skip("meta backend unavailable");
+    }
+
+    std::vector<ggml_backend_t> backends = { meta.get(), cpu };
+    constexpr size_t graph_size = 64;
+    ggml_backend_sched_ptr sched = create_test_scheduler(backends, graph_size, false);
+
+    constexpr int64_t n_cols = 272;
+    constexpr int64_t n_rows = 16;
+    ggml_backend_buffer_type_t meta_buft = ggml_backend_get_default_buffer_type(meta.get());
+    ggml_context_ptr ctx_w(ggml_init({ 4 * ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * w_split = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, n_cols, n_rows);
+    ggml_tensor * inp     = ggml_new_tensor_2d(ctx_w.get(), GGML_TYPE_F32, n_cols, n_rows);
+    ggml_set_name(w_split, "w_split");
+    ggml_set_name(inp,     "inp");
+    ggml_set_input(inp);
+    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors_from_buft(ctx_w.get(), meta_buft));
+    if (!buf_w) {
+        return fail("failed to allocate weights on meta backend");
+    }
+
+    std::vector<float> inp_data((size_t) (n_cols * n_rows), 0.0f);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        float * row = inp_data.data() + r * n_cols;
+        for (int j = 0; j < 16; ++j) {
+            row[j] = float(r * 100 + j);
+        }
+        for (int pred = 0; pred < 16; ++pred) {
+            const int best = (pred + (int) r + 3) % 16;
+            row[16 + pred * 16 + best] = 10.0f;
+        }
+    }
+    ggml_backend_tensor_set(w_split, inp_data.data(), 0, ggml_nbytes(w_split));
+    ggml_backend_tensor_set(inp,     inp_data.data(), 0, ggml_nbytes(inp));
+
+    const ggml_tensor * local = nullptr;
+    if (ggml_backend_meta_mirrored_output(b0, inp, &local) != nullptr ||
+            ggml_backend_meta_mirrored_output(meta.get(), inp, nullptr) != nullptr ||
+            ggml_backend_meta_mirrored_output(meta.get(), w_split, &local) != nullptr) {
+        return fail("invalid or non-mirrored tensor unwrapped unexpectedly");
+    }
+
+    ggml_context_ptr ctx_g(ggml_init({ graph_size * ggml_tensor_overhead() + ggml_graph_overhead_custom(graph_size, false), nullptr, true }));
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx_g.get(), graph_size, false);
+    ggml_tensor * scaled = ggml_scale(ctx_g.get(), inp, 1.0f);
+    ggml_set_output(scaled);
+    ggml_build_forward_expand(gf, scaled);
+
+    ggml_backend_sched_reset(sched.get());
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        return fail("failed to allocate mirrored output graph");
+    }
+    if (ggml_backend_sched_graph_compute_async(sched.get(), gf) != GGML_STATUS_SUCCESS) {
+        ggml_backend_sched_synchronize(sched.get());
+        return fail("failed to compute mirrored output graph");
+    }
+
+    ggml_backend_t local_backend = ggml_backend_meta_mirrored_output(meta.get(), scaled, &local);
+    if (!local_backend || !local || !ggml_are_same_shape(local, scaled) || local->type != scaled->type ||
+            ggml_backend_get_device(local_backend) != ggml_backend_get_device(b0)) {
+        ggml_backend_sched_synchronize(sched.get());
+        return fail("failed to unwrap mirrored output tensor");
+    }
+
+    using select_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *, int32_t);
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(local_backend));
+    auto greedy   = reg ? reinterpret_cast<select_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_greedy"))   : nullptr;
+    auto adaptive = reg ? reinterpret_cast<select_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_adaptive")) : nullptr;
+
+    int32_t pred = 0;
+    int32_t expected[15] = {};
+    for (int step = 0; step < 15; ++step) {
+        const int best = (pred + (step + 1) + 3) % 16;
+        expected[step] = (step + 1) * 100 + best;
+        pred = best;
+    }
+
+    if (greedy && adaptive) {
+        int32_t ids_greedy[16] = {};
+        int32_t ids_adapt[16]  = {};
+        if (!greedy(local_backend, local, ids_greedy, 15) || !adaptive(local_backend, local, ids_adapt, 15)) {
+            ggml_backend_sched_synchronize(sched.get());
+            return fail("dflash cuda selector failed on unwrapped mirrored output");
+        }
+        ggml_backend_sched_synchronize(sched.get());
+        if (ids_adapt[15] != 15) {
+            return fail("adaptive selector returned unexpected width %d", ids_adapt[15]);
+        }
+        for (int i = 0; i < 15; ++i) {
+            if (ids_greedy[i] != expected[i] || ids_adapt[i] != expected[i]) {
+                return fail("selector mismatch at step %d: greedy=%d adapt=%d expected=%d",
+                        i, ids_greedy[i], ids_adapt[i], expected[i]);
+            }
+        }
+    } else {
+        std::vector<float> got((size_t) (n_cols * n_rows), 0.0f);
+        ggml_backend_tensor_get_async(local_backend, local, got.data(), 0, ggml_nbytes(local));
+        ggml_backend_sched_synchronize(sched.get());
+        if (std::memcmp(got.data(), inp_data.data(), ggml_nbytes(local)) != 0) {
+            return fail("unwrapped mirrored output contents mismatch");
+        }
+    }
+
+    return TEST_OK;
+}
+
 static bool initialize_backends(std::vector<ggml_backend_ptr> & backends) {
 
     // cf. GGML_SCHED_MAX_BACKENDS
@@ -2052,6 +2177,8 @@ int main(int argc, char ** argv) {
         case_end(test_meta_input_delta(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
         case_begin("test_meta_distributed_topk_and_split_state");
         case_end(test_meta_distributed_topk_and_split_state(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
+        case_begin("test_meta_mirrored_output");
+        case_end(test_meta_mirrored_output(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back()));
     }
 
     // Test cases for all present backend subsets

@@ -2848,6 +2848,24 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
     }
 }
 
+ggml_backend_t ggml_backend_meta_mirrored_output(ggml_backend_t backend, const ggml_tensor * tensor, const ggml_tensor ** output) {
+    if (!backend || !ggml_backend_is_meta(backend) || !tensor || !tensor->buffer || !output ||
+            !ggml_backend_buffer_is_meta(tensor->buffer) ||
+            !ggml_backend_dev_supports_buft(ggml_backend_get_device(backend), ggml_backend_buffer_get_type(tensor->buffer))) {
+        return nullptr;
+    }
+    const auto split = ggml_backend_meta_get_split_state(tensor, false);
+    if (split.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED || split.n_segments != 1 || split.nr[0] != 1) {
+        return nullptr;
+    }
+    const auto * local = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
+    if (!local || !ggml_are_same_layout(local, tensor)) {
+        return nullptr;
+    }
+    *output = local;
+    return ggml_backend_meta_simple_backend(backend, 0);
+}
+
 bool ggml_backend_meta_clear_graphs(ggml_backend_t backend) {
     if (!ggml_backend_is_meta(backend)) {
         return false;

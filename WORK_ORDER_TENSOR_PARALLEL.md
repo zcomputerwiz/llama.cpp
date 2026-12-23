@@ -2,6 +2,17 @@
 
 ## 0. Current State & Handoff Summary
 
+### Muse DFlash2 GPU greedy/adaptive selection with tensor-split draft
+
+When `--muse-draft-tp` (`ffn` or `full`) places `t_h_nextn` on a `Meta` backend, looking up `ggml_backend_cuda_dflash_greedy` or `ggml_backend_cuda_dflash_adaptive` on the `Meta` registry previously returned null and fell back to the host lattice walk. Added `ggml_backend_meta_mirrored_output` in `ggml/include/ggml-backend-meta-graph.h` and `ggml/src/ggml-backend-meta.cpp`, and wired `src/llama-context.cpp` to unwrap mirrored CUDA `Meta` outputs to rank 0 for `LLM_ARCH_MUSE_GLIMMER` targets.
+
+Verified with `test-backend-sched.exe` (`473/473` passing, including new `test_meta_mirrored_output` covering invalid/split rejection plus CUDA greedy and adaptive execution) and `test-dflash-greedy.exe`, then benchmarked on the `116,428` prompt / `2,048` generated token Muse F16-KV setup (`-ub 1024`, `--cuda-ar-peer-slots`, `--dflash-gpu-greedy`) in `D:/DeepThought/llama-p2p/muse-adaptive/prefix/`:
+
+- `095919` (`Review-a60ff1d81`, `--muse-verifier 8 --muse-draft-tp ffn`): host fallback (`GPU greedy lattice active` absent), `91.41 t/s` decode (`3,104.2 ms` draft over 638 rounds, `1,409/4,466` accepted, `8bf158aa`).
+- `100118` (local, `--muse-verifier 8 --muse-draft-tp ffn`): `GPU greedy lattice active (15 steps)`, `93.20 t/s` decode (`2,987.6 ms` draft over 638 rounds, `1,409/4,466` accepted, exact `8bf158aa` match).
+- `100317` (local, `--muse-verifier 8 --muse-draft-tp full`): `GPU greedy lattice active (15 steps)`, `92.14 t/s` decode (`3,086.6 ms` draft over 637 rounds, `1,410/4,459` accepted, exact `8bf158aa` match).
+- `100515` (local, `--muse-verifier adaptive --muse-draft-tp ffn`): `Muse verifier graph cache enabled` and `GPU greedy lattice active (15 steps)`, `87.41 t/s` decode (`2,913.4 ms` draft over 638 rounds, `1,409/7,198` accepted, all three validation labels intact).
+
 ### Muse DFlash2 shared CUDA streams and peer reductions
 
 The verifier and tensor-split draft have different Meta device identities because their weight split callbacks use different model data. Reuse the draft backend when its ordered CUDA ranks match the verifier buffer. Wait for writes on each consumer stream and record the reader completion there. Preserve the existing unwrapped single-device path, and use the existing fallback for incompatible devices. This removes a host event wait and avoids recording completion on an auxiliary backend. No new switch is needed for the ordering fix.
