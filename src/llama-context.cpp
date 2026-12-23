@@ -1003,6 +1003,8 @@ void llama_context::sched_reserve() {
         const char * verifier = std::getenv("LLAMA_MUSE_VERIFIER");
         muse_adaptive    = verifier && std::strcmp(verifier, "adaptive") == 0;
         muse_fixed_eight = verifier && std::strcmp(verifier, "8") == 0;
+        const char * prefix = std::getenv("LLAMA_MUSE_DRAFT_PREFIX");
+        muse_draft_prefix = muse_fixed_eight && (!prefix || std::atoi(prefix) != 0);
         const bool request_cache = cache ? std::atoi(cache) != 0 : muse_adaptive;
         gf_cache_muse = request_cache && !gf_cache_muse_failed && !graph_reuse_disable && has_meta &&
                         model.arch == LLM_ARCH_MUSE_GLIMMER && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
@@ -2874,7 +2876,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
         }
 
         ggml_status status;
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status, skip_loop_pp);
+        auto gtype = ctx_type_to_graph_type(cparams.ctx_type);
+        if (selection && selection->allow_short && selection->steps == 15 && n_tokens_all == 16 &&
+                ubatch.n_tokens == 16 && ubatch.n_seqs_unq == 1 && ubatch.token && !cparams.embeddings_nextn_masked &&
+                model.arch == LLM_ARCH_DFLASH && hparams.dflash_selector_top_k == 16 && hparams.dflash_block_size == 16 &&
+                llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2 && !hparams.dflash_mtp_prefix_rank &&
+                cparams.ctx_other && cparams.ctx_other->model.arch == LLM_ARCH_MUSE_GLIMMER &&
+                cparams.ctx_other->cparams.n_seq_max == 1 && cparams.ctx_other->muse_draft_prefix) {
+            gtype = LLM_GRAPH_TYPE_DFLASH2_PREFIX_8;
+            selection->steps = 7;
+        }
+        const auto * res = process_ubatch(ubatch, gtype, mctx.get(), status, skip_loop_pp);
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -5833,11 +5845,17 @@ int32_t llama_decode_dflash_greedy_n(llama_context * ctx, llama_batch_ext * batc
     llama_context::dflash_selection selection{steps};
     selection.allow_short = n_selected != nullptr;
     const int32_t ret = ctx->decode(*batch, llama_loop_prefill_mode::legacy, &selection);
+    if (ret == 0 && n_selected) {
+        // The host lattice fallback must stop before the padded rows too.
+        *n_selected = selection.steps;
+    }
     if (ret == 0 && selection.selected) {
         ctx->synchronize();
         const float * data = ctx->get_embeddings_nextn();
         if (n_selected) {
-            *n_selected = selection.fixed_eight ? 7 : steps;
+            if (selection.fixed_eight) {
+                *n_selected = 7;
+            }
             if (selection.adaptive) {
                 std::memcpy(n_selected, data + steps, sizeof(int32_t));
                 GGML_ASSERT(*n_selected == 7 || *n_selected == 15);

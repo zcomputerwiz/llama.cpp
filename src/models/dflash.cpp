@@ -935,6 +935,8 @@ llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params) 
 
 std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
     switch (params.gtype) {
+        case LLM_GRAPH_TYPE_DFLASH2_PREFIX_8:
+            return std::make_unique<graph_dflash2>(params);
         case LLM_GRAPH_TYPE_ENCODER:
             return std::make_unique<graph<true>>(params);
         case LLM_GRAPH_TYPE_DEFAULT:

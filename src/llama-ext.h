@@ -16,7 +16,7 @@
 LLAMA_API int32_t llama_decode_dflash_greedy(struct llama_context * ctx, struct llama_batch_ext * batch,
         int32_t steps, llama_token * ids, bool & selected);
 
-// A non-null n_selected allows a shorter Muse verifier batch when selection succeeds.
+// A non-null n_selected allows a shorter Muse verifier batch. On success it bounds both IDs and host lattice rows after the anchor.
 LLAMA_API int32_t llama_decode_dflash_greedy_n(struct llama_context * ctx, struct llama_batch_ext * batch,
         int32_t steps, llama_token * ids, bool & selected, int32_t * n_selected);
 

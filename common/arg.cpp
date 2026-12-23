@@ -3184,6 +3184,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_GRAPH_CACHE"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--muse-draft-prefix"}, {"--no-muse-draft-prefix"},
+        "score only the seven used DFlash2 predictions with --muse-verifier 8 (default: on)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_DRAFT_PREFIX"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--muse-verifier"}, "{full,8,adaptive}",
         "Muse CUDA greedy DFlash2 verifier width with 15 proposals; adaptive requires graph cache (experimental, default: full)",
         [](common_params & params, const std::string & value) {

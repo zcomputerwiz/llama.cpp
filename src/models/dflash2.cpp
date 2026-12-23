@@ -334,9 +334,14 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     if (cparams.dflash_max_tail > 0) {
         tail_slots = std::min<int64_t>(tail_slots, cparams.dflash_max_tail);
     }
-    const int64_t score_end = is_dmtp
-        ? std::min<int64_t>(block_size, 1 + tail_slots)
-        : block_size;
+    // Keep the full non-causal attention block. Only the output head can skip unused slots.
+    int64_t score_end = block_size;
+    if (is_dmtp) {
+        score_end = std::min<int64_t>(block_size, 1 + tail_slots);
+    } else if (params.gtype == LLM_GRAPH_TYPE_DFLASH2_PREFIX_8) {
+        GGML_ASSERT(block_size == 16);
+        score_end = 8;
+    }
 
     // project only block slots [1 .. score_end - 1] through output.weight and the selector
     ggml_tensor * cur_scored    = nullptr;

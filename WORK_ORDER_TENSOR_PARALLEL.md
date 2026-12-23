@@ -2,6 +2,18 @@
 
 ## 0. Current State & Handoff Summary
 
+### Muse Glimmer 1.5 30B, fixed-eight draft projection
+
+Keep --spec-draft-n-max 15 --dflash-gpu-greedy --muse-verifier 8. The draft still runs all 16 noncausal positions. Only the seven usable proposals need output projection and selection. Reducing n-max changes the draft inputs. Use --no-muse-draft-prefix for the previous path. Full (default), adaptive, probabilistic, DMTP and Qwen4 paths are unchanged. A separate graph type protects replay. Both GPU selection and the fallback host walk stop before padded rows.
+
+Dual RTX 3090 NVLink, tensor split, UD-Q4_K_XL target, Q4_K_M draft, 1048576 context, F16 KV, greedy seed 42. Results below use the same prompts and generated token IDs within each group.
+
+- 116428 prompt + 2048 generated, 632 rounds, 1415/4417 accepted. Prefix runs reached 99.23 and 97.11 t/s (CPU 16.6% and 22.2%). Opt-out reached 91.80 (46.5%) and 40bc2c220 reached 93.74 (33.2%).
+- Paired 116K Nsight Systems captures, GPU 0, 140 control and 141 prefix interior rounds. Median output projection fell from 500.1 to 402.4 us. Median elapsed time from projection start through greedy selection fell from 933.1 to 796.3 us (-14.7%). Top-k grid X fell from 15 to 7, gather bytes from 3840 to 1792 and selected ID readback from 60 to 28 bytes. Traced decode was 87.52 vs 86.57 t/s (CPU 61.9% vs 69.8%).
+- 1044480 prompt + 3072 generated, 840 rounds, 2231/5876 accepted. Opt-out vs prefix prefill 614.67 vs 616.37 t/s, decode 70.38 vs 75.26 t/s, cumulative draft 4736 vs 4295 ms, sampled peak 19421 vs 19415 MiB per GPU. CPU 87.5% vs 43.9% limits attribution of throughput gains. Neither output repeated a 32-token sequence. Both reached the generation cap. Code correctness was not evaluated.
+
+Local captures, launch arguments and results are in D:/DeepThought/llama-p2p/muse-adaptive/prefix/.
+
 ### Muse Glimmer 1.5 30B, full-depth verifier comparison
 
 Use the earlier Muse FP16 KV command with --dflash-gpu-greedy instead of --no-dflash-gpu-greedy. Keep --spec-draft-n-max 15. Add --muse-verifier 8 for the fastest observed 1M result. It computes all 15 proposals and verifies the anchor plus up to seven. This differs from changing the drafter block size. The default --muse-verifier full preserves the original width. Neither option enables graph caching by default.

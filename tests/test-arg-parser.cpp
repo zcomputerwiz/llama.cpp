@@ -253,6 +253,8 @@ static void test(void) {
             "GGML_CUDA_HC_POST_PACK",
             "LLAMA_DFLASH_GPU_GREEDY",
             "LLAMA_DFLASH_REPEAT_MASK",
+            "LLAMA_MUSE_DRAFT_PREFIX",
+            "LLAMA_MUSE_VERIFIER",
             "LLAMA_QWEN4_PLE_SKIP_PREFETCH",
             "GGML_CUDA_FA_BALANCE",
             "GGML_CUDA_FA_MASK_BITS",
@@ -299,6 +301,7 @@ static void test(void) {
             "--cuda-hc-post-pack",
             "--dflash-gpu-greedy",
             "--dflash-repeat-mask",
+            "--muse-verifier", "8", "--muse-draft-prefix",
             "--qwen4-ple-skip-prefetch",
             "--cuda-fa-balance",
             "--cuda-fa-mask-bits",
@@ -333,6 +336,8 @@ static void test(void) {
         assert(common_get_env("GGML_CUDA_HC_POST_PACK") == "1");
         assert(common_get_env("LLAMA_DFLASH_GPU_GREEDY") == "1");
         assert(common_get_env("LLAMA_DFLASH_REPEAT_MASK") == "1");
+        assert(common_get_env("LLAMA_MUSE_VERIFIER") == "8");
+        assert(common_get_env("LLAMA_MUSE_DRAFT_PREFIX") == "1");
         assert(common_get_env("LLAMA_QWEN4_PLE_SKIP_PREFETCH") == "1");
         assert(common_get_env("GGML_CUDA_FA_BALANCE") == "1");
         assert(common_get_env("GGML_CUDA_FA_MASK_BITS") == "1");
@@ -367,6 +372,7 @@ static void test(void) {
             "--no-cuda-hc-post-pack",
             "--no-dflash-gpu-greedy",
             "--no-dflash-repeat-mask",
+            "--no-muse-draft-prefix",
             "--no-qwen4-ple-skip-prefetch",
             "--no-cuda-fa-balance",
             "--no-cuda-fa-mask-bits",
@@ -400,6 +406,7 @@ static void test(void) {
         assert(common_get_env("GGML_CUDA_HC_POST_PACK") == "0");
         assert(common_get_env("LLAMA_DFLASH_GPU_GREEDY") == "0");
         assert(common_get_env("LLAMA_DFLASH_REPEAT_MASK") == "0");
+        assert(common_get_env("LLAMA_MUSE_DRAFT_PREFIX") == "0");
         assert(common_get_env("LLAMA_QWEN4_PLE_SKIP_PREFETCH") == "0");
         assert(common_get_env("GGML_CUDA_FA_BALANCE") == "0");
         assert(common_get_env("GGML_CUDA_FA_MASK_BITS") == "0");

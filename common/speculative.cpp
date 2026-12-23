@@ -2121,7 +2121,7 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             auto & dp = dparams[seq_id];
 
             const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
+            const int32_t n_block_tokens = std::min(n_block[seq_id], n_selected + 1);
 
             auto & result = *dp.result;
             const bool sample = params.probabilistic && dp.result_q;

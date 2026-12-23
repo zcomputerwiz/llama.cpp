@@ -517,6 +517,7 @@ private:
     bool                          gf_cache_muse_failed = false;
     bool                          muse_adaptive = false;
     bool                          muse_fixed_eight = false;
+    bool                          muse_draft_prefix = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
