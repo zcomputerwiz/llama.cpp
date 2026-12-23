@@ -2267,9 +2267,18 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return reg != nullptr && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0;
     };
 
+    auto is_vulkan = [](ggml_backend_t b) -> bool {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(b));
+        return reg != nullptr && strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
+    };
+
+    // Vulkan orders only small full writes with the graphs, other writes can use the transfer queue
+    const bool ordered_write = is_cuda_like(split_backend) ||
+        (is_vulkan(split_backend) && ggml_nbytes(input) <= 256 * 1024 && ggml_nbytes(input) % 4 == 0 && !(input->flags & GGML_TENSOR_FLAG_INPUT_DELTA));
+
     // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
-    if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+    if (ordered_write && sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
         if ((input->flags & GGML_TENSOR_FLAG_INPUT_DELTA) && input->extra && ggml_is_contiguous(input)) {
@@ -2277,8 +2286,8 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
         const size_t nbytes = ggml_nbytes(input);
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, nbytes);
-        // Small host inputs (<= 256 KiB) are staged synchronously into pinned host buffers by CUDA backends.
-        return !(nbytes <= 256 * 1024 && is_cuda_like(split_backend));
+        // Small host inputs (<= 256 KiB) are staged synchronously into pinned host buffers by CUDA backends and into the command buffer by Vulkan.
+        return !(nbytes <= 256 * 1024 && (is_cuda_like(split_backend) || is_vulkan(split_backend)));
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
