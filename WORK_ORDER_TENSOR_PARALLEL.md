@@ -2,6 +2,19 @@
 
 ## 0. Current State & Handoff Summary
 
+### Muse DFlash2 shared CUDA streams and peer reductions
+
+The verifier and tensor-split draft have different Meta device identities because their weight split callbacks use different model data. Reuse the draft backend when its ordered CUDA ranks match the verifier buffer. Wait for writes on each consumer stream and record the reader completion there. Preserve the existing unwrapped single-device path, and use the existing fallback for incompatible devices. This removes a host event wait and avoids recording completion on an auxiliary backend. No new switch is needed for the ordering fix.
+
+Same Muse setup as below, 116428 prompt and 2048 generated, 1M allocation. Nsight Systems on Windows, 5 s mid-decode captures. Local artifacts in D:/DeepThought/llama-p2p/muse-adaptive/prefix/.
+
+- 220948 vs 221841 before the stream change: with --muse-draft-tp ffn, adding --cuda-ar-peer-slots reduced the median sum of five GPU 0 intervals from conversion end to reduction add end from 715 to 450 us. First convolution projection through vocabulary projection start fell from 3372 to 3123 us. This uses the existing 208 KiB BF16 peer reads.
+- 222133: removing explicit peer-slot consumer events gave 493 us for those five intervals and 3158 us to projection. Reverted. The 222344 run overlapped compilation and is excluded from throughput conclusions.
+- 223015: full draft split matched short code/math/code token hashes d06044f2, 6aa77f26 and d06044f2. The scheduler test now covers five 208 KiB reductions, recapture and six queued shared inputs across distinct compatible Meta devices.
+- 221841 vs 223043: both use --muse-draft-tp ffn --cuda-ar-peer-slots. Comparing 133 and 136 complete verifier-to-state transitions, median cudaEventSynchronize calls between graph launches went from 2 to 0. Median time from the last verifier kernel on either device to the first state kernel went from 948 to 417 us, or 871 to 340 us excluding recorded copies. The original 13.33 ms host wait mostly overlapped verification. Time from verifier kernel end through state kernel completion fell from 1306 to 700 us. Traced decode reached 86.17 vs 88.07 t/s at 81.3% vs 72.2% CPU load. Both accepted 1418/4396 and matched all tokens.
+- Remaining median gaps in 223043: state kernels to draft kernels 1160 us, draft kernels to verification kernels 1512 us. These intervals include copies and host preparation. First draft kernel skew remains 156 us. The Windows event graph already uses one cross-device cudaGraphLaunch.
+- Untraced final build, 223251 vs 223452: FFN with peer slots 91.91 t/s (61.8% decode CPU, draft 3025 ms across 629 rounds, 1418/4396 accepted). Single-GPU draft 92.19 t/s (51.1% CPU, draft 3342 ms across 632 rounds, 1415/4417 accepted). Identical token hash prefix ea3ec54d and all three validation codes. No demonstrated throughput advantage. Keep sharding opt-in. Full 1M prompt remains untested for this change.
+
 ### Muse Glimmer 1.5 30B, experimental DFlash2 tensor split
 
 Use --muse-draft-tp off (default), ffn or full with -sm tensor and --spec-type draft-dflash2. Leave the target settings and --muse-verifier 8 unchanged. LLAMA_MUSE_DRAFT_TP accepts the same values. A single explicitly pinned draft device, mixed speculative stages or a different target do not opt into this path. Look for "Muse draft tensor split" and the second Meta() model buffer at load time.

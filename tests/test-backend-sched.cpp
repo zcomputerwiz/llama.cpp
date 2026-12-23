@@ -1113,7 +1113,7 @@ enum class meta_post { none, add, hc };
 
 static test_result test_meta_allreduce_replay(
         ggml_backend_t gpu0, ggml_backend_t gpu1, ggml_backend_t cpu, int n_layers, meta_post post = meta_post::none,
-        int64_t dim = 8, int64_t n_cols = 2, bool clear_graphs = false) {
+        int64_t dim = 8, int64_t n_cols = 2, bool clear_graphs = false, bool shared_input = false) {
     ggml_backend_dev_t devices[] = { ggml_backend_get_device(gpu0), ggml_backend_get_device(gpu1) };
     ggml_backend_dev_t meta_device = ggml_backend_meta_device(devices, 2, meta_mat_allreduce, nullptr);
     ggml_backend_ptr meta(ggml_backend_dev_init(meta_device, nullptr));
@@ -1209,6 +1209,20 @@ static test_result test_meta_allreduce_replay(
 
     // Queue input and output copies around several replays on both Meta streams.
     if (auto * host_buft = ggml_backend_dev_host_buffer_type(devices[0])) {
+        ggml_backend_ptr producer;
+        ggml_backend_event_ptr written, consumed;
+        if (shared_input) {
+            auto dev = ggml_backend_meta_device(devices, 2, meta_mirrored, nullptr);
+            if (dev == meta_device || !ggml_backend_dev_supports_buft(dev, meta_buft)) {
+                return fail("expected distinct Meta devices with compatible CUDA ranks");
+            }
+            producer.reset(ggml_backend_dev_init(dev, nullptr));
+            written.reset(ggml_backend_event_new(dev));
+            consumed.reset(ggml_backend_event_new(dev));
+            if (!producer || !written || !consumed) {
+                return fail("cannot initialize shared input streams");
+            }
+        }
         constexpr int queued = 6;
         const size_t in_count = in_data.size();
         const size_t out_count = out_data.size();
@@ -1221,10 +1235,20 @@ static test_result test_meta_allreduce_replay(
         for (int step = 0; step < queued; ++step) {
             float * input = inputs + step*in_count;
             std::fill_n(input, in_count, (float) (step + 1));
-            ggml_backend_tensor_set_async(meta.get(), x, input, 0, ggml_nbytes(x));
+            if (producer && step > 0) {
+                ggml_backend_event_wait(producer.get(), consumed.get());
+            }
+            ggml_backend_tensor_set_async(producer ? producer.get() : meta.get(), x, input, 0, ggml_nbytes(x));
+            if (producer) {
+                ggml_backend_event_record(written.get(), producer.get());
+                ggml_backend_event_wait(meta.get(), written.get());
+            }
             if (ggml_backend_sched_graph_compute_async(sched.get(), gf) != GGML_STATUS_SUCCESS) {
                 ggml_backend_sched_synchronize(sched.get());
                 return fail("queued compute failed at step %d", step);
+            }
+            if (producer) {
+                ggml_backend_event_record(consumed.get(), meta.get());
             }
             ggml_backend_tensor_get_async(meta.get(), cur, outputs + step*out_count, 0, ggml_nbytes(cur));
         }
@@ -2008,6 +2032,8 @@ int main(int argc, char ** argv) {
             case_end(test_meta_allreduce_replay(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), 3, meta_post::none, 128, 128));
             case_begin("test_meta_allreduce_peer_slots_replay_208k");
             case_end(test_meta_allreduce_replay(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), 3, meta_post::none, 256, 416));
+            case_begin("test_meta_allreduce_peer_slots_208k_shared_input_recapture");
+            case_end(test_meta_allreduce_replay(backend_ptrs[0], backend_ptrs[1], backend_ptrs.back(), 5, meta_post::none, 256, 416, true, true));
             set_peer_slots(false);
         }
         case_begin("test_meta_allreduce_shape_switch");

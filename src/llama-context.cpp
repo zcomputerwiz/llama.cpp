@@ -492,9 +492,7 @@ llama_context::llama_context(
         // tensors of ctx_other (e.g. a shared KV cache) can be on devices that this model does not use
         if (cparams.ctx_other) {
             for (const auto & dev_other : llama_get_model(cparams.ctx_other)->devices) {
-                const bool found = std::any_of(model.devices.begin(), model.devices.end(),
-                        [&](const llama_device & dev) { return dev.dev == dev_other.dev; });
-                if (found) {
+                if (backend_from_dev(dev_other.dev)) {
                     continue;
                 }
                 ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
@@ -1670,7 +1668,14 @@ bool llama_context::supports_embd_row() const {
 
 ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
     for (const auto & backend : backends) {
-        if (ggml_backend_get_device(backend.get()) == dev) {
+        const auto local = ggml_backend_get_device(backend.get());
+        if (local == dev) {
+            return backend.get();
+        }
+        // Different split callbacks can wrap the same ordered CUDA ranks. Use the streams that run the draft.
+        if (model.arch == LLM_ARCH_DFLASH && ggml_backend_meta_device_all_cuda(local) &&
+                ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_META &&
+                ggml_backend_dev_supports_buft(local, ggml_backend_dev_buffer_type(dev))) {
             return backend.get();
         }
     }
@@ -2817,7 +2822,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
             : inject_src->layer_inp_dev_dev;
         inject_meta_simple = resolved_dev != nullptr && resolved_dev != inject_src->layer_inp_dev_dev;
         inject_backend = inject_src->ev_layer_inp_written && resolved_dev ? backend_from_dev(resolved_dev) : nullptr;
-        if (inject_backend) {
+        if (inject_backend && !inject_meta_simple && model.arch == LLM_ARCH_DFLASH &&
+                ggml_backend_meta_device_all_cuda(ggml_backend_get_device(inject_backend))) {
+            ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+        } else if (inject_backend) {
             wait_for_shared_tensor(inject_src->ev_layer_inp_written.get(), inject_backend, inject_meta_simple);
         } else {
             inject_src->synchronize();
