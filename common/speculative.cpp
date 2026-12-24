@@ -3747,17 +3747,17 @@ void common_speculative_warmup(const common_params_speculative & params, llama_c
 
         // matmul shaders have a variant for up to 16, up to 32, up to 64 and more tokens
         const int32_t n_batch_max = std::min({ (int32_t) llama_n_batch(ctx_tgt), (int32_t) llama_n_ubatch(ctx_tgt), n_ctx / 2 });
-        for (const int32_t n : { 128, 48, 24, n_prompt }) {
+        for (const int32_t n : { 128, 64, 24, n_prompt }) {
             ok = ok && eval_prompt(std::min(n, n_batch_max), 1);
         }
 
-        // mat-vec shaders have a variant for each batch size up to 8
-        for (int32_t n = (int32_t) std::min<int64_t>(8, (int64_t) n_seq * n_out_max); ok && n > 0; --n) {
+        // mat-vec shaders have a variant for each batch size up to 8, the end of a prompt can have any of them
+        for (int32_t n = 8; ok && n > 0; --n) {
             ok = draft_and_verify(n);
         }
 
         // long drafts also use the matmul shaders for the output matrix
-        for (const int32_t n : { 128, 48, 24, n_prompt }) {
+        for (const int32_t n : { 128, 64, 24, n_prompt }) {
             ok = ok && (n_out_max <= 8 || eval_prompt(std::min(n, n_batch_max), n_out_max));
         }
     } catch (const std::exception & e) {

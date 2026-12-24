@@ -88,8 +88,6 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
         // self-attention: attention output gate around SDPA (afmoe.cpp:147-191)
         {
-            ggml_tensor * attn_inp = cur;  // save input for gate computation
-
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
@@ -106,6 +104,14 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             Kcur = build_rope(Kcur, inp_pos, il);
             cb(Kcur, "Kcur_rope", il);
 
+            // the gate runs together with the Q, K and V projections
+            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, cur);
+            cb(gate, "attn_gate_proj", il);
+
+            gate = ggml_sigmoid(ctx0, gate);
+            cb(gate, "attn_gate_sig", il);
+            ggml_build_forward_expand(gf, gate);
+
             // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
             cur = build_attn(inp_attn,
                     NULL, NULL,
@@ -114,16 +120,10 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
             if (il == n_layer - 1 && inp_out_ids) {
                 cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
-                attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
+                gate     = ggml_get_rows(ctx0, gate,     inp_out_ids);
                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
             }
 
-            // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
-            cb(gate, "attn_gate_proj", il);
-
-            gate = ggml_sigmoid(ctx0, gate);
-            cb(gate, "attn_gate_sig", il);
             cur = ggml_mul(ctx0, cur, gate);
             cb(cur, "attn_gated", il);
 

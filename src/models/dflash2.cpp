@@ -220,11 +220,6 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
 
-    if (cparams.dflash_n_rows > 0 && cparams.dflash_n_rows < n_tokens && ubatch.n_seqs_unq == 1) {
-        cur = ggml_view_2d(ctx0, cur, cur->ne[0], cparams.dflash_n_rows, cur->nb[1], 0);
-        res->t_embd = cur;
-    }
-
     build_logits(cur);
 
     build_dflash2_selector(*this, model, inp_tokens);

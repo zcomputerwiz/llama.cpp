@@ -525,8 +525,16 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
     }
     cb(inpL, "inp_noise_embd", -1);
 
+    const bool trim_rows = cparams.dflash_n_rows > 0 && cparams.dflash_n_rows < n_tokens && ubatch.n_seqs_unq == 1;
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
+
+        // the last layer needs only the keys and values of the rows that are not used after it
+        const int64_t n_rows = trim_rows && il == n_layer - 1 ? cparams.dflash_n_rows : n_tokens;
+        const auto first_rows = [&](ggml_tensor * t) {
+            return n_rows == n_tokens ? t : ggml_view_2d(ctx0, t, t->ne[0], n_rows, t->nb[1], 0);
+        };
 
         ggml_tensor * noise_norm = build_norm(inpL, layer.attn_norm, NULL, LLM_NORM_RMS, il);
         cb(noise_norm, "noise_norm", il);
@@ -536,9 +544,10 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             attn_dynamic = build_lora_mm(layer.dflash_attn_conv_proj, noise_norm);
             noise_norm = build_dflash2_conv(*this, noise_norm, attn_dynamic, layer.dflash_attn_conv_base, 0);
             cb(noise_norm, "attn_conv_in", il);
+            attn_dynamic = first_rows(attn_dynamic);
         }
 
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, noise_norm);
+        ggml_tensor * Qcur = build_lora_mm(layer.wq, first_rows(noise_norm));
         if (layer.wq_b) {
             Qcur = ggml_add(ctx0, Qcur, layer.wq_b);
         }
@@ -552,7 +561,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
         }
 
-        Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
+        Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_rows);
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
@@ -566,7 +575,14 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
 
-        Qcur = build_rope(Qcur, inp_pos, il);
+        ggml_tensor * q_pos = inp_pos;
+        if (n_rows != n_tokens) {
+            // M-RoPE has several sections of n_tokens positions
+            const int64_t n_pos = hparams.n_pos_per_embd();
+            q_pos = ggml_view_2d(ctx0, inp_pos, n_rows, n_pos, n_tokens*ggml_element_size(inp_pos), 0);
+            q_pos = n_pos == 1 ? q_pos : ggml_cont_1d(ctx0, q_pos, n_rows*n_pos);
+        }
+        Qcur = build_rope(Qcur, q_pos, il);
         Kcur = build_rope(Kcur, inp_pos, il);
         cb(Qcur, "Qcur", il);
         cb(Kcur, "Kcur", il);
@@ -579,11 +595,11 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             ? build_attn(inp_attn_iswa, wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il)
             : build_attn(inp_attn,      wo, wo_b, Qcur, Kcur, Vcur, nullptr, layer.attn_sinks, nullptr, kq_scale, il);
         if (layer.wqkv_gate) {
-            ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, noise_norm));
-            cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens);
-            gate = ggml_reshape_3d(ctx0, gate, 1, n_head, n_tokens);
+            ggml_tensor * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, first_rows(noise_norm)));
+            cur = ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_rows);
+            gate = ggml_reshape_3d(ctx0, gate, 1, n_head, n_rows);
             cur = ggml_mul(ctx0, cur, gate);
-            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
+            cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_rows);
             cur = build_lora_mm(layer.wo, cur);
             if (layer.wo_b) {
                 cur = ggml_add(ctx0, cur, layer.wo_b);
@@ -605,7 +621,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
             cb(cur, "attn_post_norm", il);
         }
 
-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpL);
+        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, first_rows(inpL));
         cb(ffn_inp, "ffn_inp", il);
 
         cur = build_norm(ffn_inp, layer.ffn_norm, NULL, LLM_NORM_RMS, il);
