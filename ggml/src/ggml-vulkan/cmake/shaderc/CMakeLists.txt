@@ -28,7 +28,7 @@ if (GGML_VULKAN_SHADERC_SOURCE_DIR)
         endif()
     endforeach()
 else()
-    # Shaderc v2026.4 and its DEPS revisions, shared with the Nix package.
+    # Shaderc v2026.5 and its DEPS revisions, shared with the Nix package.
     set(manifest "${CMAKE_CURRENT_SOURCE_DIR}/sources.json")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manifest}")
     file(READ "${manifest}" sources)
