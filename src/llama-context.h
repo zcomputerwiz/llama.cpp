@@ -303,6 +303,12 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // make the graph slot for this batch size the one in use
+    void graph_slot_select(uint32_t n_tokens);
+
+    // the previous graphs can no longer be reused
+    void graph_res_reset();
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
@@ -493,6 +499,21 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // Small batches of different sizes alternate in speculative decoding. Each size keeps its scheduler and graphs, so that a switch needs no rebuild.
+    // The slot in use is swapped with the members above. The schedulers share the compute buffers.
+    struct graph_slot {
+        uint32_t n_tokens = 0; // 0 = larger batches
+        uint64_t last_use = 0;
+
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result *                  gf_res_prev_active = nullptr;
+    };
+
+    std::vector<graph_slot> graph_slots; // the slots not in use
+    uint32_t graph_slot_n_tokens = 0;    // the slot in use
+    uint64_t graph_slot_use      = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

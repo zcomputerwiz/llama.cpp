@@ -1585,19 +1585,39 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
 
         auto & sampler = samplers[seq_id];
 
+        if (inputs_known) {
+            llama_sampler_backend_set_inputs(sampler, inputs[seq_id]);
+        }
+
         if (sampler->iface->backend_set_input) {
             sampler->iface->backend_set_input(sampler);
         }
     }
 }
 
+static std::vector<llama_sampler *> sampler_chain_members(llama_sampler * chain) {
+    std::vector<llama_sampler *> res;
+    for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+        res.push_back(llama_sampler_chain_get(chain, i));
+    }
+    return res;
+}
+
+void llm_graph_input_sampling::save_inputs() {
+    for (const auto & [seq_id, sampler] : samplers) {
+        inputs_known = llama_sampler_backend_get_inputs(sampler, inputs[seq_id]) && inputs_known;
+        members[seq_id] = sampler_chain_members(sampler);
+    }
+}
+
 bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
-    if (samplers.size() != params.samplers.size()) {
+    if (!inputs_known || samplers.size() != params.samplers.size()) {
         return false;
     }
 
     for (const auto & [seq_id, sampler] : params.samplers) {
-        if (samplers[seq_id] != sampler) {
+        // the samplers of the chain can change after the graph was built
+        if (samplers[seq_id] != sampler || members[seq_id] != sampler_chain_members(sampler)) {
             return false;
         }
     }
@@ -4981,8 +5001,7 @@ void llm_graph_context::build_sampling() const {
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
 
-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
-    res->add_input(std::move(inp_sampling));
+    auto * inp_sampling = static_cast<llm_graph_input_sampling *>(res->add_input(std::make_unique<llm_graph_input_sampling>(samplers)));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
     uint32_t n_rows = 0;
@@ -5073,6 +5092,8 @@ void llm_graph_context::build_sampling() const {
             }
         }
     }
+
+    inp_sampling->save_inputs();
 
     // TODO: Call backend_accept after all samplers have been applied.
     /*

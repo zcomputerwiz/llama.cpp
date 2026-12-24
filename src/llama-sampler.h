@@ -38,6 +38,14 @@ struct llama_sampler_chain {
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 
+// The backend samplers of a chain only know the input tensors of the graph that was built last.
+// To use several graphs in turn, get the inputs after a build and set them before .backend_set_input().
+// Returns false if the chain has a sampler with unknown inputs.
+using llama_sampler_backend_inputs = std::vector<std::vector<ggml_tensor *>>; // [n_samplers]
+
+bool llama_sampler_backend_get_inputs(const llama_sampler * sampler,       llama_sampler_backend_inputs & inputs);
+void llama_sampler_backend_set_inputs(      llama_sampler * sampler, const llama_sampler_backend_inputs & inputs);
+
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,
         float   dry_base,

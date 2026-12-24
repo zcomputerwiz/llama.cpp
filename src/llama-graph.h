@@ -871,6 +871,15 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+
+    // call after the graph of the samplers is built
+    void save_inputs();
+
+private:
+    // see llama_sampler_backend_get_inputs
+    std::map<llama_seq_id, std::vector<std::vector<ggml_tensor *>>> inputs;
+    std::map<llama_seq_id, std::vector<llama_sampler *>> members; // the samplers of each chain
+    bool inputs_known = true;
 };
 
 //

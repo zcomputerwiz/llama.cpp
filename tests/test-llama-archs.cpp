@@ -1693,7 +1693,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             const std::string config_name = moe ? "MoE" : "Dense";
             // the router picks the same experts for every token (see fill_exp_probs_b) and the layers share the MoE cache:
             // the experts of 3 MoE layers do not fit, so the cache fills and evicts
-            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, moe && host_experts_test(arch) ? 4 : 0);
+            // many layers with many norms: small batches must have room for all the tensors that are assigned to a backend
+            const uint32_t n_layer_min = arch == LLM_ARCH_GEMMA3 ? 64 : moe && host_experts_test(arch) ? 4 : 0;
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, n_layer_min);
             if (arch == LLM_ARCH_BAILINGMOE3) {
                 GGML_ASSERT(gguf_remove_key(gguf_ctx.get(), "bailingmoe3.kda.safe_gate") >= 0);
             }

@@ -4346,6 +4346,56 @@ uint32_t llama_sampler_get_seed(const struct llama_sampler * smpl) {
     return LLAMA_DEFAULT_SEED;
 }
 
+bool llama_sampler_backend_get_inputs(const llama_sampler * sampler, llama_sampler_backend_inputs & inputs) {
+    GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
+
+    const auto * chain = (const llama_sampler_chain *) sampler->ctx;
+
+    inputs.assign(chain->samplers.size(), {});
+
+    for (size_t i = 0; i < chain->samplers.size() && chain->samplers[i].is_backend; ++i) {
+        const auto * smpl = chain->samplers[i].ptr;
+
+        if (smpl->iface == &llama_sampler_dist_i) {
+            inputs[i] = ((const llama_sampler_dist *) smpl->ctx)->inp_uniforms;
+        } else if (smpl->iface == &llama_sampler_penalties_i) {
+            const auto * ctx = (const llama_sampler_penalties *) smpl->ctx;
+            inputs[i] = { ctx->inp_token_ids, ctx->inp_counts };
+        } else if (smpl->iface == &llama_sampler_logit_bias_i) {
+            const auto * ctx = (const llama_sampler_logit_bias *) smpl->ctx;
+            inputs[i] = { ctx->inp_logit_bias, ctx->inp_logit_idxs };
+        } else if (smpl->iface->backend_set_input && smpl->iface != &llama_sampler_empty_i) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void llama_sampler_backend_set_inputs(llama_sampler * sampler, const llama_sampler_backend_inputs & inputs) {
+    GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
+
+    auto * chain = (llama_sampler_chain *) sampler->ctx;
+
+    GGML_ASSERT(inputs.size() == chain->samplers.size());
+
+    for (size_t i = 0; i < chain->samplers.size() && chain->samplers[i].is_backend; ++i) {
+        auto * smpl = chain->samplers[i].ptr;
+
+        if (smpl->iface == &llama_sampler_dist_i) {
+            ((llama_sampler_dist *) smpl->ctx)->inp_uniforms = inputs[i];
+        } else if (smpl->iface == &llama_sampler_penalties_i) {
+            auto * ctx = (llama_sampler_penalties *) smpl->ctx;
+            ctx->inp_token_ids = inputs[i][0];
+            ctx->inp_counts    = inputs[i][1];
+        } else if (smpl->iface == &llama_sampler_logit_bias_i) {
+            auto * ctx = (llama_sampler_logit_bias *) smpl->ctx;
+            ctx->inp_logit_bias = inputs[i][0];
+            ctx->inp_logit_idxs = inputs[i][1];
+        }
+    }
+}
+
 // perf
 
 struct llama_perf_sampler_data llama_perf_sampler(const struct llama_sampler * chain) {

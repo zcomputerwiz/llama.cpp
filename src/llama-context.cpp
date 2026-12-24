@@ -1045,14 +1045,17 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
-    gf_res_prev_active = nullptr;
-
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
     for (auto & res : gf_res_prev) {
         res->set_max_nodes(max_nodes);
-        res->reset();
     }
+    for (auto & slot : graph_slots) {
+        for (auto & res : slot.gf_res_prev) {
+            res->set_max_nodes(max_nodes);
+        }
+    }
+    graph_res_reset();
 
     // with the MoE cache only the first reserve creates the scheduler (no pipeline parallelism), the later ones reuse it
     const bool sched_created = !sched;
@@ -1341,10 +1344,7 @@ bool llama_context::memory_update(bool optimize) {
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
-        for (auto & res : gf_res_prev) {
-            res->reset();
-        }
-        gf_res_prev_active = nullptr;
+        graph_res_reset();
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -2169,6 +2169,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+
+    graph_slot_select(ubatch.n_tokens);
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -3345,6 +3347,62 @@ llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
 
+void llama_context::graph_res_reset() {
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+
+    for (auto & slot : graph_slots) {
+        for (auto & res : slot.gf_res_prev) {
+            res->reset();
+        }
+        slot.gf_res_prev_active = nullptr;
+    }
+}
+
+void llama_context::graph_slot_select(uint32_t n_tokens) {
+    constexpr uint32_t n_tokens_max = 32;
+    constexpr size_t   n_slots_max  = 8; // each scheduler reserves about 100 MB for the split inputs
+
+    // pipeline parallelism and the MoE cache keep state in the scheduler or in the compute buffers
+    if (graph_reuse_disable || cparams.pipeline_parallel || cparams.training || moe_cache || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return;
+    }
+
+    if (n_tokens > n_tokens_max) {
+        n_tokens = 0;
+    }
+    if (n_tokens == graph_slot_n_tokens) {
+        return;
+    }
+
+    auto it = std::find_if(graph_slots.begin(), graph_slots.end(), [&](const graph_slot & slot) { return slot.n_tokens == n_tokens; });
+    if (it == graph_slots.end()) {
+        if (graph_slots.size() < n_slots_max) {
+            graph_slot slot;
+            // the graph build already assigns tensors to backends, so the scheduler needs its full size now
+            slot.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), gf_res_reserve->get_max_nodes(), false, cparams.op_offload));
+            ggml_backend_sched_set_copy_callback(slot.sched.get(), sched_copy_experts, this);
+            ggml_backend_sched_set_realloc_callback(slot.sched.get(), sched_graph_realloc, this);
+            for (auto & res : slot.gf_res_prev) {
+                res = std::make_unique<llm_graph_result>(gf_res_reserve->get_max_nodes());
+            }
+            graph_slots.push_back(std::move(slot));
+            it = graph_slots.end() - 1;
+        } else {
+            it = std::min_element(graph_slots.begin(), graph_slots.end(), [](const graph_slot & a, const graph_slot & b) { return a.last_use < b.last_use; });
+        }
+        it->n_tokens = n_tokens;
+    }
+
+    std::swap(it->n_tokens,           graph_slot_n_tokens);
+    std::swap(it->sched,              sched);
+    std::swap(it->gf_res_prev,        gf_res_prev);
+    std::swap(it->gf_res_prev_active, gf_res_prev_active);
+    it->last_use = ++graph_slot_use;
+}
+
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
 static void ubatch_prepare_reserve(
               llama_ubatch                            & ubatch,
@@ -3415,10 +3473,7 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-    for (auto & res : gf_res_prev) {
-        res->reset();
-    }
-    gf_res_prev_active = nullptr;
+    graph_res_reset();
 
     // store the n_outputs as it is, and restore it afterwards
     // TODO: not sure if needed, might simplify in the future by removing this
@@ -4811,8 +4866,7 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
-            gf_res_prev_active = nullptr;
-            res->reset();
+            graph_res_reset();
 
             auto * gf = model.build_graph(gparams);
 
