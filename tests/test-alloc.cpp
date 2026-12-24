@@ -1452,6 +1452,12 @@ static void test_sched_share_buffers_grow_fail() {
     GGML_ASSERT(out_a2->buffer != NULL);
 
     test_alloc_limit = SIZE_MAX;
+
+    // the shared buffer is now smaller than the layout that failed
+    auto [ctx_b2, graph_b2, ctx_b2_ptr] = make_context();
+    make_scale_graph(ctx_b2, graph_b2, 256);
+    ggml_backend_sched_reset(sched_b.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b2));
 }
 
 int main() {
