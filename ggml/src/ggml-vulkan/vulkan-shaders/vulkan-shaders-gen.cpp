@@ -87,13 +87,12 @@ bool is_k_quant(const std::string& type_name) {
     return string_ends_with(type_name, "_k");
 }
 
-bool has_mmvq_shader(const std::string& type_name) {
-    return is_legacy_quant(type_name) || is_k_quant(type_name) || type_name == "mxfp4" ||
-           type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq4_xs";
-}
-
 bool is_iq_quant(const std::string& type_name) {
     return string_starts_with(type_name, "iq");
+}
+
+bool has_mmvq_shader(const std::string& type_name) {
+    return is_legacy_quant(type_name) || is_k_quant(type_name) || is_iq_quant(type_name) || type_name == "mxfp4";
 }
 
 bool is_lut_quant(const std::string& type_name) {

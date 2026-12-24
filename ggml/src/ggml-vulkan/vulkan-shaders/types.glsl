@@ -24,6 +24,11 @@
 #extension GL_EXT_shader_8bit_storage : require
 #endif
 
+// The host defines NO_DOT_ACCUMULATE if the device has no fast accumulating dot product.
+#ifdef NO_DOT_ACCUMULATE
+#define dotPacked4x8AccSatEXT(a, b, acc) (dotPacked4x8EXT(a, b) + (acc))
+#endif
+
 // Qualcomm drivers miscompile unpack8() and pack32() on 8-bit vectors. On those devices the host
 // defines AVOID_8BIT_VECTORS, and the 8-bit vector types and these two builtins are replaced
 // with 32-bit integer code. FP8, FP4 and coopmat2 shaders need the real 8-bit types and keep them.

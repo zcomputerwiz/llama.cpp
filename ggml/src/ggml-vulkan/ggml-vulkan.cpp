@@ -1372,7 +1372,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     const uint32_t D_lsb = D ^ (D & (D-1));  // extract lowest set bit
 
-    result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
+    // 8 leaves too many output values per thread for large heads. Measured on RDNA2: 16 is up to 5x faster.
+    const uint32_t max_d_split = device->architecture == AMD_RDNA2 ? 16 : 8;
+    result.d_split = std::min(std::min(result.subgroup_size, max_d_split), D_lsb / 4);
 
     // The scalar shader's column loop is empty if there are more thread groups than KV columns.
     result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
@@ -2338,11 +2340,14 @@ vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool 
     return result;
 }
 
-// The recipe compiled for this device: one more NAME=VALUE line where 8-bit vectors are avoided.
+// The recipe compiled for this device, with more NAME=VALUE lines for what the device lacks.
 std::string ggml_vk_shader_recipe(const vk_device & device, size_t size, const char * data) {
     std::string recipe(data, size);
     if (device->avoid_8bit_vectors) {
         recipe += "AVOID_8BIT_VECTORS=1\n";
+    }
+    if (!device->integer_dot_accumulate) {
+        recipe += "NO_DOT_ACCUMULATE=1\n";
     }
     return recipe;
 }
@@ -3172,6 +3177,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         return result;
     };
 
+    // Tiles for N <= 16, such as a block of draft tokens. The regular tiles would leave half of the work unused.
+    const bool narrow_n_scalar = device->architecture == AMD_RDNA2 && !device->coopmat_support && device->subgroup_size_control &&
+                                 device->subgroup_require_full_support && device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
+    const vk_tile_config narrow_n16_mmq  = {{ 128, 128, 16, 32, 32, 16, 1, 2, 4, 1, 32 }, { 128, 16, 1 }, 32, 16};
+    const vk_tile_config narrow_n16_bf16 = {{ 128, 128, 16, 16, 32, 16, 2, 2, 2, 1, 32 }, { 128, 16, 1 }, 32, 16};
+
     auto add_narrow_n_cm1_tile = [&](std::vector<vk_tile_config>& configs, ggml_type type, uint32_t bn) {
         constexpr uint32_t bm = 32, bk = 32;
         const uint32_t tm = device->coopmat_m, tn = device->coopmat_n, tk = device->coopmat_k;
@@ -3250,6 +3261,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     auto create_mmq_int = [&]() {
         std::vector<vk_tile_config> tc_mmq_int = {{s_warptile_mmq_int, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int, l_mmq_wg_denoms, l_align}};
         std::vector<vk_tile_config> tc_mmq_int_k = {{s_warptile_mmq_int_k, s_mmq_wg_denoms, s_align}, {m_warptile_mmq_int_k, m_mmq_wg_denoms, m_align}, {l_warptile_mmq_int_k, l_mmq_wg_denoms, l_align}};
+        if (narrow_n_scalar) {
+            tc_mmq_int.push_back(narrow_n16_mmq);
+            tc_mmq_int_k.push_back(narrow_n16_mmq);
+        }
         sg_create_mmq({GGML_TYPE_Q2_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q2_0_q8_1", MATMUL_SHADERS(matmul_q2_0_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q4_0, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q4_0_q8_1", MATMUL_SHADERS(matmul_q4_0_q8_1), sizeof(vk_mat_mat_push_constants), 3);
         sg_create_mmq({GGML_TYPE_Q4_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_int, "matmul_q4_1_q8_1", MATMUL_SHADERS(matmul_q4_1_q8_1), sizeof(vk_mat_mat_push_constants), 3);
@@ -3695,7 +3710,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             sg_create({GGML_TYPE_F16, GGML_TYPE_F32, false, true},  tc_mm, "matmul_f16_f32_f16acc", SPV_DOT2_F16ACC(matmul_f16_f32), sizeof(vk_mat_mat_push_constants), 3);
             sg_create({GGML_TYPE_F16, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f16_f32",        SPV_DOT2(matmul_f16_f32),        sizeof(vk_mat_mat_push_constants), 3);
             // BF16 - no dot2
-            sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", BF16_MATMUL_SHADERS(matmul_bf16_native, matmul_bf16), sizeof(vk_mat_mat_push_constants), 3);
+            auto tc_bf16 = tc_mm;
+            if (narrow_n_scalar) {
+                tc_bf16.push_back(narrow_n16_bf16);
+            }
+            sg_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_bf16, "matmul_bf16", BF16_MATMUL_SHADERS(matmul_bf16_native, matmul_bf16), sizeof(vk_mat_mat_push_constants), 3);
 
             for (const auto type : non_lut_quant_types) {
                 sg_create_quant({type, GGML_TYPE_F32, false, true},  tc_mmq, "matmul_quant_f32_f16acc", SPV_DOT2_F16ACC(matmul_quant_f32), sizeof(vk_mat_mat_push_constants), 3);
@@ -3941,7 +3960,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     uint32_t rm_kq = 2;
     uint32_t rm_stdq_int = 1;
     uint32_t rm_kq_int = 1;
-    auto const &rm_iq_int = [](uint32_t i) { return i == 0 ? 8u : 4u; };
+    // RDNA2 runs out of registers with 4 rows and 7 or more columns
+    auto const &rm_iq_int = [&](uint32_t i) { return i == 0 ? 8u : i >= 6 && device->architecture == AMD_RDNA2 ? 3u : 4u; };
     if (device->vendor_id == VK_VENDOR_ID_AMD) {
         if (device->architecture == AMD_GCN) {
             rm_stdq = 2;
@@ -4104,7 +4124,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     {GGML_TYPE_Q6_K, arr_dmmv_q6_k_q8_1[reduc], rm_kq_int},
                     {GGML_TYPE_IQ1_S, arr_dmmv_iq1_s_q8_1[reduc], rm_iq_int(i)},
                     {GGML_TYPE_IQ1_M, arr_dmmv_iq1_m_q8_1[reduc], rm_iq_int(i)},
+                    {GGML_TYPE_IQ2_XXS, arr_dmmv_iq2_xxs_q8_1[reduc], rm_iq_int(i)},
+                    {GGML_TYPE_IQ2_XS, arr_dmmv_iq2_xs_q8_1[reduc], rm_iq_int(i)},
+                    {GGML_TYPE_IQ2_S, arr_dmmv_iq2_s_q8_1[reduc], rm_iq_int(i)},
+                    {GGML_TYPE_IQ3_XXS, arr_dmmv_iq3_xxs_q8_1[reduc], rm_iq_int(i)},
+                    {GGML_TYPE_IQ3_S, arr_dmmv_iq3_s_q8_1[reduc], rm_iq_int(i)},
                     {GGML_TYPE_IQ4_XS, arr_dmmv_iq4_xs_q8_1[reduc], rm_stdq_int},
+                    {GGML_TYPE_IQ4_NL, arr_dmmv_iq4_nl_q8_1[reduc], rm_stdq_int},
                 };
 
                 const bool use_four_rows = is_rdna3_or_4 && i >= 4;
@@ -4172,7 +4198,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ1_S], arr_dmmv_id_iq1_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ1_M], arr_dmmv_id_iq1_m_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_XXS], arr_dmmv_id_iq2_xxs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_XS], arr_dmmv_id_iq2_xs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_S], arr_dmmv_id_iq2_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ3_XXS], arr_dmmv_id_iq3_xxs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ3_S], arr_dmmv_id_iq3_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ4_XS], arr_dmmv_id_iq4_xs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ4_NL], arr_dmmv_id_iq4_nl_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, true, use_subgroups, subgroup_size_int);
         }
     }
 
@@ -4459,9 +4491,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // the unrolled fixed-count loop variants miscompile on Qualcomm's driver
     const uint32_t rms_unroll = device->driver_id != vk::DriverId::eQualcommProprietary;
 #define RMS_SHADER(name) (rms_subgroups ? name##_subgroup_len : name##_len), (rms_subgroups ? name##_subgroup_data : name##_data)
-    // 128/256/512 block sizes, picked by row length
+    // 128/256/512 block sizes, picked by row length. RDNA2 is faster with 1024 for long rows.
+    const uint32_t rms_max_block_size = device->architecture == AMD_RDNA2 && device->properties.limits.maxComputeWorkGroupInvocations >= 1024 &&
+                                        device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 ? 1024 : 512;
     for (uint32_t i = 0; i < 3; ++i) {
-        const uint32_t block_size = 128u << i;
+        const uint32_t block_size = i == 2 ? rms_max_block_size : 128u << i;
         const std::string suffix = "_" + std::to_string(block_size);
         ggml_vk_create_pipeline2(device, device->pipeline_rms_norm[0][0][i], "rms_norm_f32" + suffix, RMS_SHADER(rms_norm_f32), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
         ggml_vk_create_pipeline2(device, device->pipeline_rms_norm[0][1][i], "rms_norm_mul_f32" + suffix, RMS_SHADER(rms_norm_f32), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
@@ -5792,6 +5826,8 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         device->integer_dot_signed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated;
         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
+        device->integer_dot_accumulate = shader_integer_dot_product_props.integerDotProductAccumulatingSaturating4x8BitPackedSignedAccelerated &&
+            (!device->integer_dot_mixed || shader_integer_dot_product_props.integerDotProductAccumulatingSaturating4x8BitPackedMixedSignednessAccelerated);
         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
         if (ggml_vk_integer_dot_broken(device->driver_id, device->properties.deviceID)) {
@@ -7257,7 +7293,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             case GGML_TYPE_Q6_K:
             case GGML_TYPE_IQ1_S:
             case GGML_TYPE_IQ1_M:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
             case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
                 break;
             default:
                 return nullptr;
@@ -7358,7 +7400,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
             case GGML_TYPE_Q6_K:
             case GGML_TYPE_IQ1_S:
             case GGML_TYPE_IQ1_M:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
             case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
                 break;
             default:
                 return nullptr;
@@ -8787,6 +8835,21 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     return quantize_y_fp8 && fp8.apply_weight_scale;
 }
 
+// The MMVQ shaders of these types are only measured on RDNA2. A single column is limited by memory there, and the dequant shader is faster.
+static bool ggml_vk_mmvq_type_ok(const vk_device& device, uint32_t n, ggml_type src0_type) {
+    switch (src0_type) {
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+            return device->mmvq_mode == 1 || (device->architecture == AMD_RDNA2 && n > 1);
+        default:
+            return true;
+    }
+}
+
 static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type) {
     if (device->mmvq_mode == 1) {
         return true;
@@ -8900,6 +8963,7 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
     vk_pipeline pipeline;
     if (ctx->device->integer_dot_signed && (b->type == GGML_TYPE_F32 || b_bf16) && ggml_is_contiguous(b) &&
         (b->ne[1] * b->ne[0]) % (b_bf16 ? 8 : 4) == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
+        ggml_vk_mmvq_type_ok(ctx->device, b->ne[indexed ? 2 : 1], a->type) &&
         ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type)) {
         pipeline = get_pipeline(GGML_TYPE_Q8_1);
     }

@@ -12,6 +12,13 @@ int32_t mmq_dot(const int32_t a, const int32_t b) {
     return dotPacked4x8EXT(a, b);
 }
 
+int32_t mmq_dot_acc(const int32_t a, const int32_t b, const int32_t acc) {
+    if (MMQ_SUDOT) {
+        return dotPacked4x8AccSatEXT(uint32_t(a), b, acc);
+    }
+    return dotPacked4x8AccSatEXT(a, b, acc);
+}
+
 // With MMQ_SUDOT, flip the sign bit of each byte. This adds a bias of 128 to signed quants.
 int32_t mmq_a_store(const int32_t v) {
     return MMQ_SUDOT ? v ^ int32_t(0x80808080) : v;
@@ -54,7 +61,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 ACC_TYPE mmq_dot_product(const uint ib_a) {
     int32_t q_sum = 0;
     [[unroll]] for (uint iqs = 0; iqs < 8; ++iqs) {
-        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(cache_a[ib_a].qs[iqs], cache_b.qs[iqs], q_sum);
     }
 
     return ACC_TYPE(float(cache_a[ib_a].dm) * (float(q_sum) * float(cache_b.ds.x) - float(cache_b.ds.y)));
@@ -115,8 +122,8 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         const int32_t qs_b0 = cache_b.qs[iqs];
         const int32_t qs_b1 = cache_b.qs[iqs + 4];
 
-        q_sum += mmq_dot(qs_a.x, qs_b0);
-        q_sum += mmq_dot(qs_a.y, qs_b1);
+        q_sum = mmq_dot_acc(qs_a.x, qs_b0, q_sum);
+        q_sum = mmq_dot_acc(qs_a.y, qs_b1, q_sum);
     }
 
 #ifdef DATA_A_Q4_0
@@ -189,8 +196,8 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         const int32_t qs_b0 = cache_b.qs[iqs];
         const int32_t qs_b1 = cache_b.qs[iqs + 4];
 
-        q_sum += mmq_dot(qs_a0, qs_b0);
-        q_sum += mmq_dot(qs_a1, qs_b1);
+        q_sum = mmq_dot_acc(qs_a0, qs_b0, q_sum);
+        q_sum = mmq_dot_acc(qs_a1, qs_b1, q_sum);
     }
 
 #ifdef DATA_A_Q5_0
@@ -234,7 +241,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         const int32_t qs_a = cache_a[ib_a].qs[iqs];
         const int32_t qs_b = cache_b.qs[iqs];
 
-        q_sum += mmq_dot(qs_a, qs_b);
+        q_sum = mmq_dot_acc(qs_a, qs_b, q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
@@ -285,7 +292,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
         const int32_t qs_a = cache_a[ib_a].qs[iqs];
 
-        q_sum += mmq_dot(qs_a, cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(qs_a, cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
@@ -330,7 +337,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 ACC_TYPE mmq_dot_product(const uint ib_a) {
     int32_t q_sum = 0;
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
-        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(cache_a[ib_a].qs[iqs], cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
@@ -377,7 +384,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 ACC_TYPE mmq_dot_product(const uint ib_a) {
     int32_t q_sum = 0;
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
-        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(cache_a[ib_a].qs[iqs], cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
@@ -440,7 +447,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         const int32_t qs_a = int32_t((cache_a[ib_a].qs[iqs / 4] >> ((iqs % 4) * 2)) & 0x03030303);
 
         sum_d += mmq_dot(qs_a, cache_b.qs[iqs]) * (scale & 0xF);
-        sum_m += mmq_dot(scale_m, cache_b.qs[iqs]);
+        sum_m = mmq_dot_acc(scale_m, cache_b.qs[iqs], sum_m);
     }
 
     return ACC_TYPE(float(cache_b.ds.x) * (float(cache_a[ib_a].dm.x) * float(sum_d) - float(cache_a[ib_a].dm.y) * float(sum_m)));
@@ -506,7 +513,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         const int32_t qs_u = int32_t((cache_a[ib_a].qs[iqs / 2] >> ((iqs % 2) * 4)) & 0x0F0F0F0F);
         const int32_t qs_a = MMQ_SUDOT ? qs_u : pack32(unpack8(qs_u) - int8_t(4));
 
-        q_sum += mmq_dot(qs_a, cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(qs_a, cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 4 * cache_b_qsum[0];
@@ -518,7 +525,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         const int32_t qs_u = int32_t((cache_a[ib_a].qs[iqs / 2] >> ((iqs % 2) * 4)) & 0x0F0F0F0F);
         const int32_t qs_a = MMQ_SUDOT ? qs_u : pack32(unpack8(qs_u) - int8_t(4));
 
-        q_sum += mmq_dot(qs_a, cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(qs_a, cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 4 * cache_b_qsum[1];
@@ -593,7 +600,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         const int32_t qs_a = cache_a[ib_a].qs[iqs];
 #endif
 
-        q_sum += mmq_dot(qs_a, cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(qs_a, cache_b.qs[iqs], q_sum);
     }
 
     return ACC_TYPE(float(cache_b.ds.x) * float(cache_a[ib_a].dm.x) * float(q_sum) - float(cache_a[ib_a].dm.y) * float(cache_b.ds.y));
@@ -650,7 +657,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
     [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
         const int32_t qs_a = cache_a[ib_a].qs[iqs];
 
-        q_sum += mmq_dot(qs_a, cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(qs_a, cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 32 * cache_b_qsum[0];
@@ -661,7 +668,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
     [[unroll]] for (uint iqs = 4; iqs < 8; iqs++) {
         const int32_t qs_a = cache_a[ib_a].qs[iqs];
 
-        q_sum += mmq_dot(qs_a, cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(qs_a, cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 32 * cache_b_qsum[1];
@@ -723,7 +730,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 ACC_TYPE mmq_dot_product(const uint ib_a) {
     int32_t q_sum = 0;
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
-        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(cache_a[ib_a].qs[iqs], cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
@@ -929,7 +936,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
     int32_t q_sum = 0;
 
     [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
-        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(cache_a[ib_a].qs[iqs], cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 128 * cache_b_qsum[0];
@@ -938,7 +945,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
     q_sum = 0;
 
     [[unroll]] for (uint iqs = 4; iqs < 8; iqs++) {
-        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(cache_a[ib_a].qs[iqs], cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 128 * cache_b_qsum[1];
@@ -962,7 +969,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 ACC_TYPE mmq_dot_product(const uint ib_a) {
     int32_t q_sum = 0;
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
-        q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+        q_sum = mmq_dot_acc(cache_a[ib_a].qs[iqs], cache_b.qs[iqs], q_sum);
     }
     if (MMQ_SUDOT) {
         q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
