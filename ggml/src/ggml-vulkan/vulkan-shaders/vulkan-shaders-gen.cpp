@@ -771,6 +771,7 @@ void process_shaders() {
     string_to_spv("stream_k_fixup_bf16", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("split_k_reduce_bf16_native", "mul_mat_split_k_reduce.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
     string_to_spv("stream_k_fixup_bf16_native", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
+    string_to_spv("flash_attn_bcast", "flash_attn_bcast.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}});
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});
 
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
@@ -789,8 +790,8 @@ void process_shaders() {
     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
 
-    string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
     string_to_spv("quantize_q8_x8", "quantize_q8_x8.comp", {});
+    string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
 
     string_to_spv("quantize_q8_1_x4", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}});
@@ -1178,7 +1179,6 @@ void write_output_files(const char * header, const char * source) {
             write_mat_vec_shaders(tname, "q8_1", false, "");
             write_mat_vec_shaders(tname, "q8_1", true, "");
         }
-        if (tname == "mxfp4" || tname == "nvfp4") {
         if (has_mat_vec_row_shader(tname)) {
             const std::string decl = "const vk_mat_vec_shader arr_dmmv_" + tname + "_q8_x8[" + std::to_string(mat_vec_row_cols.size()) + "]";
             hdr << "extern " << decl << ";\n";
@@ -1189,6 +1189,7 @@ void write_output_files(const char * header, const char * source) {
             }
             src << "};\n";
         }
+        if (tname == "mxfp4" || tname == "nvfp4") {
             write_mat_vec_shaders(tname, "f32", false, "_ocp");
             write_mat_vec_shaders(tname, "f16", false, "_ocp");
             write_mat_vec_shaders(tname, "f32", true, "_ocp");

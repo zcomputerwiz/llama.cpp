@@ -1884,6 +1884,16 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_flash_attn_ext_swa(2, gqa, 2560, 4,  512, 129, true));
     }
     test_cases.emplace_back(new test_flash_attn_ext_swa(2, 6, 2048, 8, 512, 129));
+    // several heads per K/V head, K/V stored by cells
+    test_cases.emplace_back(new test_flash_attn_ext_swa(2, 2, 1476, 8, 1, 0, true)); // fully masked tokens next to tokens that use the last cells
+    for (int64_t nb : {1, 8, 16, 300}) {
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 1536, nb, 1024, 700));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, 16, 1549, nb,   40));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(8, 4,  1549, nb,   40));
+        test_cases.emplace_back(new test_flash_attn_ext_swa(2, 8,  1536, nb, 1024, 700));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {32, 2},  100, nb, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 2}, 4096, nb, true,  false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
 
     // sparse mask with large batch size
     test_cases.emplace_back(new test_flash_attn_ext(512, 512, 1, { 8, 1}, 4096, 64, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, false,  512));

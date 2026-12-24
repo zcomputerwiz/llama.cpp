@@ -1,0 +1,191 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "types.glsl"
+#include "flash_attn_base.glsl"
+
+// Attention with f16 K/V of 128 values. A workgroup has 16 rows (heads x tokens) that use the same K and V.
+// Each subgroup does blocks of 32 cells, shared memory merges the results.
+// Q*K: an invocation is a cell. P*V: an invocation is 4 values. The other factor is broadcast, so all multiply-adds are packed 16-bit operations.
+
+#define ROWS 16
+#define SG_SIZE 32
+#define V_STEP 8 // cells per step of P*V
+
+#define LOG2E 1.4426950408889634
+#define LN2   0.6931471805599453
+
+const uint32_t num_subgroups = WorkGroupSize / SG_SIZE;
+// a row is one head of one token
+const uint32_t HEADS = ROWS / GQA_TOK;
+
+layout (binding = 0) readonly buffer Q {vec2 data_q[];};
+// 32-bit words: the AMD Windows driver splits f16vec4 loads into four 16-bit loads
+layout (binding = 1) readonly buffer K {uvec4 data_k[];};
+layout (binding = 2) readonly buffer V {uvec2 data_v[];};
+layout (binding = 3) readonly buffer M {float16_t data_m[];};
+
+shared f16vec4 osh[num_subgroups * ROWS][SG_SIZE];
+shared float msh[num_subgroups * ROWS];
+shared float lsh[num_subgroups * ROWS];
+
+#define FOR_ROWS [[unroll]] for (uint r = 0; r < ROWS; ++r)
+
+void main() {
+    // not init_indices(), each division is about 100 bytes of code
+    const uint tok_groups = CEIL_DIV(p.ne2, GQA_TOK);
+    const uint tok = gl_WorkGroupID.x % tok_groups * GQA_TOK;
+    const uint split = gl_WorkGroupID.x / tok_groups;
+    const uint head = gl_WorkGroupID.y * HEADS;
+    const uint kv_head = gl_WorkGroupID.y / p.split_kv;
+    const uint batch = gl_WorkGroupID.z;
+
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint q_offset = (tok * p.nb01 + (head * p.nb02 + batch * p.nb03) / 4) / 2 + lane;
+    const uint k_offset = (kv_head * p.nb12 + batch * p.nb13) / 16;
+    const uint v_offset = (kv_head * p.nb22 + batch * p.nb23) / 8;
+    const uint m_offset = ((p.nem3 > 1 ? batch : 0) * p.nem1 + tok) * p.KV;
+
+    // the driver unrolls loops with a constant count, then the code does not fit the instruction cache
+    const uint one = min(p.k_num, 1);
+
+    // the last group can have fewer tokens
+    const uint last_tok = p.ne2 - 1 - tok;
+
+    uint qa[ROWS], qb[ROWS];
+    const float q_scale = p.scale * LOG2E;
+    FOR_ROWS {
+        const uint i = q_offset + min(r / HEADS, last_tok) * (p.nb01 / 2) + r % HEADS * (p.nb02 / 8);
+        qa[r] = packFloat2x16(f16vec2(data_q[i] * q_scale));
+        qb[r] = packFloat2x16(f16vec2(data_q[i + SG_SIZE] * q_scale));
+    }
+
+    // output, maximum of the logits (log2) and sum of the weights
+    vec4 Of[ROWS];
+    float Mf[ROWS], Lf[ROWS];
+    FOR_ROWS {
+        Of[r] = vec4(0);
+        Mf[r] = NEG_FLT_MAX_OVER_2;
+        Lf[r] = 0;
+    }
+
+    // interleave the blocks, so each split gets the same share of a sliding window
+    [[dont_unroll]] for (uint c0 = (split * num_subgroups + subgroupBroadcastFirst(gl_SubgroupID)) * SG_SIZE; c0 < p.KV; c0 += p.k_num * WorkGroupSize) {
+        const uint col = min(c0 + lane, p.KV - 1);
+        float s[ROWS];
+        float s_max = NEG_FLT_MAX_OVER_2;
+        FOR_ROWS {
+            // cells past the end need -inf, a finite value has a weight if all cells of a row are masked
+            s[r] = c0 + lane >= p.KV ? uintBitsToFloat(0xFF800000) : MASK_ENABLE ? float(data_m[m_offset + min(r / HEADS, last_tok) * p.KV + col]) * LOG2E : 0;
+            s_max = max(s_max, s[r]);
+        }
+        if (subgroupAll(s_max <= NEG_FLT_MAX_OVER_2)) {
+            continue;
+        }
+
+        const uint k_row = k_offset + col * p.nb11 / 8;
+        [[dont_unroll]] for (uint h = 0; h < 4 * one; ++h) {
+            f16vec4 k[8];
+            [[unroll]] for (uint d = 0; d < 4; ++d) {
+                const uvec4 x = data_k[k_row + 4 * h + d];
+                k[2 * d]     = f16vec4(unpackFloat2x16(x.x), unpackFloat2x16(x.y));
+                k[2 * d + 1] = f16vec4(unpackFloat2x16(x.z), unpackFloat2x16(x.w));
+            }
+            const uint l = (h & 1) * 16;
+            uint q[ROWS];
+            FOR_ROWS q[r] = h < 2 ? qa[r] : qb[r];
+            f16vec2 t[ROWS];
+            FOR_ROWS t[r] = f16vec2(0);
+            [[unroll]] for (uint d = 0; d < 8; ++d) {
+                FOR_ROWS t[r] = fma(k[d].xy, unpackFloat2x16(subgroupBroadcast(q[r], l + 2 * d)), t[r]);
+                FOR_ROWS t[r] = fma(k[d].zw, unpackFloat2x16(subgroupBroadcast(q[r], l + 2 * d + 1)), t[r]);
+            }
+            FOR_ROWS s[r] += float(t[r].x) + float(t[r].y);
+        }
+
+        float w[ROWS];
+        FOR_ROWS {
+            const float m_new = max(Mf[r], subgroupMax(s[r]) + FATTN_KQ_MAX_OFFSET * LOG2E);
+            const float scale = exp2(Mf[r] - m_new);
+            w[r] = exp2(s[r] - m_new);
+            Lf[r] = fma(Lf[r], scale, w[r]);
+            Of[r] *= scale;
+            Mf[r] = m_new;
+        }
+
+        uint w2[ROWS / 2];
+        [[unroll]] for (uint r = 0; r < ROWS / 2; ++r) {
+            w2[r] = packFloat2x16(f16vec2(w[2 * r], w[2 * r + 1]));
+        }
+        f16vec4 o[ROWS];
+        FOR_ROWS o[r] = f16vec4(0);
+        [[dont_unroll]] for (uint h = 0; h < SG_SIZE * one; h += V_STEP) {
+            f16vec4 v[V_STEP];
+            [[unroll]] for (uint c = 0; c < V_STEP; ++c) {
+                const uvec2 x = data_v[v_offset + min(c0 + h + c, p.KV - 1) * (p.nb21 / 4) + lane];
+                v[c] = f16vec4(unpackFloat2x16(x.x), unpackFloat2x16(x.y));
+            }
+            [[unroll]] for (uint c = 0; c < V_STEP; ++c) {
+                [[unroll]] for (uint r = 0; r < ROWS / 2; ++r) {
+                    const f16vec2 x = unpackFloat2x16(subgroupBroadcast(w2[r], h + c));
+                    o[2 * r]     = fma(v[c], x.xxxx, o[2 * r]);
+                    o[2 * r + 1] = fma(v[c], x.yyyy, o[2 * r + 1]);
+                }
+            }
+        }
+        FOR_ROWS Of[r] += vec4(o[r]);
+    }
+
+    FOR_ROWS {
+        const uint idx = gl_SubgroupID * ROWS + r;
+        const float l = subgroupAdd(Lf[r]);
+        // the mean fits in 16 bits
+        osh[idx][lane] = f16vec4(Of[r] * (1 / max(l, 1e-30)));
+        if (lane == 0) {
+            msh[idx] = Mf[r];
+            lsh[idx] = l;
+        }
+    }
+    barrier();
+
+    // each subgroup stores some of the rows
+    [[dont_unroll]] for (uint r = gl_SubgroupID; r < ROWS * one; r += num_subgroups) {
+        if (r / HEADS > last_tok) {
+            break;
+        }
+        float m = NEG_FLT_MAX_OVER_2;
+        [[dont_unroll]] for (uint g = 0; g < num_subgroups * one; ++g) {
+            m = max(m, msh[g * ROWS + r]);
+        }
+        float l = 0;
+        vec4 o = vec4(0);
+        [[dont_unroll]] for (uint g = 0; g < num_subgroups * one; ++g) {
+            const float w = lsh[g * ROWS + r] * exp2(msh[g * ROWS + r] - m);
+            l += w;
+            o += vec4(osh[g * ROWS + r][lane]) * w;
+        }
+
+        // see flash_attn_split_k_reduce.comp for the order
+        const uint part = split + p.k_num * (tok + r / HEADS + p.ne2 * batch);
+        const uint row = head + r % HEADS;
+        if (p.k_num > 1) {
+            // the reduce shader divides by the sum
+            if (lane == 0) {
+                const uint i = p.ne1 * (HSV * p.k_num * p.ne2 * p.ne3 + 2 * part) + row;
+                data_o[i] = l;
+                data_o[i + p.ne1] = m * LN2;
+            }
+        } else {
+            o *= l == 0 ? 0 : 1 / l;
+        }
+        data_ov4[(p.ne1 * part + row) * SG_SIZE + lane] = o;
+    }
+}

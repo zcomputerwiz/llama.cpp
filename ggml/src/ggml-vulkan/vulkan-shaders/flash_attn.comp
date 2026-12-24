@@ -51,9 +51,10 @@ const float LOG2E = 1.4426950408889634f;
 layout (binding = 0) readonly buffer Q {float data_q[];};
 layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
 layout (binding = 1) readonly buffer K {float16_t data_k[];};
-layout (binding = 1) readonly buffer KV4 {f16vec4 data_kv4[];};
+// 32-bit words: the AMD Windows driver splits f16vec4 loads into four 16-bit loads
+layout (binding = 1) readonly buffer KV4 {uvec2 data_kv4[];};
 layout (binding = 2) readonly buffer V {float16_t data_v[];};
-layout (binding = 2) readonly buffer VV4 {f16vec4 data_vv4[];};
+layout (binding = 2) readonly buffer VV4 {uvec2 data_vv4[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
 
 // If SubGroupSize is set to 0 then only use shmem reductions
@@ -86,6 +87,14 @@ shared FLOAT_TYPEV4 kvsh[SHMEM_STAGING != 0 ? Bc * kvsh_stride : 1];
 shared block_a_cache kblocksh[SHMEM_STAGING != 0 ? Bc * qf_stride : 1];
 #endif
 
+FLOAT_TYPEV4 unpack_f16vec4(uvec2 x) {
+#ifdef FLOAT16
+    return FLOAT_TYPEV4(unpackFloat2x16(x.x), unpackFloat2x16(x.y));
+#else
+    return FLOAT_TYPEV4(unpackHalf2x16(x.x), unpackHalf2x16(x.y));
+#endif
+}
+
 shared vec4 occupancy_limiter[LIMIT_OCCUPANCY_SHMEM > 0 ? LIMIT_OCCUPANCY_SHMEM : 1];
 
 #ifdef MMQ
@@ -102,7 +111,7 @@ FLOAT_TYPEV4 load_v(uint32_t c_idx, uint32_t vcol, uint32_t d_idx, uint32_t v_of
         uint iqs = (coord % BLOCK_SIZE_V);
         Vf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
     } else {
-        Vf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d_idx]);
+        Vf = unpack_f16vec4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d_idx]);
     }
     return kv_active ? Vf : FLOAT_TYPEV4(0);
 }
@@ -339,7 +348,7 @@ void main() {
                             uint iqs = (coord % BLOCK_SIZE_K);
                             K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
                         } else {
-                            K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d]);
+                            K_Tf = unpack_f16vec4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d]);
                         }
                     }
 
@@ -395,7 +404,7 @@ void main() {
                         uint iqs = (coord % BLOCK_SIZE_K);
                         K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
                     } else {
-                        K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid]);
+                        K_Tf = unpack_f16vec4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid]);
                     }
                     K_Tf = kv_active ? K_Tf : FLOAT_TYPEV4(0);
                     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
@@ -421,7 +430,7 @@ void main() {
                         uint iqs = (coord % BLOCK_SIZE_K);
                         K_Tf = dequantize4(ib, iqs, k_offset, BINDING_IDX_K);
                     } else {
-                        K_Tf = FLOAT_TYPEV4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid]);
+                        K_Tf = unpack_f16vec4(data_kv4[k_offset / 4 + kcol * k_stride / 4 + d * D_split + d_tid]);
                     }
                     K_Tf = kv_active ? K_Tf : FLOAT_TYPEV4(0);
                     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
@@ -584,7 +593,7 @@ void main() {
                             uint iqs = (coord % BLOCK_SIZE_V);
                             V_Tf = dequantize4(ib, iqs, v_offset, BINDING_IDX_V);
                         } else {
-                            V_Tf = FLOAT_TYPEV4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d]);
+                            V_Tf = unpack_f16vec4(data_vv4[v_offset / 4 + vcol * v_stride / 4 + d]);
                         }
                     }
 

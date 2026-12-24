@@ -2909,6 +2909,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     };
 
     for (auto &fa : device->pipeline_flash_attn_f32_f16) {
+        if (fa.first.path == FA_SCALAR_BCAST) {
+            ggml_vk_create_pipeline(device, fa.second, "flash_attn_bcast", flash_attn_bcast_len, flash_attn_bcast_data, "main", 10,
+                                    sizeof(vk_flash_attn_push_constants), {fa.first.Br, 1, 1},
+                                    get_fa_spec_constants(device, fa.first), 1, true, true, fa.first.subgroup_size);
+        }
         if (fa.first.path != FA_SCALAR) continue;
         const uint32_t Br = fa.first.Br;
         const uint32_t Bc = fa.first.Bc;
@@ -4496,11 +4501,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_fa_kv_rows_copy, "fa_kv_rows_copy", fa_kv_rows_copy_len, fa_kv_rows_copy_data, "main", 3, 5 * sizeof(uint32_t), {256 * 8, 1, 1}, {}, 1);
 
-    if (device->subgroup_clustered && device->subgroup_require_full_support) {
-        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
-        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_len : quantize_q8_1_bf16_x4_subgroup_len, device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_data : quantize_q8_1_bf16_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
-    } else {
-        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
     if (device->architecture == AMD_RDNA2 && device->integer_dot_signed && device->subgroup_size_control && device->subgroup_require_full_support &&
         device->subgroup_min_size <= 32 && device->subgroup_max_size >= 64 && device->subgroup_arithmetic && device->subgroup_ballot && device->subgroup_clustered) {
         const struct {
@@ -4528,6 +4528,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_x8, "quantize_q8_x8", quantize_q8_x8_len, quantize_q8_x8_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {256, 1, 1}, {}, 1, true, true, 64);
     }
 
+    if (device->subgroup_clustered && device->subgroup_require_full_support) {
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_subgroup_len, quantize_q8_1_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_len : quantize_q8_1_bf16_x4_subgroup_len, device->bf16_native ? quantize_q8_1_bf16_x4_native_subgroup_data : quantize_q8_1_bf16_x4_subgroup_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1, true, true);
+    } else {
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_bf16_x4, "quantize_q8_1_bf16_x4", device->bf16_native ? quantize_q8_1_bf16_x4_native_len : quantize_q8_1_bf16_x4_len, device->bf16_native ? quantize_q8_1_bf16_x4_native_data : quantize_q8_1_bf16_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
     }
 
@@ -9138,12 +9143,12 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
         }
     }
     if (!pipeline) {
+        quantize_y = nullptr;
         pipeline = get_pipeline(ggml_vk_mat_vec_y_type(b, indexed));
     }
     if (ggml_nbytes(a) > ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
     }
-        quantize_y = nullptr;
     return pipeline;
 }
 
@@ -9188,12 +9193,12 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     vk_pipeline quantize_y;
     vk_pipeline dmmv = ggml_vk_mat_vec_pipeline(ctx, dst, swap_inputs, quantize_y);
+    const bool row_shader = quantize_y && quantize_y == ctx->device->pipeline_quantize_q8_x8;
     const ggml_type y_kernel_type = ggml_vk_mat_vec_y_type(src1, false);
     const bool y_needs_copy = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
-    const bool row_shader = quantize_y && quantize_y == ctx->device->pipeline_quantize_q8_x8;
     if (x_non_contig) {
         to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, src0, nullptr, src0->type);
     }
@@ -11513,6 +11518,26 @@ static vk_fa_fp8_sel ggml_vk_fa_fp8_select(ggml_backend_vk_context * ctx, const 
     return sel;
 }
 
+// flash_attn_bcast.comp has a fixed shape. It is only measured on RDNA2 with the AMD proprietary driver.
+static bool ggml_vk_fa_use_bcast(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    const int64_t heads = q->ne[2] / k->ne[2];
+    return ggml_vk_fa_avoid_spills(device) && device->fp16 && device->subgroup_size_control && device->subgroup_require_full_support &&
+           device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32 && device->subgroup_arithmetic && device->subgroup_ballot && device->subgroup_vote &&
+           k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && k->ne[0] == 128 && v->ne[0] == 128 &&
+           k->ne[2] == v->ne[2] && heads * k->ne[2] == q->ne[2] && (!mask || mask->ne[2] == 1) &&
+           k->ne[3] == q->ne[3] && v->ne[3] == q->ne[3] && (!mask || mask->ne[3] == 1 || mask->ne[3] == q->ne[3]) &&
+           // 16 rows (heads x tokens) use the same K and V
+           heads > 1 && (heads % 16 == 0 || 16 % heads == 0) && heads * q->ne[1] >= 16 &&
+           // slower for a single token with a short context
+           (q->ne[1] > 1 || k->ne[1] >= 2048) &&
+           ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f && // ALiBi, softcap
+           ggml_get_op_params_i32(dst, 4) == 0 && !dst->src[4] && !dst->src[5] && !dst->src[6]; // sparse mask, sinks, K/V rows, bias
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -11631,12 +11656,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
     vk_fa_fp8_sel fp8 = ggml_vk_fa_fp8_select(ctx, q, k, v, mask, dst, KV, qk_ratio, f32acc, !kv_rows || rows_compact,
                                                is_dense_kv_cache(k) && is_dense_kv_cache(v));
+    const bool use_bcast = ggml_vk_fa_use_bcast(ctx->device, dst) && tensor_aligned_with(q, 16) && tensor_aligned_with(k, 16) && tensor_aligned_with(v, 16);
     // gated to AMD, except RDNA4, which regressed in benchmarks
     const bool kv_raw_strided = (rows_compact && (kv_raw || fp8.mode != FA_FP8_NONE) && (HSK % 8) == 0 && (HSV % 8) == 0) ||
                                 (ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
                                  ctx->device->architecture != vk_device_architecture::AMD_RDNA4 &&
                                  neq1 >= 256 &&
-                                 kv_raw &&
+                                 kv_raw && !use_bcast &&
                                  (k->nb[1] != (uint64_t)HSK * ggml_type_size(k->type) ||
                                   v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
                                  (HSK % 8) == 0 && (HSV % 8) == 0);
@@ -11700,7 +11726,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    if (N <= 8 && gqa_group > 1 &&
+    if (use_bcast) {
+        tuning_params = {};
+        tuning_params.path           = FA_SCALAR_BCAST;
+        tuning_params.workgroup_size = 128;
+        tuning_params.subgroup_size  = 32;
+        tuning_params.block_rows     = 16;
+        tuning_params.block_cols     = 32;
+        gqa_ratio = std::min(qk_ratio, tuning_params.block_rows);
+        N = tuning_params.block_rows;
+        workgroups_x = CEIL_DIV((uint32_t)neq1, tuning_params.block_rows / gqa_ratio);
+        workgroups_y /= gqa_ratio;
+    } else if (N <= 8 && gqa_group > 1 &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_group, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
         // Retuning can shrink the tile to fit in shared memory.
@@ -11754,9 +11791,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t shader_core_count = ctx->device->shader_core_count ? ctx->device->shader_core_count * shader_core_count_multiplier : 16;
 
     // Fold several query tokens into one GQA row tile, so each K/V block is loaded once per gqa_tok tokens
-    uint32_t gqa_tok = 1;
+    uint32_t gqa_tok = use_bcast ? tuning_params.block_rows / gqa_ratio : 1;
     static const bool disable_qtok_fold = getenv("GGML_VK_FA_QTOK_FOLD_DISABLE") != nullptr;
-    if (!disable_qtok_fold && gqa_ratio > 1 && neq1 > 1 && !use_sparse && fp8.mode != FA_FP8_CM1) {
+    if (!disable_qtok_fold && !use_bcast && gqa_ratio > 1 && neq1 > 1 && !use_sparse && fp8.mode != FA_FP8_CM1) {
         vk_fa_tuning_params fold_params = tuning_params;
         bool fold_pays = true;
         if (tuning_params.path == FA_SCALAR) {
@@ -11895,7 +11932,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
     // K/V row lists often end in padding that the mask hides, so use it for them even with few rows per list.
     // With GQA every tile reads the mask opt bits of row block 0, so that block has to hold all query rows.
-    bool use_mask_opt = mask && !use_sparse && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
+    bool use_mask_opt = mask && !use_sparse && !use_bcast && (nem1 >= 32 || use_kv_rows) && (gqa_ratio == 1 || neq1 <= tuning_params.block_rows)
                         && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
@@ -12031,6 +12068,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // Match the shader's per-split block count so no split is empty.
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
+    } else if (use_bcast) {
+        // each split takes every split_k-th group of blocks, so split_kv is free for the workgroups per K/V head
+        split_kv = qk_ratio / gqa_ratio;
+        split_k = std::min<uint32_t>(CEIL_DIV(shader_core_count * 4, workgroups_x * workgroups_y * workgroups_z), CEIL_DIV(KV, tuning_params.workgroup_size));
     } else if (gqa_ratio > 1) {
         const uint32_t target_wgs = one_wave ? split_cores : split_cores * 2;
         split_k = std::max(1u, target_wgs / (workgroups_x * workgroups_y * workgroups_z));
@@ -12043,7 +12084,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    if (!use_sparse && split_k > 1) {
+    if (!use_sparse && !use_bcast && split_k > 1) {
         // Try to evenly split KV into split_k chunks, but it needs to be a multiple
         // of "align", so recompute split_k based on that.
         split_kv = ROUNDUP_POW2(std::max(1u, one_wave ? CEIL_DIV(KV, split_k) : KV / split_k), alignment);
