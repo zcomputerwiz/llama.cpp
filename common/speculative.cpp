@@ -2029,7 +2029,69 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
     int32_t async_n_selected = 0;
     bool    async_active     = false;
     bool    async_is_tree    = false;
+    bool    last_was_ngram   = false;
+    float   ngram_ema        = 0.80f;
+    uint64_t n_ngram_bypass  = 0;
+    uint64_t n_ngram_acc     = 0;
     common_speculative_tree draft_tree = {};
+
+    static bool ngram_bypass_enabled() {
+        static const bool enabled = [] {
+            const char * value = std::getenv("LLAMA_MUSE_NGRAM_BYPASS");
+            return value && std::atoi(value) != 0;
+        }();
+        return enabled;
+    }
+
+    bool try_ngram_bypass(common_speculative_draft_params & dp) {
+        last_was_ngram = false;
+        if (!dp.prompt || dp.prompt->size() < 4 || params.n_max < 5) {
+            return false;
+        }
+        if (ngram_ema < 0.35f) {
+            ngram_ema = std::min(0.80f, ngram_ema + 0.15f);
+            return false;
+        }
+        const auto & hist = *dp.prompt;
+        const size_t len = hist.size();
+        const llama_token k0 = hist[len - 4];
+        const llama_token k1 = hist[len - 3];
+        const llama_token k2 = hist[len - 2];
+        const llama_token k3 = hist[len - 1];
+        const llama_token k4 = dp.id_last;
+        // Require at least 5 tokens available to copy after the 5-gram match.
+        if (len < 10) {
+            return false;
+        }
+        const size_t max_m = len - 10;
+        const size_t min_m = (len > 262144) ? (len - 262144) : 0;
+        for (size_t m = max_m + 1; m-- > min_m; ) {
+            if (hist[m + 4] == k4 && hist[m + 3] == k3 && hist[m + 2] == k2 && hist[m + 1] == k1 && hist[m] == k0) {
+                const size_t copy_beg = m + 5;
+                const size_t n_copy = std::min<size_t>((size_t) params.n_max, len - copy_beg);
+                if (n_copy < 5) {
+                    return false;
+                }
+                dp.result->clear();
+                dp.result->insert(dp.result->end(), hist.begin() + copy_beg, hist.begin() + copy_beg + n_copy);
+                conf_rec_valid = false;
+                last_was_ngram = true;
+                n_ngram_bypass++;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (last_was_ngram) {
+            const float hit = (n_accepted >= 1) ? 1.0f : 0.0f;
+            ngram_ema = 0.85f * ngram_ema + 0.15f * hit;
+            n_ngram_acc += n_accepted;
+            last_was_ngram = false;
+        }
+        common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
+    }
 
     struct conf_record {
         uint32_t magic;
@@ -2314,6 +2376,11 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         if (n_device_updates_early > 0) {
             LOG_INF("%s: DFlash2 queued %llu early device state updates\n", __func__, (unsigned long long) n_device_updates_early);
         }
+        if (n_ngram_bypass > 0) {
+            LOG_INF("%s: DFlash2 5-gram bypasses=%llu, accepted=%llu (mean %.2f tok)\n",
+                    __func__, (unsigned long long) n_ngram_bypass, (unsigned long long) n_ngram_acc,
+                    (double) n_ngram_acc / (double) n_ngram_bypass);
+        }
     }
 
     std::optional<bool> queue_device_state(const common_batch & batch_in) {
@@ -2495,6 +2562,10 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         const bool use_tree = draft_tree_enabled() && params.n_max == 15;
         if (!use_tree && !dflash_gpu_greedy_enabled()) {
             return COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED;
+        }
+
+        if (ngram_bypass_enabled() && try_ngram_bypass(dparams[0])) {
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
         }
 
         std::vector<int32_t> i_block_beg;
