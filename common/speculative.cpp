@@ -2182,8 +2182,9 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             llama_token tok;
         };
 
-        std::vector<frontier_cand> frontier;
-        frontier.reserve(16 * top_k);
+        // Zero-allocation stack frontier: max 15 expansions * 4 children = 60 candidates.
+        frontier_cand frontier[64];
+        int32_t frontier_n = 0;
 
         int32_t node_cand_idx[16] = {};
         float   node_reach[16]    = {};
@@ -2275,26 +2276,30 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
                     };
                     score = base_c * dflash_tree_mlp::eval(feat);
                 }
-                frontier.push_back({
-                    score,
-                    base_r * pr,
-                    node_idx,
-                    d,
-                    k,
-                    (llama_token) row[k],
-                });
+                if (frontier_n < 64) {
+                    frontier[frontier_n++] = {
+                        score,
+                        base_r * pr,
+                        node_idx,
+                        d,
+                        k,
+                        (llama_token) row[k],
+                    };
+                }
             }
         };
 
         expand_node(0);
 
-        while (draft_tree.n_nodes < 16 && !frontier.empty()) {
-            auto best_it = std::max_element(frontier.begin(), frontier.end(),
-                    [](const frontier_cand & a, const frontier_cand & b) {
-                        return a.score < b.score;
-                    });
-            const frontier_cand pick = *best_it;
-            frontier.erase(best_it);
+        while (draft_tree.n_nodes < 16 && frontier_n > 0) {
+            int32_t best_i = 0;
+            for (int32_t i = 1; i < frontier_n; ++i) {
+                if (frontier[i].score > frontier[best_i].score) {
+                    best_i = i;
+                }
+            }
+            const frontier_cand pick = frontier[best_i];
+            frontier[best_i] = frontier[--frontier_n];
 
             const int32_t idx = draft_tree.n_nodes++;
             draft_tree.parents[idx] = pick.parent;
