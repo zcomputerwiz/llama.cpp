@@ -428,6 +428,58 @@ static __global__ void ggml_cuda_ar_add_kernel(
     }
 }
 
+static __global__ void ggml_cuda_ar_add_f32_bf16_vec8_kernel(
+        float             * __restrict__ dst,
+        const nv_bfloat16 * __restrict__ src,
+        int count8) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int nt  = gridDim.x * blockDim.x;
+    float4 * dst4 = reinterpret_cast<float4 *>(dst);
+    const uint4 * src8 = reinterpret_cast<const uint4 *>(src);
+    for (int i = tid; i < count8; i += nt) {
+        const uint4 s = src8[i];
+        const __nv_bfloat162 s0 = *reinterpret_cast<const __nv_bfloat162 *>(&s.x);
+        const __nv_bfloat162 s1 = *reinterpret_cast<const __nv_bfloat162 *>(&s.y);
+        const __nv_bfloat162 s2 = *reinterpret_cast<const __nv_bfloat162 *>(&s.z);
+        const __nv_bfloat162 s3 = *reinterpret_cast<const __nv_bfloat162 *>(&s.w);
+
+        float4 d0 = dst4[2 * i + 0];
+        float4 d1 = dst4[2 * i + 1];
+
+        const float2 sf0 = __bfloat1622float2(s0);
+        const float2 sf1 = __bfloat1622float2(s1);
+        const float2 sf2 = __bfloat1622float2(s2);
+        const float2 sf3 = __bfloat1622float2(s3);
+
+        d0.x = __bfloat162float(__float2bfloat16(d0.x)) + sf0.x;
+        d0.y = __bfloat162float(__float2bfloat16(d0.y)) + sf0.y;
+        d0.z = __bfloat162float(__float2bfloat16(d0.z)) + sf1.x;
+        d0.w = __bfloat162float(__float2bfloat16(d0.w)) + sf1.y;
+        d1.x = __bfloat162float(__float2bfloat16(d1.x)) + sf2.x;
+        d1.y = __bfloat162float(__float2bfloat16(d1.y)) + sf2.y;
+        d1.z = __bfloat162float(__float2bfloat16(d1.z)) + sf3.x;
+        d1.w = __bfloat162float(__float2bfloat16(d1.w)) + sf3.y;
+
+        dst4[2 * i + 0] = d0;
+        dst4[2 * i + 1] = d1;
+    }
+}
+
+static void ggml_cuda_ar_launch_add_f32_bf16(
+        float * dst, const nv_bfloat16 * src, int64_t ne, cudaStream_t stream) {
+    const uintptr_t align = reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src);
+    if ((align & 15) == 0 && (ne & 7) == 0) {
+        const int count8 = (int) (ne >> 3);
+        constexpr int threads = 128;
+        const int blocks = std::min<int>((count8 + threads - 1) / threads, 1024);
+        ggml_cuda_ar_add_f32_bf16_vec8_kernel<<<blocks, threads, 0, stream>>>(dst, src, count8);
+    } else {
+        constexpr int threads = 256;
+        const int blocks = std::min<int>((int) ((ne + threads - 1) / threads), 1024);
+        ggml_cuda_ar_add_kernel<float, nv_bfloat16><<<blocks, threads, 0, stream>>>(dst, src, (int) ne);
+    }
+}
+
 template <typename T_wire, int post_mode>
 static __global__ void ggml_cuda_ar_add_post_kernel(
         const float * local, const T_wire * peer, float * dst, int count, ggml_cuda_ar_post post) {
@@ -1657,7 +1709,7 @@ cudaError_t ggml_cuda_ar_graph_reduce(
                 kernel<<<blocks, threads, 0, streams[j]>>>(local, static_cast<const float *>(peer), out, ne, post);
             }
         } else if (use_bf16) {
-            ggml_cuda_ar_add_kernel<<<blocks, threads, 0, streams[j]>>>(static_cast<float *>(dst), static_cast<const nv_bfloat16 *>(peer), ne);
+            ggml_cuda_ar_launch_add_f32_bf16(static_cast<float *>(dst), static_cast<const nv_bfloat16 *>(peer), ne, streams[j]);
         } else if (type == GGML_TYPE_F32) {
             ggml_cuda_ar_add_kernel<<<blocks, threads, 0, streams[j]>>>(static_cast<float *>(dst), static_cast<const float *>(peer), ne);
         } else if (type == GGML_TYPE_F16) {
