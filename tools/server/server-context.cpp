@@ -1622,6 +1622,10 @@ private:
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
+                // the compiled shaders stay in the process after a sleep
+                if (params_base.warmup && !is_resume && !params_base.embedding && llama_model_has_decoder(model_tgt) && !llama_model_has_encoder(model_tgt)) {
+                    common_speculative_warmup(params_base.speculative, ctx_tgt, params_base.n_parallel);
+                }
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());

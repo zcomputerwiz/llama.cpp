@@ -3615,6 +3615,170 @@ void common_speculative_free(common_speculative * spec) {
     delete spec;
 }
 
+void common_speculative_warmup(const common_params_speculative & params, llama_context * ctx_tgt, uint32_t n_seq) {
+    // the n-gram drafters use no shaders and would remember the dummy tokens
+    common_params_speculative params_dft = params;
+    params_dft.synth_len = -1.0;
+    params_dft.synth_rates.clear();
+    params_dft.types.clear();
+    for (const auto type : params.types) {
+        if (type != COMMON_SPECULATIVE_TYPE_NONE && type < COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) {
+            params_dft.types.push_back(type);
+        }
+    }
+    // draft the full length, whatever the dummy tokens are
+    params_dft.draft.n_min   = 0;
+    params_dft.draft.p_min   = 0.0f;
+    params_dft.draft.p_reach = 0.0f;
+
+    llama_context * ctx_dft = params_dft.types.empty() ? nullptr : params.draft.ctx_dft;
+
+    // only Vulkan compiles its shaders on first use
+    bool has_vulkan = false;
+    for (const auto * ctx : { ctx_tgt, ctx_dft }) {
+        const llama_model * model = ctx ? llama_get_model(ctx) : nullptr;
+        for (int32_t i = 0; model && i < llama_model_n_devices(model); ++i) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(llama_model_get_device(model, i));
+            has_vulkan = has_vulkan || (reg && std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0);
+        }
+    }
+    if (!has_vulkan) {
+        return;
+    }
+
+    const int32_t n_ctx    = (int32_t) llama_n_ctx_seq(ctx_tgt);
+    const int32_t n_prompt = 12;
+    if (n_ctx < 128 || llama_n_batch(ctx_tgt) < 64) {
+        LOG_WRN("%s: the context is too small, skipping\n", __func__);
+        return;
+    }
+
+    LOG_INF("%s: compiling shaders for the prompt and draft batch sizes, slow on the first run (--no-warmup to disable)\n", __func__);
+
+    const int64_t t_start_us = ggml_time_us();
+
+    // a temporary drafter, so that the real one does not see the dummy tokens
+    common_speculative_ptr spec;
+
+    const llama_seq_id seq_id = 0;
+
+    llama_token id = llama_vocab_bos(llama_model_get_vocab(llama_get_model(ctx_tgt)));
+    if (id == LLAMA_TOKEN_NULL) {
+        id = 0;
+    }
+
+    common_batch batch(ctx_tgt);
+    llama_tokens past;
+
+    // like the server, at most this many outputs for one sequence
+    const int32_t n_out_max = 1 + common_speculative_n_max(&params);
+
+    const auto eval = [&](int32_t n, int32_t n_out) {
+        batch.clear();
+        for (int32_t i = 0; i < n; ++i) {
+            batch.add(id, (llama_pos) past.size() + i, seq_id, i >= n - n_out);
+        }
+        return llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0 && common_speculative_process(spec.get(), batch);
+    };
+
+    const auto clear = [&]() {
+        for (auto * ctx : { ctx_tgt, ctx_dft }) {
+            if (ctx) {
+                llama_synchronize(ctx);
+                llama_memory_clear(llama_get_memory(ctx), true);
+            }
+        }
+        past.clear();
+    };
+
+    const auto eval_prompt = [&](int32_t n, int32_t n_out) {
+        clear();
+        const bool ok = eval(n, n_out);
+        past.assign(n, id);
+        common_speculative_begin(spec.get(), seq_id, past);
+        return ok;
+    };
+
+    const auto draft_and_verify = [&](int32_t n) {
+        const llama_pos pos0 = (llama_pos) past.size();
+
+        if (spec) {
+            llama_tokens draft;
+            std::vector<std::vector<llama_token_data>> draft_q;
+
+            auto & dp = common_speculative_get_draft_params(spec.get(), seq_id);
+            dp = {};
+            dp.drafting = true;
+            dp.pos0     = pos0;
+            dp.id_last  = id;
+            dp.prompt   = &past;
+            dp.result   = &draft;
+            dp.result_q = params.draft.probabilistic ? &draft_q : nullptr;
+            common_speculative_draft(spec.get());
+            dp = {};
+        }
+
+        if (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pos0, -1)) {
+            llama_memory_clear(llama_get_memory(ctx_dft), false);
+        }
+
+        // verify n - 1 dummy tokens and reject them all
+        if (!eval(n, n_out_max)) {
+            return false;
+        }
+        if (spec) {
+            common_speculative_accept(spec.get(), seq_id, 0);
+        }
+        past.push_back(id);
+
+        for (auto * ctx : { ctx_tgt, ctx_dft }) {
+            if (ctx && !llama_memory_seq_rm(llama_get_memory(ctx), seq_id, pos0 + 1, -1)) {
+                return eval_prompt(n_prompt, 1);
+            }
+        }
+        return true;
+    };
+
+    bool ok = true;
+    try {
+        if (!params_dft.types.empty()) {
+            spec.reset(common_speculative_init(params_dft, n_seq));
+        }
+
+        // matmul shaders have a variant for up to 16, up to 32, up to 64 and more tokens
+        const int32_t n_batch_max = std::min({ (int32_t) llama_n_batch(ctx_tgt), (int32_t) llama_n_ubatch(ctx_tgt), n_ctx / 2 });
+        for (const int32_t n : { 128, 48, 24, n_prompt }) {
+            ok = ok && eval_prompt(std::min(n, n_batch_max), 1);
+        }
+
+        // mat-vec shaders have a variant for each batch size up to 8
+        for (int32_t n = (int32_t) std::min<int64_t>(8, (int64_t) n_seq * n_out_max); ok && n > 0; --n) {
+            ok = draft_and_verify(n);
+        }
+
+        // long drafts also use the matmul shaders for the output matrix
+        for (const int32_t n : { 128, 48, 24, n_prompt }) {
+            ok = ok && (n_out_max <= 8 || eval_prompt(std::min(n, n_batch_max), n_out_max));
+        }
+    } catch (const std::exception & e) {
+        LOG_WRN("%s: %s\n", __func__, e.what());
+        ok = false;
+    }
+
+    clear();
+    for (auto * ctx : { ctx_tgt, ctx_dft }) {
+        if (ctx) {
+            llama_perf_context_reset(ctx);
+        }
+    }
+
+    if (ok) {
+        LOG_INF("%s: done in %.2f s\n", __func__, (ggml_time_us() - t_start_us) / 1e6);
+    } else {
+        LOG_WRN("%s: failed, shaders may compile during the first requests\n", __func__);
+    }
+}
+
 common_speculative_draft_params & common_speculative_get_draft_params(
         common_speculative * spec,
         llama_seq_id seq_id) {
