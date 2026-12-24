@@ -1710,6 +1710,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+
+        if (this->params.n_verify > 0) {
+            this->params.n_verify = std::min(this->params.n_verify, this->params.n_max);
+            this->params.n_min    = std::min(this->params.n_min,    this->params.n_verify);
+            this->n_max           = this->params.n_verify;
+            llama_set_dflash_n_rows(this->params.ctx_dft, this->params.n_verify + 1);
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -1790,15 +1797,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            // the block keeps its size, a shorter one changes what the draft model sees
+            const int32_t n_walk = params.n_verify > 0 ? std::min(params.n_verify + 1, n_block_tokens) : n_block_tokens;
+
+            // chance that the target accepts all tokens before position i
+            float reach = 1.0f;
+
             int32_t predecessor = 0;
-            for (int32_t i = 1; i < n_block_tokens; ++i) {
+            for (int32_t i = 1; i < n_walk; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                if (params.p_min > 0.0f || params.p_reach > 0.0f || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1809,8 +1822,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     if (1.0f / sum < params.p_min) {
                         break;
                     }
+                    float p_acc = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
+                        p_acc += probs[k] * probs[k];
+                    }
+                    // must not depend on the token drawn below, that would bias the sampled output
+                    reach *= p_acc;
+                    if (reach < params.p_reach) {
+                        break;
                     }
                 }
                 if (sample) {
@@ -1840,11 +1860,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 result.push_back((llama_token) row[predecessor]);
             }
 
-            if (result.size() < (size_t) params.n_min) {
+            // the length of a sampled draft depends on its tokens, so dropping short ones would bias the output
+            if (!sample && result.size() < (size_t) params.n_min) {
                 result.clear();
-                if (sample) {
-                    dp.result_q->clear();
-                }
             }
         }
     }
@@ -3097,9 +3115,11 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                break;
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+                n_max = std::max(n_max, std::max(0, spec->draft.n_verify > 0 ? std::min(spec->draft.n_max, spec->draft.n_verify) : spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);

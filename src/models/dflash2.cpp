@@ -118,14 +118,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     auto         & res  = g.res;
 
     const auto & hparams = g.hparams;
-    const int64_t n_tokens = g.n_tokens;
+    const int64_t n_tokens = res->t_logits->ne[1];
     const int64_t n_embd   = g.n_embd;
 
     const int64_t top_k    = hparams.dflash_selector_top_k;
     const int64_t rank     = hparams.dflash_selector_rank;
     const int64_t n_blocks = g.ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
     if (!tokens) {
         return;
     }
@@ -203,6 +202,9 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     }
 
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
+    if (n_tokens < g.n_tokens) {
+        packed = ggml_pad(ctx0, packed, 0, g.n_tokens - packed->ne[1], 0, 0);
+    }
     g.cb(packed, "dflash2_lattice", -1);
     res->t_h_nextn = packed;
     ggml_build_forward_expand(g.gf, packed);
@@ -217,6 +219,11 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
+
+    if (cparams.dflash_n_rows > 0 && cparams.dflash_n_rows < n_tokens && ubatch.n_seqs_unq == 1) {
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], cparams.dflash_n_rows, cur->nb[1], 0);
+        res->t_embd = cur;
+    }
 
     build_logits(cur);
 

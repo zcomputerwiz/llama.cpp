@@ -354,6 +354,9 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
+    int32_t n_verify = 0;    // DFlash2: maximum number of draft tokens to verify, the drafted block keeps n_max (0 = n_max)
+    float   p_reach  = 0.0f; // DFlash2: end the draft when the chance that the target accepts it up to the next token is lower
+
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match

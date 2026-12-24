@@ -1207,6 +1207,10 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // DFlash2: score only the first n_rows positions of a block, the lattice of the other rows is zero (0 = all rows).
+    // Applies to batches with one sequence.
+    LLAMA_API void llama_set_dflash_n_rows(struct llama_context * ctx, int32_t n_rows);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 
