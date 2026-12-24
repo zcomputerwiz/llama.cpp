@@ -1,0 +1,178 @@
+# Handoff: Muse Glimmer 1.5 30B optimization (dual RTX 3090, `-sm tensor`, DFlash2 n_max=15)
+
+Repo: `D:\DeepThought\Projects\llama.cpp`, branch `cuda-allreduce-p2p-loop`, `HEAD 5b92e4fd9` (pushed to `origin`).
+Status as of 2026-12-24 10:20 local: P1/P2A/P2B-4 (`4509ea983`), `mmq-few` split-K `Q4_K` (`350b8fa6e`), 16-slot DFlash2 draft tree verifier + Model 1B MLP (`83ef208b4`), optional `>=5`-gram bypass (`81b723833`), `ft600-q8_0` MLP recalibration (`0d4cafc03`), packed `m16n8k32` `Q2_K` `mmq-few` kernel + `qat-q4q8` MLP recalibration (`cd36dbc92`), zero-alloc stack `frontier[64]` in `build_draft_tree_from_lattice` (`d8ebe8442`), and vectorized `uint4` BF16 peer allreduce add kernel (`5b92e4fd9`) are all committed, pushed, and built in `build-p2p\bin\llama-server.exe`.
+
+Build: `scratch\build_p2p.cmd` (in the Antigravity brain dir `...\bafdabc8-8e70-4baf-bde7-fd02e9acffce\scratch\`). It builds `llama-server`, `test-arg-parser`, `test-dflash-greedy`, `test-backend-sched`, `test-backend-ops` into `build-p2p\bin`.
+Bench: `python scratch\bench_muse_long_p2p_opt.py unprofiled-swa-f16` (116K prompt, 8192 tokens out). Trace variant: `trace-swa-f16` (nsys). Output in `scratch\muse_bench_out\`.
+
+## Changes in the working tree
+
+### P1: native Q4_0/Q8_0 KV in the MMA flash attention (DONE, VERIFIED)
+- Files: `ggml/src/ggml-cuda/fattn-common.cuh`, `fattn-mma-f16.cuh`, `fattn.cu`, `template-instances/generate_cu_files.py`, plus 32 new `fattn-mma-f16-instance-{tk}-{tv}-dkq128-dv128-ncols_{8,16,32,64}.cu`.
+- Loads quantized K/V tiles straight into shared memory (DKQ=128, DV=128, `Q->ne[1] <= 32`). Removes the `to_fp16` KV conversion at decode (371 ms -> 0 ms in a 5 s trace). Full-layer FA + dequant time -23.3%.
+- Gated to `Q->ne[1] <= 32` because prefill got slower with per-tile dequant. Env toggle `GGML_CUDA_FA_MMA_QKV=0` disables it.
+- Verified: `test-backend-ops -b CUDA0 -o FLASH_ATTN_EXT` 4675/4675 (rerun after the latest changes, still passing); token hash and acceptance identical with toggle on/off.
+
+### P2A: 1024-token KV bucket for Muse + host fast paths (DONE, VERIFIED)
+- `src/llama-kv-cache.cpp`: `get_kv_bucket_size()` uses 1024 for `LLM_ARCH_MUSE_GLIMMER` under tensor split with `get_size() >= 128K`. Single-ubatch fast path in `prepare()`. `thread_local` `seq_idxs` and coalesced `causal_pos` memcpy.
+- Result: decode graph captures 32 -> 8, max GPU idle gap 26.5 ms -> 1.20 ms, decode 91.74 -> 99.85 t/s (at matched host CPU load, run 131253).
+
+### P2B-4 (NEW, this session): host/GPU overlap. Status: UNVERIFIED
+All items below compile; unit and op tests passed; the end-to-end benchmark has not yet passed on them.
+
+1. **Async DFlash2 draft + target verify prep** (the main item).
+   - `src/llama-ext.h`, `src/llama-context.{h,cpp}`: `llama_decode_dflash_greedy_n_start/_finish` split the old blocking call. `llama_decode_prepare(ctx, batch)` builds the target ubatch, KV slots, masks, graph and `set_inputs` while the draft runs. `llama_decode_launch(ctx, tokens, n)` patches the 16 token IDs and launches. `process_ubatch` got a `compute` flag.
+   - `common/speculative.{h,cpp}`: `common_speculative_draft_async_start/_finish`, `draft_async_start/_finish` on the DFlash2 impl, shared helpers `build_draft_batch`, `finish_draft_block`, `common_speculative_finalize_draft`.
+   - `tools/server/server-context.cpp`: when 1 slot, 1 drafting slot, partial seq_rm on both contexts, no loop-prefill tail, the draft is launched async, the target batch is built with placeholder draft tokens (`handle_last_sampled_token(batch, defer=true)`), prepared, then the draft is joined, the real IDs are patched in, and `llama_decode_launch` runs.
+   - Expected win: hides the ~480 us `draft -> verify` host path and part of the ~310 us `target -> draft` path (about 85 ms and 37 ms per 5 s in trace 131551).
+   - **First run crashed**: `GGML_ASSERT(slot.spec_draft.size() == draft_async_n)` at `server-context.cpp:4312`. Cause: the placeholder vector was not cleared before `finish_draft_block` appended the real IDs (so size doubled), and `dp.n_max < params.n_max` (draft truncated near context end) was not guarded. Fixed in `common/speculative.cpp` (`dparams[0].result->clear()` in `draft_async_finish`; async refused when `dp.n_max > 0 && dp.n_max < params.n_max`). Rebuilt. **The re-run is in progress.**
+   - Risks to check: token hash must equal the previous run (`734880b0...` for run 131253, same seed) and `draft_n_accepted` must match (6029 / 32415). The `decode_launch` path skips parts of `decode()` (h_nextn device buffer, shadow check, output reorder); `decode_prepare` bails out (returns false) for those cases, but this was reasoned, not tested. If hash differs, disable the async path first (it is isolated behind `can_overlap_draft` in `server-context.cpp` around line 4638).
+2. **Staging buffer** (`ggml/src/ggml-cuda/common.cuh`): `H2D_STAGE_CHUNK_BYTES` 512K -> 2M, `H2D_STAGE_MAX_COPY` 256K -> 1M so the 467 KB `causal_pos` upload is staged (was a pageable cudaMemcpyAsync, ~40 us plus a sync-like cost).
+3. **GPU-side SWA mask** (`ggml/src/ggml-cuda/internal-ops.cu`, `src/llama-graph.cpp`, `src/llama-kv-cache.cpp`): `--muse-causal-mask` now also builds the SWA mask on the GPU (`causal_mask_f16` takes `n_swa` via op_params). The SWA path is used when swa n_kv >= 1024 and ubatch >= 8. Replaces the 73728 B mask upload per round. **Needs a numerical check** (hash parity) and a prefill check since ubatch 2048 also takes this path with `--muse-causal-mask`.
+
+## Verification status
+
+| Check | Result |
+|---|---|
+| `test-arg-parser`, `test-dflash-greedy`, `test-backend-sched` | pass |
+| `test-backend-ops -b CUDA0 -o FLASH_ATTN_EXT` | 4675/4675 pass |
+| 116K benchmark with P2B-4 (run 135844, 79% CPU) | **parity pass**: tokens_sha256 `734880b0...`, 6029/32415, prefill 1,692.9 t/s, decode 98.17 t/s |
+| 116K nsys trace with P2B-4 (run 144946, 21.8% CPU) | **pass**: prefill 1,718.3 t/s, decode **103.66 t/s**, GPU active **84.32%** (was 81.25%), `draft->verify` gap 84.21 -> **4.11 ms/5s (-95.5%)**, `target->draft` gap 37.00 -> **16.69 ms/5s (-55%)** |
+| 116K unprofiled with P2B-4 (run 145310, 16.6% CPU) | **pass (new peak)**: prefill **1,728.4 t/s**, decode **107.41 t/s** (`9.31 ms/tok`, `35.29 ms/round`), tokens_sha256 `734880b0...`, 6029/32415, all 3 needles |
+| 1-token no-draft peak (short 29-tok ctx, 1024 out, `-c 8192`) | **56.55 t/s** (`17.68 ms/tok`, `draft_n=0`) |
+
+Both P2B-4 wins are now confirmed on quiet CPU: async draft overlap eliminated 95.5% of the `draft -> verifier` gap (`84.2 -> 4.1 ms/5s`), cut total gaps `>= 500 us` by 83.3% (`252.1 -> 42.1 ms/5s`), and drove decode to **107.41 t/s** (up from 100.6 t/s peak). The #1 remaining gap is `M:73728B_k1 -> K:k_get_rows_kq` (`68.23 ms/5s`, med `466.8 us`, WDDM `cudaGraphLaunch`). On GPU kernels (`144946`), `mul_mat_q_few` is **57.1%** (`2,289.6 ms`, `62,573x`, `36.6 us` avg) and `flash_attn_ext_f16` is **17.4%** (`698.7 ms`, `7,688x`, `90.9 us` avg). Note: `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` is **100% uniform `Q4_K`** (418 `q4_K` + 313 `f32` tensors).
+
+Reference baseline (P1 + P2A, run 131253): prefill 1,670 t/s, decode 99.85 t/s, 6029/32415 accepted, tokens_sha256 `734880b078076d4efda0802026b2c33767d69faa7f4d8751dc8b7967702cbdc9`. Host CPU was 53-71% busy from Taskmgr/MSIAfterburner/iCUE/GPU-Z during these runs; close them for clean numbers (they inflate serial host gaps).
+
+## Open / Recent Work: `mmq-few.cu` Small-M `Q4_K` Split-K (UNCOMMITTED)
+
+`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` is **100% uniform `Q4_K`** (418 `q4_K` + 313 `f32` tensors). Profiling `144946` showed:
+- `mul_mat_q_few` = **57.1%** of Device 0 GPU time (`2,289.6 ms`, `62,573x`).
+- `output` (`grid=3157`, 378 MB) hits **755 GB/s** and `ffn_down` (`grid=208`, 37.4 MB) hits **532-757 GB/s** (already near 3090 HBM2e peak, so Sneo's FP16 MMA rewrite for `Q4_K` won't double them).
+- `wk`/`wv` (`128 x 6656`, `grid=8`, 0.48 MB) ran at only **48 GB/s** (`9.9-10.2 us`, **139.1 ms/5s**, 8 CTAs on 82 SMs).
+
+Implemented `mul_mat_q_few_split_k` + `mul_mat_q_few_split_k_reduce` in `ggml/src/ggml-cuda/mmq-few.cu` (env `GGML_CUDA_MMQ_FEW_SPLIT_K`, default ON on `sm_86`, `ne01 <= 512`, `ncg == 2`, `!ids && !fusion`):
+
+| Variant | `split_k` | `reduce` | Total / call | Trace `ms/round` |
+|---|---:|---:|---:|---:|
+| Original 8-CTA (`144946`, 21.8% CPU) | - | - | 9.9 us | 36.56 ms |
+| **1-unit 2-kernel (`150517`, 22.6% CPU)** | **3.6 us** | **2.9 us** | **6.5 us (-34%)** | **36.03 ms (-0.53 ms)** |
+| 2-unit 2-kernel (`151338`, 26.2% CPU) | 4.4 us | 2.4 us | 6.8 us (-31%) | 36.19 ms (-0.37 ms) |
+| Single-kernel `__threadfence` last-CTA (`150930`) | 13.7 us | - | 13.7 us | - |
+
+Note: `150517` showed 96.3 t/s raw (trace) / 98.0 t/s (`150219`, unprofiled) vs 107.41 t/s (`145310`) only because the ascending-order reduction shifted FP rounding and changed the greedy trajectory to 5,828/35,409 accepted vs 6,029/32,415. Normalized per round, 1-unit `split_k + reduce` is **-0.53 ms/round faster** at matched CPU load.
+
+Also checked:
+- Muse Glimmer 1.5 has **no shipped MTP head** (snapshot dir only has target GGUF, `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, and `mmproj-*`).
+- Dual-GPU simultaneous separate verifier trees would require duplicating 17.6 GB onto each 24 GB card (fits only ~16-32K context). At 116K context, a **single merged draft tree (Sneo Item A)** under `-sm tensor` is strictly better.
+
+## High-ROI items still open (ordered)
+
+1. **Finish verifying P2B-4** (above). Check parity, then a trace run (`trace-swa-f16`, `analyze_gaps.py`, `inspect_131551.py`) to confirm the `M:60B_k2 -> M:64B_k1` and `K:k_set_rows -> M:64B_k1` gaps shrank.
+2. **WDDM `cudaGraphLaunch` latency** (~410-750 us per launch, 84 ms / 5 s). Partly nsys `--cuda-graph-trace=node` overhead; compare the unprofiled wall time before spending effort. Options: fewer graph launches per round (merge verify sub-graphs), or launch the next graph earlier (already partly done by overlap in item 1).
+3. **Overlap the `target -> draft` side**: after the verify, `post_decode` (accept, `token_to_piece`, `seq_rm`, draft batch build) runs serially before the draft launches (~310 us). Move draft-batch build and the KV `seq_rm` ahead, or run `common_token_to_piece`/streaming output on a worker thread.
+4. **Avoid the second small-copy storm**: the verify graph does ~25 small `cudaMemcpyAsync` calls in the host gap (inputs for both devices, 64 B / 128 B each). Coalesce into one staged upload per device (Meta `set_tensor_async` splits per backend).
+5. **Ideas from Sneo** (`oscarsantanaarias/Sneo`, reviewed this session; gains are real but their benchmarks are short-context, no-thinking, fitted to their own text):
+   - verify draft *trees*, not only a 15-token chain (DFlash2 already produces top-16 per position);
+   - single unpack of quantized weights to FP16, then `mma` for 8-16 verify rows (our MMQ path unpacks per tile);
+   - run the draft KV absorption inside the verify graph (no host round trip).
+6. Backlog: `LLAMA_QWEN4_KV_BUCKET=2048` experiment (fewer captures), `--muse-verifier adaptive` + `--muse-graph-cache` re-check on top of P1, trace the first 5 s of prefill for the 1,670 t/s ceiling.
+
+## Sneo findings detail (repo `oscarsantanaarias/Sneo`, MIT; local copies of the files are in `scratch\sneo_ref\`)
+
+Caveat first: their headline numbers (Muse 225 t/s) are short prompt (41 tokens), no thinking, up to 700 tokens out, temperature 1, and the draft tree scorer was fitted on their own benchmark text. At a 25K prompt they report 156-169 t/s. Their fastest Muse file is a uniform `Q4_K` INT4 quant; on `UD-Q5_K_M` they get 124 t/s. Treat the gains as real kernel work but not directly comparable to our 116K run. They also default `fastRouting` (skips MoE experts) on Qwen, which changes output; not relevant to Muse (dense).
+
+**High-ROI item A: verify draft trees, not just a chain** (`src/drafttree.h`, `DraftPlanner::build/choose`; masks consumed in `src/muse.h` `museLook` ~L1027).
+- Each node grows the branch with the highest expected value, using a tiny MLP (`draftOddsTable`, 15 inputs, 32 hidden, 4 heads) plus an n-gram vote over the context (`DraftEcho`, pair index, quadratic-length weighting).
+- Verification keeps exact sampling: one child per node is drawn by the draft probability and accepted with `min(1, p/q)`; the rest follow only if the model picks them. Tree size grows in steps of 8 rows.
+- Needs from us: a tree-mask path in attention (ancestor bitmask per row; we already pass a custom mask, so extend `causal_pos`/mask build), a planner using the DFlash2 top-16 x 15 lattice we already compute, and tree-aware accept logic in `common_sampler_sample_and_accept_n`. Largest effort of the items; biggest acceptance upside on code/JSON.
+
+**High-ROI item B: cheaper multi-row verify kernels** (`src/nvtile.h` `nvTile`, `src/muse.h` `museMeet`/`museMmaCore`).
+- Open each quantized weight once to FP16 (or INT4 for uniform Q4_K), then `mma.sync m16n8k16 f16` (or `m16n8k64 s4`) across all 4-8 verify tokens, so verifying 8 tokens costs about 2x one token (their IQ3_S number: 16.0 ms vs 7.4 ms).
+- For us: check how our `mul_mat_q_few` handles ubatch 8/16 (it showed ~210 us for the large MMQ in trace 131551) and whether a single-unpack FP16 MMA kernel for Q4_K at n=8..16 is faster. Profile first (`analyze_fa_trace.py`), since weights are Q4_K_XL mixed, not uniform.
+
+Related smaller ideas: run draft KV absorption inside the verify graph (no host round trip; partly what P2B-4 approximates on the host side); draft-head vocabulary pruning to the top 65K tokens (about 37% cheaper draft head, exact after verify; DFlash2 head cost is small for us, so low priority).
+
+## Housekeeping before commit
+- Run the `skills/code-review/SKILL.md` checklist on the final diff (ASCII only, no mid-sentence wraps, short comments, check HIP/MUSA `GGML_UNUSED_VARS(offset_h2)` in `fattn-common.cuh`).
+- Leave the untracked file `view_src'` alone (pre-existing, not ours).
+- Commit message trailer: `Assisted-by: Gemini` (not `Co-authored-by`). Ask the user before `git commit` / `git push` (AGENTS.md rule); the user approved a commit for this batch on 2026-12-23 conditional on the benchmark result.
+- Suggested split: commit 1 = P1 + P2A (verified), commit 2 = P2B-4 (after parity passes), so the async path can be reverted alone.
+- After pushing, update the Unsloth llama binaries from `build-p2p\bin` (previous requests did this after each push).
+
+## Update (2026-12-24, `HEAD cd36dbc92`)
+
+### Committed and pushed since `4509ea983`
+- `350b8fa6e`: `mmq-few.cu` 1-unit split-K `Q4_K` path for small-M (`wk`/`wv` `9.9 -> 6.5 us`, `-34%`).
+- `83ef208b4`: 16-slot DFlash2 draft tree verifier + async overlap + calibrated Model 1B MLP (`12 -> 64 -> 32 -> 1`, SiLU; flags `LLAMA_MUSE_DRAFT_TREE`, `LLAMA_MUSE_TREE_MLP`, `LLAMA_MUSE_TREE_TEMP`, `LLAMA_DFLASH_RECORD_CONF`, all default OFF).
+- `81b723833`: optional payoff-gated `>=5`-gram exact-copy bypass (`LLAMA_MUSE_NGRAM_BYPASS=1`, default OFF).
+- `0d4cafc03`: recalibrated `common/dflash-tree-mlp.h` on 62-prompt `ft600-q8_0` replay (`AUROC=0.9101`, `BCE=0.3699`, `ECE=0.0094`).
+- `cd36dbc92`: native `GGML_TYPE_Q2_K` packed `m16n8k32` kernel in `ggml/src/ggml-cuda/mmq-few.cu` (`56/56` `MUL_MAT` tests pass on CUDA0) + recalibrated `common/dflash-tree-mlp.h` on 62-prompt `ft600-qat-mixed-q4q8-imatrix` replay (`8,247` train / `3,289` test rounds: `AUROC=0.9181`, `BCE=0.3525`, `Brier=0.1132`, `ECE=0.0074` vs raw `0.0423`).
+
+### Draft models (`D:\DeepThought\llama-p2p\muse-dflash2-600\`)
+- On-policy teacher corpus: 600 docs / 685,862 tokens (`muse-dflash2-pilot` + `muse-dflash2-ext`).
+- `stage_ab_600_best.safetensors`: BF16 fine-tune (held-out `mean0..3=0.6846`, `mean0..7=0.5801`).
+- `stage_ab_600_qat_best.safetensors`: `Q4_g32` STE QAT (`mean0..3=0.6842`).
+- `stage_ab_600_qat_q2_best.safetensors`: `Q2_K`-matched STE QAT (`0.6731 -> 0.6748` `mean0..3`).
+- `dflash-muse-ft600-qat-mixed-q4q8-imatrix.gguf` (`1,859.32 MiB`): `Q4_K` FFNs + `Q8_0` rest, on-policy imatrix.
+- `dflash-muse-ft600-qat-q2-hybrid-q2q4q8-imatrix.gguf` (`1,473.13 MiB`, `4.46 BPW`): `blk.0.ffn_up.weight` + `blk.1.ffn_gate.weight` at `Q4_K`, remaining 13 FFNs at `Q2_K`, rest `Q8_0` (-90 MB vs Stock `Q4_K_M`).
+- `dflash-muse-ft600-qat-q2-mixed-q2q8-imatrix.gguf` (`1,413.71 MiB`, `4.28 BPW`): all 15 FFNs at `Q2_K`, rest `Q8_0`.
+
+### Benchmarks (`LLAMA_MUSE_DRAFT_TREE=1 LLAMA_MUSE_TREE_MLP=1`)
+- **Sampled coding A/B (`temp=0.6`, `top_p=0.95`, `seed=42`, 6 prompts, 9,216 tokens):**
+  - `q2qat-hybrid` (`1.47 GB`): **113.2 t/s**, **2,276 rounds**, **4.05 mean len**, `4.528 ms/round`.
+  - Stock `Q4_K_M` (`1.56 GB`): **113.0 t/s**, **2,283 rounds**, **4.04 mean len**, `4.476 ms/round`.
+- **Greedy coding A/B (6 prompts, 9,216 tokens):**
+  - `q2qat-hybrid`: **125.0 t/s**, **2,178 rounds**, **4.23 mean len**.
+  - Stock `Q4_K_M`: **123.1 t/s**, **2,224 rounds**, **4.14 mean len**.
+- **116K long-context A/B (`ab_hybrid_vs_stock.json`):**
+  - `q2qat-hybrid`: `4.181 ms/round`, `4.34` mean len, `1,886` rounds, 3/3 needles, `107.97 t/s` (`prompt_tps=1,662.1`).
+  - Stock `Q4_K_M`: `4.337 ms/round`, `4.24` mean len, `1,930` rounds, 0/3 needles, `114.07 t/s` (`prompt_tps=1,682.3`).
+- **5-prompt suite (`ab_hybrid_vs_stock.json`):**
+  - `q2qat-hybrid`: `108.9 t/s`, `3,369` rounds, `4.432 ms/round`.
+  - Stock `Q4_K_M`: `122.7 t/s`, `3,107` rounds, `4.329 ms/round`.
+- Earlier peak before thermal drift: `ft600-qat-mixed-q4q8-imatrix` hit **135.2 t/s / 2,964 rounds** (5-p) and `ft600-q8_0` hit **130.36 t/s** (116K).
+
+### `Q2_K` kernel study on `sm_86` (`q2qat-hybrid`, sampled coding, `2,276` rounds)
+| Variant | Avg `draft`/round | vs `cd36dbc92` | Status |
+|---|---:|---:|---|
+| **`cd36dbc92` packed `m16n8k32` (2x MMA)** | **4.528-4.532 ms** | **best** | **kept & pushed** |
+| `D4S16` precomputed `s16` sums | 4.751 ms | +0.223 ms (+4.9%) | reverted |
+| `m16n8k16` `mmq-few` | ~4.77 ms | +0.24 ms (+5.4%) | replaced by `cd36dbc92` |
+| `176 B` load-time pair repack | 4.823 ms | +0.291 ms (+6.4%) | reverted |
+| `dp4a + __shfl_sync` warp shuffles | 5.243 ms | +0.715 ms (+15.8%) | reverted |
+| Generic fallback (no `mmq-few` `Q2_K`) | ~5.75 ms | +1.22 ms (+26.9%) | replaced by `cd36dbc92` |
+
+### Remaining high-ROI open items (updated 2026-12-24, `HEAD 5b92e4fd9`)
+1. **`mul_mat_q_few<Q4_K>` (`61.0%` of GPU time, including `3.1%` split-K + reduce)** — largest remaining compute lever.
+2. **`top_k_radix_*` + `k_argsort_f32_i32` (`5.4%` of GPU time, `~338 ms/5s`)** — small `k=16` radix top-K + sort passes.
+3. **Batch `48/round` 4-byte D2H copies in `copy_tensor_async_rows`** (`src/llama-context.cpp:2535-2566`, `6,384` copies in 5s trace).
+4. **Windows `event_graph` cross-GPU AR wait** (`36.3 us` gap between `convert_unary_cont_vec4` and `ar_add`, `310.3 ms/5s`; intentionally enabled on `_WIN32` in `bb003e86f` to prevent WDDM spin-wait deadlocks).
+5. **`ctx_tgt` <-> `ctx_dft` handoff gaps & `cudaGraphInstantiate` spikes** (`20` instantiates / `19` destroys in 5s steady-state trace, tail gaps `23-70 ms`).
+6. **Optional cleanup:** remove scratch `dump_muse_embd.obj`, `dump_muse_teacher.obj`, and `400][` if no longer needed (leave `view_src'` untouched).
+7. **Update Unsloth llama binaries** from `build-p2p\bin` when ready.
+
+## Update (2026-12-24, `HEAD 5b92e4fd9`)
+
+### Committed and pushed since `cd36dbc92`
+- `d8ebe8442`: zero-allocation stack `frontier[64]` in `build_draft_tree_from_lattice` (`common/speculative.cpp`).
+- `5b92e4fd9`: `ggml_cuda_ar_add_f32_bf16_vec8_kernel` in `ggml/src/ggml-cuda/allreduce.cu` (`uint4` `8 x bf16` peer loads, `2 x float4` local read/write, `threads=128`, bit-exact BF16 round-trip rounding with scalar fallback).
+  - `ggml_cuda_ar_add_kernel`: `9.666 us` avg / `9.088 us` med (`4.3%`) -> **`9.393 us` avg / `8.800 us` med (`4.1%`)** (`prof-100232-tree-cuda_gpu_kern_sum.csv`).
+  - **6-prompt `coding_sampled` (`temp=0.6`, `seed=42`, `9,216` tokens, `q2qat-hybrid`):** `113.2 t/s` -> **`116.9 t/s` (+3.3%)**, exact **`2,276` rounds / `4.05` mean len** parity, `4.522 ms/round` draft (`lru_cache_cpp` `110.5`, `dijkstra_py` `126.9`, `json_parser_py` `135.8`, `rwlock_rust` `100.4`, `b_tree_ts` `115.7`, `regex_nfa_py` `112.1`).
+
+### Steady-state decode profile (`prof-095726-tree-decode.nsys-rep`, `5,156 ms`, `c=16384`, `q2qat-hybrid`)
+- **Device utilization:** CUDA0 `65.2%` busy (`1,796.9 ms` idle, `5,663` gaps `>50 us` = `1,236.0 ms`); CUDA1 `55.4%` busy (`2,299.1 ms` idle).
+- **CUDA graph coverage:** `99.0%` (`665,217` graphed / `6,155.5 ms` vs `6,182` ungraphed / `64.1 ms`).
+- **Top GPU kernels:** `mul_mat_q_few<Q4_K, 2, 2>` `49.6%`, `mul_mat_q_few<Q4_K, 2, 1>` `8.3%`, `ggml_cuda_ar_add_kernel` `4.3%` (`4.1%` after `5b92e4fd9`), `flash_attn_ext_f16` (SWA) `3.2%`, `mul_mat_q_few<Q2_K, 2, 2>` `2.9%`, `top_k_radix_select<256, 8>` `2.6%`, `rms_norm_f32` `4.0%`, `quantize_mmq_few_q8_1` `2.1%`, `mul_mat_q_few<Q8_0, 2, 1>` `2.1%`, `split_k<Q4_K, 2, 1>` + `split_k_reduce` `3.1%`, `k_argsort_f32_i32` `1.5%`, `convert_unary_cont_vec4<f32, bf16>` `1.1%`, `top_k_radix_histogram<256, 8>` `1.0%`.
+- **Top GPU idle gaps (CUDA0):** `convert_unary_cont_vec4 -> ar_add` `4,424` gaps / `310.3 ms` (`70.1 us` avg, WDDM `cudaEvent`), `k_set_rows<f32,f32> -> k_get_rows_float/_vec` `133` gaps / `316.9 ms`, `concat_cont -> k_get_rows_kq` `132` gaps / `276.4 ms`, `k_set_rows<f32,f16> -> k_get_rows_kq` `133` gaps / `141.8 ms`.
+- **Tiny D2H churn:** `6,384` `4-byte` D2H `cudaMemcpyAsync` calls (`48/round`) from `copy_tensor_async_rows` (`src/llama-context.cpp:2535-2566`).
+- **Host timing (`LLAMA_SPEC_HOST_TIMING=1`):** `process_tree` `692-722 us` (91.9%), `commit_verify_tree` `29 us`, `sample` `20 us`, `emit` `11 us`.
+
+### Tested and reverted / rejected since `cd36dbc92`
+1. **Rescued `fuse_inject` (`LLAMA_MUSE_FUSE_INJECT=1`, with `ggml_backend_meta_unwrap_tensor(layer_inp_src, ...)` + `max_cache_slots = 18`):** Reverted 7 files to `d8ebe8442`. Even though `draft_ms_round` dropped `-10%` to `-15%` (`4.594 -> 3.906 ms` at 256 tok greedy, `87.1` vs `79.1 t/s`), past 256 tokens `splits = 3` (`nodes = 808`) still reallocated `378x` on `coding_sampled` (`62x` on 1536 greedy) and acceptance dropped (`2,401` vs `2,276` rounds / `97.2 t/s` sampled; `387` vs `365` rounds / `3.96` vs `4.20` mean len / `102.3` vs `111.4 t/s` greedy).
+2. **`mul_mat_q_few_split_k_reduce_f4` (`mmq-few.cu`, `float4`, `threads=64`):** Reverted. Measured slightly slower (`3.449 us` vs `3.337 us` avg in `prof-100731-tree-cuda_gpu_kern_sum.csv`) due to fewer warps per SM hiding less L2 latency across 26 planes.
+3. **`--cuda-ar-peer-slots` (pull) vs push mode (`bench_ar_modes.py`, 3 greedy coding prompts):** Essentially tied (`120.1` vs `120.6 t/s`, exact same `1,100` rounds / `4.19` mean len).
+4. **Other earlier reverted/rejected experiments (do not repeat):** `SLOTS=24` / `WIDE=0/1`, `temp=0.6` sampled-calibrated Model 1B MLP (`AUROC 0.9010` vs `0.9181`), weighted BCE variants (`AUROC 0.9179` tied), `LLAMA_MUSE_TREE_NGRAM_BOOST`, `LLAMA_DFLASH_GRAPH_CACHE_SLOTS=18` without fusion, relaxing `get_kv_bucket_size()` `<128K` cap on `c=16384`.
+5. **Optional zero-code-change flag for 116K+:** `LLAMA_QWEN4_KV_BUCKET=2048` hit `118.30 t/s` (`1,774` rds) vs `1024` at `110.64 t/s` (`1,886` rds). Keep `bucket=256` on `c=16384`.
