@@ -1315,6 +1315,11 @@ void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events) {
     );
 }
 
+// The AMD proprietary driver spills the registers of large scalar tiles to memory. Only measured on RDNA2.
+static bool ggml_vk_fa_avoid_spills(const vk_device & device) {
+    return device->architecture == AMD_RDNA2 && device->driver_id == vk::DriverId::eAmdProprietary;
+}
+
 static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, uint32_t hsk, uint32_t hsv, uint32_t n_rows, uint32_t n_kv, ggml_type k_type, ggml_type v_type, bool f32acc, bool kv_rows) {
 
     vk_fa_tuning_params result{};
@@ -1411,6 +1416,21 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
         result.d_split = hsk / 16;
         result.shmem_staging = 0;
         result.q_in_regs = true;
+    }
+
+    if (ggml_vk_fa_avoid_spills(device) && D % 64 == 0 && (n_rows > 8 ? hsk <= 128 || n_kv >= 1024 : n_rows > 4 && n_kv >= 1024) &&
+        (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_Q8_0) && (v_type == GGML_TYPE_F16 || v_type == GGML_TYPE_Q8_0)) {
+        vk_fa_tuning_params tile = result;
+        tile.subgroup_size  = 32;
+        tile.block_rows     = n_rows > 8 ? 16 : 8;
+        tile.row_split      = tile.block_rows / 4;
+        tile.workgroup_size = 256;
+        tile.block_cols     = 32;
+        tile.d_split        = 16;
+        tile.q_in_regs      = false;
+        if (ggml_vk_flash_attn_scalar_shmem_support(device, tile, hsk, hsv, f32acc, k_type, v_type)) {
+            return tile;
+        }
     }
 
     if ((!reduce_block_rows || result.q_in_regs) && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
@@ -1889,6 +1909,44 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, c
 // CM2 uses narrow tiles for 5 <= N <= 32; CM1 uses them for 9 <= N <= 32.
 static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
     return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : mul_mat_vec_max_cols;
+}
+
+// The columns that one mat-vec workgroup computes for a batch of n columns, 0 if n needs the matmul shaders.
+static uint32_t ggml_vk_mat_vec_num_cols(const vk_device & device, const ggml_tensor * src0, uint32_t n) {
+    if (n <= ggml_vk_mul_mat_vec_max_cols(device)) {
+        return n;
+    }
+    if (device->architecture != AMD_RDNA2) {
+        return 0;
+    }
+    // several groups of columns are faster than the matmul shaders for a small batch
+    uint32_t n_max = 0;
+    switch (src0->type) {
+        case GGML_TYPE_BF16:
+            n_max = 16;
+            break;
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+            n_max = !device->integer_dot_signed || device->mmvq_mode == -1 ? 0 : src0->ne[0] >= 2048 ? 48 : 24;
+            break;
+        default:
+            break;
+    }
+    return n <= n_max ? CEIL_DIV(n, CEIL_DIV(n, mul_mat_vec_max_cols)) : 0;
 }
 
 static uint32_t ggml_vk_gated_delta_net_shmem_size(uint32_t v, bool coopmat2, bool replay = false) {
@@ -3197,7 +3255,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const bool narrow_n_scalar = device->architecture == AMD_RDNA2 && !device->coopmat_support && device->subgroup_size_control &&
                                  device->subgroup_require_full_support && device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
     const vk_tile_config narrow_n16_mmq  = {{ 128, 128, 16, 32, 32, 16, 1, 2, 4, 1, 32 }, { 128, 16, 1 }, 32, 16};
-    const vk_tile_config narrow_n16_bf16 = {{ 128, 128, 16, 16, 32, 16, 2, 2, 2, 1, 32 }, { 128, 16, 1 }, 32, 16};
+    const vk_tile_config narrow_n16_bf16 = {{ 128, 128, 16, 32, 32, 16, 2, 2, 2, 1, 32 }, { 128, 16, 1 }, 32, 16};
 
     auto add_narrow_n_cm1_tile = [&](std::vector<vk_tile_config>& configs, ggml_type type, uint32_t bn) {
         constexpr uint32_t bm = 32, bk = 32;
@@ -3976,8 +4034,31 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     uint32_t rm_kq = 2;
     uint32_t rm_stdq_int = 1;
     uint32_t rm_kq_int = 1;
-    // RDNA2 runs out of registers with 4 rows and 7 or more columns
-    auto const &rm_iq_int = [&](uint32_t i) { return i == 0 ? 8u : i >= 6 && device->architecture == AMD_RDNA2 ? 3u : 4u; };
+    auto const &rm_iq_int = [&](uint32_t i) { return i == 0 ? 8u : 4u; };
+    const uint32_t rm_iq_int_id = device->architecture == AMD_RDNA2 ? 4 : rm_iq_int(0);
+    // RDNA2 runs out of registers with too many results in one workgroup
+    auto const &rm_int_rdna2 = [](ggml_type type, uint32_t cols) {
+        switch (type) {
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
+                return 2u;
+            case GGML_TYPE_Q8_0:
+                return cols <= 2 ? 2u : 4u;
+            case GGML_TYPE_Q2_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
+                return cols >= 7 ? 3u : 4u;
+            default:
+                return 4u;
+        }
+    };
     if (device->vendor_id == VK_VENDOR_ID_AMD) {
         if (device->architecture == AMD_GCN) {
             rm_stdq = 2;
@@ -4155,10 +4236,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     // Four rows can be slower for these quants on the AMD proprietary driver.
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
-                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    const uint32_t rows = device->architecture == AMD_RDNA2 ? rm_int_rdna2(shader.type, i + 1) : use_four_rows && !use_default_rows ? 4u : shader.default_rows;
 
                     create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_q8_1[w][shader.type][i], shader.variants, mul_mat_vec_num_bindings,
-                                             sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1}, true, use_subgroups, subgroup_size_int);
+                                             sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1, device->architecture != AMD_RDNA2}, true, use_subgroups, subgroup_size_int);
                 }
             }
         }
@@ -4212,13 +4293,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_Q5_K], arr_dmmv_id_q5_k_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_kq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_kq_int)}, true, use_subgroups, subgroup_size_int);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_Q6_K], arr_dmmv_id_q6_k_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_kq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_kq_int)}, true, use_subgroups, subgroup_size_int);
 
-            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ1_S], arr_dmmv_id_iq1_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
-            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ1_M], arr_dmmv_id_iq1_m_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
-            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_XXS], arr_dmmv_id_iq2_xxs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
-            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_XS], arr_dmmv_id_iq2_xs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
-            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_S], arr_dmmv_id_iq2_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
-            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ3_XXS], arr_dmmv_id_iq3_xxs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
-            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ3_S], arr_dmmv_id_iq3_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ1_S], arr_dmmv_id_iq1_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_int_id, 1, 1}, {wg_size_subgroup_int, rm_iq_int_id}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ1_M], arr_dmmv_id_iq1_m_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_int_id, 1, 1}, {wg_size_subgroup_int, rm_iq_int_id}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_XXS], arr_dmmv_id_iq2_xxs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_int_id, 1, 1}, {wg_size_subgroup_int, rm_iq_int_id}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_XS], arr_dmmv_id_iq2_xs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_int_id, 1, 1}, {wg_size_subgroup_int, rm_iq_int_id}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ2_S], arr_dmmv_id_iq2_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_int_id, 1, 1}, {wg_size_subgroup_int, rm_iq_int_id}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ3_XXS], arr_dmmv_id_iq3_xxs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_int_id, 1, 1}, {wg_size_subgroup_int, rm_iq_int_id}, true, use_subgroups, subgroup_size_int);
+            create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ3_S], arr_dmmv_id_iq3_s_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_iq_int_id, 1, 1}, {wg_size_subgroup_int, rm_iq_int_id}, true, use_subgroups, subgroup_size_int);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ4_XS], arr_dmmv_id_iq4_xs_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, true, use_subgroups, subgroup_size_int);
             create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_id_q8_1[w][GGML_TYPE_IQ4_NL], arr_dmmv_id_iq4_nl_q8_1[reduc], mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, true, use_subgroups, subgroup_size_int);
         }
@@ -6661,6 +6742,10 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->idx = idx;
 
         device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
+        if (device->serialize_submissions) {
+            // nothing waits for the transfer queue in this mode
+            device->async_use_transfer_queue = false;
+        }
 
         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
@@ -7392,6 +7477,9 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         if (large) {
             dmmv_wg = DMMV_WG_SIZE_LARGE;
         }
+    } else if (ctx->device->architecture == vk_device_architecture::AMD_RDNA2 && b_type == GGML_TYPE_Q8_1 && m <= 512 &&
+               a_type != GGML_TYPE_IQ1_S && a_type != GGML_TYPE_IQ1_M && a_type != GGML_TYPE_MXFP4) { // the tables of these types need too much shared memory
+        dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
 
     const size_t dst_idx = d_type == GGML_TYPE_BF16;
@@ -8864,8 +8952,8 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     return quantize_y_fp8 && fp8.apply_weight_scale;
 }
 
-// The MMVQ shaders of these types are only measured on RDNA2. A single column is limited by memory there, and the dequant shader is faster.
-static bool ggml_vk_mmvq_type_ok(const vk_device& device, uint32_t n, ggml_type src0_type) {
+// The MMVQ shaders of these types are only measured on RDNA2.
+static bool ggml_vk_mmvq_type_ok(const vk_device& device, ggml_type src0_type) {
     switch (src0_type) {
         case GGML_TYPE_IQ2_XXS:
         case GGML_TYPE_IQ2_XS:
@@ -8873,13 +8961,18 @@ static bool ggml_vk_mmvq_type_ok(const vk_device& device, uint32_t n, ggml_type 
         case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ4_NL:
-            return device->mmvq_mode == 1 || (device->architecture == AMD_RDNA2 && n > 1);
+            return device->mmvq_mode == 1 || device->architecture == AMD_RDNA2;
         default:
             return true;
     }
 }
 
 static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_t n, uint32_t k, ggml_type src0_type) {
+    // the last workgroup computes a full group of up to 8 rows
+    if (m < 8) {
+        return false;
+    }
+
     if (device->mmvq_mode == 1) {
         return true;
     } else if (device->mmvq_mode == -1) {
@@ -8892,8 +8985,8 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     }
 
     // q6_k only has 2-byte alignment which makes it somewhat problematic,
-    // using MMVQ is only a win on Intel.
-    bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL;
+    // using MMVQ is only a win on Intel, and on RDNA2 with several columns.
+    bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL || (device->architecture == AMD_RDNA2 && n > 1);
     if (src0_type == GGML_TYPE_Q6_K && !mmvq_q6) {
         return false;
     }
@@ -8922,6 +9015,10 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
             return true;
         }
     case VK_VENDOR_ID_AMD:
+        if (device->architecture == AMD_RDNA2) {
+            return k >= 1024;
+        }
+
         if (k < 2048) {
             return false;
         }
@@ -8986,13 +9083,13 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
 
     auto get_pipeline = [&](ggml_type b_type) {
         return indexed ? ggml_vk_get_dequantize_mul_mat_vec_id(ctx, a->type, b_type, dst->type, m, a->ne[0]) :
-                         ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, dst->type, b->ne[1], m, a->ne[0]);
+                         ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, dst->type, ggml_vk_mat_vec_num_cols(ctx->device, a, b->ne[1]), m, a->ne[0]);
     };
     const bool b_bf16 = b->type == GGML_TYPE_BF16;
     vk_pipeline pipeline;
     if (ctx->device->integer_dot_signed && (b->type == GGML_TYPE_F32 || b_bf16) && ggml_is_contiguous(b) &&
         (b->ne[1] * b->ne[0]) % (b_bf16 ? 8 : 4) == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
-        ggml_vk_mmvq_type_ok(ctx->device, b->ne[indexed ? 2 : 1], a->type) &&
+        ggml_vk_mmvq_type_ok(ctx->device, a->type) &&
         ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type)) {
         pipeline = get_pipeline(GGML_TYPE_Q8_1);
     }
@@ -9040,6 +9137,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     // ne12 and ne13 are 1. It overloads the batch_strides to hold the row strides.
     GGML_ASSERT(ne11 == 1 || ne12 * ne13 == 1);
     bool batch_n = ne11 > 1;
+    // with many columns, each batch of the shader is a group of columns
+    const uint32_t n_batches = batch_n ? CEIL_DIV(ne11, ggml_vk_mat_vec_num_cols(ctx->device, src0, ne11)) : ne12 * ne13;
 
     const bool x_non_contig = !ggml_vk_dim01_contiguous(src0);
 
@@ -9215,17 +9314,17 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         }
     }
 
-    ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(ne12 * ne13, ctx->device->properties.limits.maxComputeWorkGroupCount[1]));
+    ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(n_batches, ctx->device->properties.limits.maxComputeWorkGroupCount[1]));
 
     uint32_t base_work_group_y = 0;
-    while (base_work_group_y < ne12 * ne13) {
+    while (base_work_group_y < n_batches) {
 
-        uint32_t groups_y = std::min((uint32_t)(ne12 * ne13) - base_work_group_y, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+        uint32_t groups_y = std::min(n_batches - base_work_group_y, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
         const vk_mat_vec_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
             stride_batch_x, stride_batch_y, stride_batch_d,
             fusion_flags, base_work_group_y,
-            (uint32_t)ne02, (uint32_t)ne12, (uint32_t)r2, (uint32_t)r3,
+            (uint32_t)ne02, (uint32_t)(batch_n ? ne11 : ne12), (uint32_t)r2, (uint32_t)r3,
         };
         ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
                                   {
@@ -9841,7 +9940,7 @@ static bool ggml_vk_use_mul_mat_vec(const vk_device & device, const ggml_tensor 
     const ggml_tensor * src1 = dst->src[1];
 
     // Multiple columns require a single batch.
-    if (dst->ne[1] != 1 && (dst->ne[1] > ggml_vk_mul_mat_vec_max_cols(device) || src1->ne[2] != 1 || src1->ne[3] != 1)) {
+    if (dst->ne[1] != 1 && (ggml_vk_mat_vec_num_cols(device, src0, dst->ne[1]) == 0 || src1->ne[2] != 1 || src1->ne[3] != 1)) {
         return false;
     }
 
@@ -11542,7 +11641,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const ggml_type v_type_eff = (use_dequant_kv && !kv_raw_strided) ? GGML_TYPE_F16 : v->type;
 
     // N=32 avoids the cm1 prefill block_rows doubling
-    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+    // A small KV with large groups gives too few workgroups
+    const uint32_t gqa_rows = ggml_vk_fa_avoid_spills(ctx->device) && KV < 2048 && neq1 < 8 ? 8 : 32;
+    vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_rows, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
     const bool is_intel = ctx->device->vendor_id == VK_VENDOR_ID_INTEL;
 
@@ -11891,8 +11992,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         split_k = std::max(1u, target_wgs / (workgroups_x * workgroups_y * workgroups_z));
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
-        if (total_wgs_no_split < split_cores * 2) {
-            split_k = split_cores * 2 / total_wgs_no_split;
+        // more splits than cores balance the load of the small tiles
+        const uint32_t target_wgs = split_cores * (ggml_vk_fa_avoid_spills(ctx->device) && N > 8 ? 8 : 2);
+        if (total_wgs_no_split < target_wgs) {
+            split_k = target_wgs / total_wgs_no_split;
         }
     }
 
@@ -17609,7 +17712,8 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     vk_context cpy_ctx;
 
-    if (ctx->device->async_use_transfer_queue) {
+    // the transfer queue does not wait for earlier work of the compute queue, which may still read the tensor
+    if (ctx->device->async_use_transfer_queue && !ctx->submit_pending && ctx->compute_ctx.expired()) {
         cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
     } else {
         cpy_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -20102,6 +20206,7 @@ ggml_backend_t ggml_backend_vk_init(size_t dev_num) {
 
     if (!ctx->device->support_async) {
         vk_backend->iface.get_tensor_async = nullptr;
+        vk_backend->iface.set_tensor_async = nullptr;
     }
 
     return vk_backend;
@@ -20251,7 +20356,7 @@ static void ggml_backend_vk_device_get_props(ggml_backend_dev_t dev, struct ggml
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ true,
         /* .mmap_support          = */ !ctx->is_integrated_gpu,
-        /* .fast_async_host_input = */ false,
+        /* .fast_async_host_input = */ !ctx->host_visible_vram, // the CPU can write the inputs without a submit otherwise
     };
 }
 
@@ -21195,6 +21300,8 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
                 ctx->name = GGML_VK_NAME + std::to_string(i);
                 ctx->description = desc;
                 ctx->is_integrated_gpu = ggml_backend_vk_get_device_type(i) == vk::PhysicalDeviceType::eIntegratedGpu;
+                ctx->host_visible_vram = ctx->is_integrated_gpu ||
+                    (ggml_vk_has_rebar(vk_instance.instance.enumeratePhysicalDevices()[vk_instance.device_indices[i]]) && getenv("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM") == nullptr);
                 ctx->pci_bus_id = ggml_backend_vk_get_device_pci_id(i);
                 ctx->op_offload_min_batch_size = min_batch_size;
                 devices.push_back(new ggml_backend_device {

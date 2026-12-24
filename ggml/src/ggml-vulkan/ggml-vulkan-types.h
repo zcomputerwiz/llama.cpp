@@ -1817,6 +1817,7 @@ struct ggml_backend_vk_device_context {
     std::string name;
     std::string description;
     bool is_integrated_gpu;
+    bool host_visible_vram;
     std::string pci_bus_id;
     int op_offload_min_batch_size;
 };

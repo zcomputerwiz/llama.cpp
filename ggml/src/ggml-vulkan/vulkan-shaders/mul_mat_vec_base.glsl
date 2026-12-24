@@ -53,6 +53,13 @@ uint expert_id;
 bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
 #endif
 
+layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+layout (constant_id = 1) const uint NUM_ROWS = 1;
+layout (constant_id = 2) const uint NUM_COLS = 1;
+
+// the first columns of the workgroup that another workgroup stores
+uint skip_cols = 0;
+
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #ifdef MUL_MAT_ID
     const uint expert_i0 = gl_WorkGroupID.y;
@@ -71,6 +78,13 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 
         batch_idx_a = i03 * p.ne02 + i02;
     }
+
+    // With several columns, a batch is a group of columns and ne12 is their total. The last group ends at the last column.
+    uint first_col = batch_idx;
+    if (NUM_COLS > 1) {
+        first_col = min(batch_idx * NUM_COLS, p.ne12 - NUM_COLS);
+        skip_cols = batch_idx * NUM_COLS - first_col;
+    }
 #else
     const int expert = data_ids[p.ids_row_offset + expert_i0];
     expert_skip = expert == -1;
@@ -87,19 +101,15 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #ifdef MUL_MAT_ID
             (expert_i0 % p.ne11) * p.stride_b + p.expert_i1 * p.batch_stride_b;
 #else
-            batch_idx * p.batch_stride_b;
+            first_col * p.batch_stride_b;
 #endif
     d_offset =
 #ifdef MUL_MAT_ID
             expert_i0 * p.stride_d + p.expert_i1 * p.batch_stride_d;
 #else
-            batch_idx * p.batch_stride_d;
+            first_col * p.batch_stride_d;
 #endif
 }
-
-layout (constant_id = 0) const uint BLOCK_SIZE = 32;
-layout (constant_id = 1) const uint NUM_ROWS = 1;
-layout (constant_id = 2) const uint NUM_COLS = 1;
 
 #ifdef MUL_MAT_ID
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_id : 0u))
@@ -113,6 +123,9 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 
 // Applies the fused ops to the result for column j and row first_row + n, and stores it.
 void store_output(const uint j, const uint n, const uint d_offset, const uint first_row, FLOAT_TYPE value) {
+    if (NUM_COLS > 1 && j < skip_cols) {
+        return;
+    }
     APPLY_WEIGHT_SCALE(value, first_row + n);
 #ifdef MUL_MAT_ID
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
@@ -151,6 +164,9 @@ bool result_in_range(const uint e) {
     return NUM_RESULTS % BLOCK_SIZE == 0 || e < NUM_RESULTS;
 }
 
+// the first rows of the row group that another workgroup stores
+uint skip_rows = 0;
+
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -164,7 +180,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
         const uint e = e0 + tid;
         const uint j = e / NUM_ROWS;
         const uint n = e % NUM_ROWS;
-        if (result_in_range(e) && n < num_rows) {
+        if (result_in_range(e) && n < num_rows && n >= skip_rows) {
             // Select the sum with constant indices, because a dynamic index can move temp to memory.
             FLOAT_TYPE value = FLOAT_TYPE(0);
             [[unroll]] for (uint jj = 0; jj < NUM_COLS; ++jj) {
@@ -205,7 +221,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
         const uint e = e0 + tid;
         const uint j = e / NUM_ROWS;
         const uint n = e % NUM_ROWS;
-        if (result_in_range(e) && n < num_rows) {
+        if (result_in_range(e) && n < num_rows && n >= skip_rows) {
             FLOAT_TYPE value = FLOAT_TYPE(0);
             [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
                 value += tmpsh[j][n][s];
@@ -235,7 +251,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
         const uint e = e0 + tid;
         const uint j = e / NUM_ROWS;
         const uint n = e % NUM_ROWS;
-        if (result_in_range(e) && n < num_rows) {
+        if (result_in_range(e) && n < num_rows && n >= skip_rows) {
             store_output(j, n, d_offset, first_row, tmpsh[j][n][0]);
         }
     }

@@ -33,6 +33,8 @@ const uint32_t rows_per_thread = Br / row_split;
 const uint32_t cols_per_iter = WorkGroupSize / D_split / row_split;
 const uint32_t cols_per_thread = Bc / cols_per_iter;
 const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupSize;
+// more than one: the row reduction goes through shared memory
+const uint32_t subgroups_per_row = num_subgroups / row_split;
 const uint32_t mask_iters = (Bc * Br + WorkGroupSize - 1) / WorkGroupSize;
 #ifndef MMQ
 const bool Q_REG_CACHE = Q_IN_REGS;
@@ -55,7 +57,7 @@ layout (binding = 2) readonly buffer VV4 {f16vec4 data_vv4[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
 
 // If SubGroupSize is set to 0 then only use shmem reductions
-const uint32_t tmpsh_size = (SubGroupSize > 0) ? (row_split == 1 ? num_subgroups * D_split : num_subgroups) : WorkGroupSize;
+const uint32_t tmpsh_size = (SubGroupSize > 0) ? (subgroups_per_row > 1 ? num_subgroups * D_split : num_subgroups) : WorkGroupSize;
 shared float tmpsh[tmpsh_size];
 shared FLOAT_TYPEV4 tmpshv4[tmpsh_size];
 
@@ -625,6 +627,7 @@ void main() {
     barrier();
 
     // reduce across threads
+    const uint32_t row_sh = row_tid * subgroups_per_row * D_split;
 
     [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
         float rowmaxf = Mf[r];
@@ -634,16 +637,16 @@ void main() {
             [[unroll]] for (uint s = D_split; s < SubGroupSize; s *= 2) {
                 rowmaxf = max(rowmaxf, subgroupShuffleXor(rowmaxf, s));
             }
-            if (row_split == 1) {
+            if (subgroups_per_row > 1) {
                 // Reduce inside workgroup with shmem
                 barrier();
                 if (gl_SubgroupInvocationID == d_tid) {
                     tmpsh[gl_SubgroupID * D_split + d_tid] = rowmaxf;
                 }
                 barrier();
-                rowmaxf = tmpsh[d_tid];
-                [[unroll]] for (uint32_t s = 1; s < num_subgroups; ++s) {
-                    rowmaxf = max(rowmaxf, tmpsh[s * D_split + d_tid]);
+                rowmaxf = tmpsh[row_sh + d_tid];
+                [[unroll]] for (uint32_t s = 1; s < subgroups_per_row; ++s) {
+                    rowmaxf = max(rowmaxf, tmpsh[row_sh + s * D_split + d_tid]);
                 }
             }
         } else {
@@ -673,15 +676,15 @@ void main() {
             [[unroll]] for (uint s = D_split; s < SubGroupSize; s *= 2) {
                 Lf[r] += subgroupShuffleXor(Lf[r], s);
             }
-            if (row_split == 1) {
+            if (subgroups_per_row > 1) {
                 barrier();
                 if (gl_SubgroupInvocationID == d_tid) {
                     tmpsh[gl_SubgroupID * D_split + d_tid] = Lf[r];
                 }
                 barrier();
-                Lf[r] = tmpsh[d_tid];
-                [[unroll]] for (uint32_t s = 1; s < num_subgroups; ++s) {
-                    Lf[r] += tmpsh[s * D_split + d_tid];
+                Lf[r] = tmpsh[row_sh + d_tid];
+                [[unroll]] for (uint32_t s = 1; s < subgroups_per_row; ++s) {
+                    Lf[r] += tmpsh[row_sh + s * D_split + d_tid];
                 }
             }
         } else {
@@ -711,15 +714,15 @@ void main() {
                         Of[r][d] += FLOAT_TYPEV4(subgroupShuffleXor(vec4(Of[r][d]), s));
                     }
                 }
-                if (row_split == 1) {
+                if (subgroups_per_row > 1) {
                     barrier();
                     if (gl_SubgroupInvocationID == d_tid) {
                         tmpshv4[gl_SubgroupID * D_split + d_tid] = Of[r][d];
                     }
                     barrier();
-                    Of[r][d] = tmpshv4[d_tid];
-                    [[unroll]] for (uint32_t s = 1; s < num_subgroups; ++s) {
-                        Of[r][d] += tmpshv4[s * D_split + d_tid];
+                    Of[r][d] = tmpshv4[row_sh + d_tid];
+                    [[unroll]] for (uint32_t s = 1; s < subgroups_per_row; ++s) {
+                        Of[r][d] += tmpshv4[row_sh + s * D_split + d_tid];
                     }
                 }
             } else {
