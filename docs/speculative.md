@@ -100,7 +100,8 @@ llama-server -m target.gguf -md DFlash2.gguf \
 `--spec-draft-p-min P` truncates the draft at the first step whose selector probability falls below `P`.
 `--spec-draft-n-verify N` sends at most `N` draft tokens to the target. The drafted block keeps its size, because a smaller `--spec-draft-n-max` changes the input of the draft model.
 `--spec-draft-p-reach P` ends the draft when the estimated chance that the target accepts it up to the next token falls below `P`. The estimate does not use the token that is drawn, so sampled output stays unbiased.
-Both save time when a larger verify batch costs more, for example with `--spec-draft-n-max 15 --spec-draft-n-verify 7 --spec-draft-p-reach 0.15` on GPUs without cooperative matrix support.
+`--spec-draft-p-long P` sends the whole drafted block instead of `N` tokens when the estimated chance that the target accepts more than `N` tokens is at least `P`.
+These options save time when a larger verify batch costs more, for example with `--spec-draft-n-max 15 --spec-draft-n-verify 7 --spec-draft-p-reach 0.02 --spec-draft-p-long 0.4` on GPUs without cooperative matrix support.
 
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
@@ -328,6 +329,9 @@ Use exactly one of these options:
 --spec-draft-p-reach                    P
                                         DFlash2: end the draft when the estimated chance that the target accepts it up to the next token is below P (default: 0.00)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_REACH)
+--spec-draft-p-long                     P
+                                        DFlash2: verify the whole draft instead of --spec-draft-n-verify tokens when the estimated chance that the target accepts more than these is at least P (default: 0.00, 0 = never)
+                                        (env: LLAMA_ARG_SPEC_DRAFT_P_LONG)
 --spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft  N
                                         max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)
                                         (env: LLAMA_ARG_N_GPU_LAYERS_DRAFT)

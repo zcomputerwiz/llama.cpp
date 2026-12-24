@@ -356,6 +356,7 @@ struct common_params_speculative_draft {
 
     int32_t n_verify = 0;    // DFlash2: maximum number of draft tokens to verify, the drafted block keeps n_max (0 = n_max)
     float   p_reach  = 0.0f; // DFlash2: end the draft when the chance that the target accepts it up to the next token is lower
+    float   p_long   = 0.0f; // DFlash2: verify n_max tokens instead of n_verify when the chance that the target accepts more than n_verify is at least this (0 = never)
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 

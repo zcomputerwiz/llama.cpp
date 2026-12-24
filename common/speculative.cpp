@@ -1714,8 +1714,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (this->params.n_verify > 0) {
             this->params.n_verify = std::min(this->params.n_verify, this->params.n_max);
             this->params.n_min    = std::min(this->params.n_min,    this->params.n_verify);
-            this->n_max           = this->params.n_verify;
-            llama_set_dflash_n_rows(this->params.ctx_dft, this->params.n_verify + 1);
+            if (this->params.p_long <= 0.0f) {
+                this->n_max = this->params.n_verify;
+                llama_set_dflash_n_rows(this->params.ctx_dft, this->params.n_verify + 1);
+            }
         }
     }
 
@@ -1798,7 +1800,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<int32_t> sorted_idx;
 
             // the block keeps its size, a shorter one changes what the draft model sees
-            const int32_t n_walk = params.n_verify > 0 ? std::min(params.n_verify + 1, n_block_tokens) : n_block_tokens;
+            const int32_t n_short = params.n_verify > 0 ? params.n_verify + 1 : n_block_tokens;
+            const int32_t n_walk  = params.p_long > 0.0f ? n_block_tokens : n_short;
 
             // chance that the target accepts all tokens before position i
             float reach = 1.0f;
@@ -1811,7 +1814,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || params.p_reach > 0.0f || sample) {
+                if (params.p_min > 0.0f || params.p_reach > 0.0f || n_walk > n_short || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1829,7 +1832,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                     // must not depend on the token drawn below, that would bias the sampled output
                     reach *= p_acc;
-                    if (reach < params.p_reach) {
+                    // the first token of a longer verify batch costs the most, so past n_verify it is all or nothing
+                    if (i <= n_short && reach < (i < n_short ? params.p_reach : std::max(params.p_reach, params.p_long))) {
                         break;
                     }
                 }
@@ -3119,7 +3123,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
-                n_max = std::max(n_max, std::max(0, spec->draft.n_verify > 0 ? std::min(spec->draft.n_max, spec->draft.n_verify) : spec->draft.n_max));
+                n_max = std::max(n_max, std::max(0, spec->draft.n_verify > 0 && spec->draft.p_long <= 0.0f ? std::min(spec->draft.n_max, spec->draft.n_verify) : spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
