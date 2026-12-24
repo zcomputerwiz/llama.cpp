@@ -95,6 +95,13 @@ bool has_mmvq_shader(const std::string& type_name) {
     return is_legacy_quant(type_name) || is_k_quant(type_name) || is_iq_quant(type_name) || type_name == "mxfp4";
 }
 
+// types and column counts of mul_mat_vecq_row.comp
+bool has_mat_vec_row_shader(const std::string& type_name) {
+    return type_name == "q2_k" || type_name == "q3_k" || type_name == "q4_k" || type_name == "iq1_s" || type_name == "iq1_m" ||
+           type_name == "iq2_xxs" || type_name == "iq2_xs" || type_name == "iq2_s" || type_name == "iq3_xxs" || type_name == "iq3_s";
+}
+const std::vector<std::string> mat_vec_row_cols = {"4", "6", "8"};
+
 bool is_lut_quant(const std::string& type_name) {
     return is_iq_quant(type_name) || type_name == "mxfp4" || type_name == "nvfp4";
 }
@@ -601,6 +608,14 @@ void process_shaders() {
             }
         }
 
+        if (has_mat_vec_row_shader(tname)) {
+            // a specialization constant for the columns gives slower code on AMD
+            for (const auto& cols : mat_vec_row_cols) {
+                string_to_spv("mul_mat_vec_" + tname + "_q8_x8_" + cols, "mul_mat_vecq_row.comp",
+                              merge_maps(base_dict, {{data_a_key, "1"}, {"NUM_COLS", cols}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            }
+        }
+
         // Dequant shaders
         if (tname != "f16" && tname != "bf16") {
             string_to_spv("dequant_" + tname, "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
@@ -775,6 +790,7 @@ void process_shaders() {
     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
 
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
+    string_to_spv("quantize_q8_x8", "quantize_q8_x8.comp", {});
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
 
     string_to_spv("quantize_q8_1_x4", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}});
@@ -1163,6 +1179,16 @@ void write_output_files(const char * header, const char * source) {
             write_mat_vec_shaders(tname, "q8_1", true, "");
         }
         if (tname == "mxfp4" || tname == "nvfp4") {
+        if (has_mat_vec_row_shader(tname)) {
+            const std::string decl = "const vk_mat_vec_shader arr_dmmv_" + tname + "_q8_x8[" + std::to_string(mat_vec_row_cols.size()) + "]";
+            hdr << "extern " << decl << ";\n";
+            src << decl << " = {\n";
+            for (const auto & cols : mat_vec_row_cols) {
+                const std::string name = "mul_mat_vec_" + tname + "_q8_x8_" + cols;
+                src << "    {\"" << name << "\", " << name << "_len, " << name << "_data, nullptr},\n";
+            }
+            src << "};\n";
+        }
             write_mat_vec_shaders(tname, "f32", false, "_ocp");
             write_mat_vec_shaders(tname, "f16", false, "_ocp");
             write_mat_vec_shaders(tname, "f32", true, "_ocp");

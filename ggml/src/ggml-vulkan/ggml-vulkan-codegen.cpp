@@ -1611,7 +1611,7 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     const ggml_tensor * node = ep.anchor;
     vk_pipeline anchor;
     if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
-        bool quantize_y;
+        vk_pipeline quantize_y;
         anchor = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
     } else {
         bool partials_fit;

@@ -1,0 +1,58 @@
+#version 450
+
+// Quantizes the columns of the activations for mul_mat_vecq_row.comp. Each subgroup computes 256 values of one column.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+#include "types.glsl"
+
+layout (push_constant) uniform parameter
+{
+    uint ne;
+    uint num_blocks;
+} p;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {vec4 data_a[];};
+layout (binding = 1) writeonly buffer D {block_q8_x8 data_b[];};
+
+// The low 7 bits (part 0) and the other bits (part 1) of a sum are separate signed bytes. This puts byte i in its place in a word.
+uint sum_byte(const int sum, const uint part, const uint i) {
+    return uint((part == 0 ? sum : sum >> 7) & (part == 0 ? 0x7f : 0xff)) << (8 * (i % 4));
+}
+
+void main() {
+    const uint tid = gl_SubgroupInvocationID;
+    const uint block = gl_WorkGroupID.x;
+    const uint col = gl_WorkGroupID.y;
+    const uint ib = col / 8 * p.num_blocks + block;
+    const uint c = col % 8;
+
+    const vec4 v = data_a[(col * p.num_blocks + block) * 64 + tid];
+    const vec4 a = abs(v);
+    const float d = subgroupMax(max(max(a.x, a.y), max(a.z, a.w))) / 127.0;
+    const ivec4 q = ivec4(round(v * (d != 0.0 ? 1.0 / d : 0.0)));
+
+    data_b[ib].qs[tid / 8][c][(tid / 4) % 2][tid % 4] = pack32(i8vec4(q));
+    if (tid == 0) {
+        data_b[ib].d[c / 4][c % 4] = d;
+    }
+
+    const int sum = q.x + q.y + q.z + q.w;
+    const int sum16 = subgroupClusteredAdd(sum, 4);
+    const int sum32 = subgroupClusteredAdd(sum, 8);
+    [[unroll]] for (uint part = 0; part < 2; ++part) {
+        const uint word16 = subgroupClusteredOr(tid % 4 == 0 ? sum_byte(sum16, part, tid / 4) : 0, 16);
+        const uint word32 = subgroupClusteredOr(tid % 8 == 0 ? sum_byte(sum32, part, tid / 8) : 0, 32);
+        if (tid % 16 == 0) {
+            data_b[ib].sums16[part][c][tid / 16] = int(word16);
+        }
+        if (tid % 32 == 0) {
+            data_b[ib].sums32[c][2 * part + tid / 32] = int(word32);
+        }
+    }
+}

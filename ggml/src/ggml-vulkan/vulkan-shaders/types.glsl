@@ -336,6 +336,15 @@ struct block_q8_1_x4_packed128
     ivec4 qs[8];
 };
 
+// 256 values of 8 columns with one scale for each column. The same values of all columns are next to each other.
+struct block_q8_x8
+{
+    ivec4 qs[8][8][2]; // [32 values][column][16 values]
+    ivec4 sums16[2][8]; // sums of 16 values: a byte for the low 7 bits, then a byte for the other bits
+    ivec4 sums32[8];
+    vec4 d[2];
+};
+
 // K-quants
 #define QUANT_K_Q2_K 256
 
@@ -639,28 +648,30 @@ layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uint32_t iq_grid[]; 
 // The buffer packs two 16-bit grid entries per uint32, so it needs no 16-bit storage buffer support
 #define IQ1S_GRID_PACKED_LEN (IQ1S_GRID_SIZE / 2)
 
-shared uint16_t iq1s_grid[IQ1S_GRID_SIZE];
 #if defined(NEEDS_IQ1S_GRID_GPU)
 shared uint32_t iq1s_grid_gpu[IQ1S_GRID_SIZE];
+#else
+shared uint16_t iq1s_grid[IQ1S_GRID_SIZE];
 #endif
 
 #define NEEDS_INIT_IQ_SHMEM
 void init_iq_shmem(uvec3 wgsize)
 {
     // copy the table into shared memory and sync
+#if defined(NEEDS_IQ1S_GRID_GPU)
+    [[unroll]] for (uint i = 0; i < iq1s_grid_gpu.length(); i += wgsize.x) {
+        uint idx = i + gl_LocalInvocationIndex.x;
+        if (iq1s_grid_gpu.length() % wgsize.x == 0 || idx < iq1s_grid_gpu.length()) {
+            iq1s_grid_gpu[idx] = iq_grid[IQ1S_GRID_GPU_OFFSET / 4 + idx];  // bytes to uint32 index
+        }
+    }
+#else
     [[unroll]] for (uint i = 0; i < IQ1S_GRID_PACKED_LEN; i += wgsize.x) {
         uint idx = i + gl_LocalInvocationIndex.x;
         if (IQ1S_GRID_PACKED_LEN % wgsize.x == 0 || idx < IQ1S_GRID_PACKED_LEN) {
             u16vec2 g = unpack16(iq_grid[IQ1S_GRID_OFFSET / 4 + idx]);  // bytes to uint32 index
             iq1s_grid[2*idx+0] = g.x;
             iq1s_grid[2*idx+1] = g.y;
-        }
-    }
-#if defined(NEEDS_IQ1S_GRID_GPU)
-    [[unroll]] for (uint i = 0; i < iq1s_grid_gpu.length(); i += wgsize.x) {
-        uint idx = i + gl_LocalInvocationIndex.x;
-        if (iq1s_grid_gpu.length() % wgsize.x == 0 || idx < iq1s_grid_gpu.length()) {
-            iq1s_grid_gpu[idx] = iq_grid[IQ1S_GRID_GPU_OFFSET / 4 + idx];  // bytes to uint32 index
         }
     }
 #endif

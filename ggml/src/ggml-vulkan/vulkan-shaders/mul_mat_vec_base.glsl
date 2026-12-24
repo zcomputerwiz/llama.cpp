@@ -55,7 +55,9 @@ bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
 layout (constant_id = 1) const uint NUM_ROWS = 1;
+#ifndef NUM_COLS
 layout (constant_id = 2) const uint NUM_COLS = 1;
+#endif
 
 // the first columns of the workgroup that another workgroup stores
 uint skip_cols = 0;
