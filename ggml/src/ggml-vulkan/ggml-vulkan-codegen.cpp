@@ -966,10 +966,14 @@ static void emit_store(std::ostringstream & c, const vk_epilogue & ep, const vk_
     if (last && last->op == GGML_OP_SET_ROWS) {
         // Row c1 of x goes to the row of dst given by rows[c1, c2 % rows->ne[1], c3 % rows->ne[2]].
         const ggml_tensor * rows = ep.tensors[last->index].tensor;
-        c << in << "const uint row = uint(" << load_index(ep, last->index,
-                 coordinate(1, last->ne) + " * " + u32(element_stride(rows, 0)) + " + " +
-                 coordinate(2, last->ne) + " % " + u32(rows->ne[1]) + " * " + u32(element_stride(rows, 1)) + " + " +
-                 coordinate(3, last->ne) + " % " + u32(rows->ne[2]) + " * " + u32(element_stride(rows, 2))) << ");\n";
+        std::string row_offset = coordinate(1, last->ne) + " * " + u32(element_stride(rows, 0));
+        for (int d = 1; d < 3; ++d) {
+            // the stride of a dimension of size 1 would only make the code differ between batch sizes
+            if (rows->ne[d] > 1) {
+                row_offset += " + " + coordinate(d + 1, last->ne) + " % " + u32(rows->ne[d]) + " * " + u32(element_stride(rows, d));
+            }
+        }
+        c << in << "const uint row = uint(" << load_index(ep, last->index, row_offset) << ");\n";
         dst_offset = coordinate(0, last->ne) + " * " + u32(element_stride(dst, 0)) + " + row * " + u32(element_stride(dst, 1)) + " + " +
                      coordinate(2, last->ne) + " * " + u32(element_stride(dst, 2)) + " + " + coordinate(3, last->ne) + " * " + u32(element_stride(dst, 3));
     }
@@ -1280,26 +1284,35 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
     const uint32_t first_binding = anchor->parameter_count;
     GGML_ASSERT(first_binding + ep.buffers.size() <= MAX_PARAMETER_COUNT);
     const std::string epilogue = generate_epilogue_glsl(ep, first_binding);
-    std::lock_guard<std::mutex> guard(device->generated_pipelines_mutex);
-    auto & by_signature = device->generated_pipelines_by_signature[anchor.get()];
-    auto & cache = device->generated_pipelines[anchor.get()];
-    auto it = cache.find(epilogue);
-    if (it != cache.end()) {
-        by_signature[signature] = it->second;
+    // keeps the first pipeline if two threads made the same one
+    auto store = [&](vk_pipeline pipeline) {
+        std::lock_guard<std::mutex> guard(device->generated_pipelines_mutex);
+        const auto [it, inserted] = device->generated_pipelines[anchor.get()].emplace(epilogue, pipeline);
+        if (!inserted && pipeline) {
+            ggml_vk_destroy_pipeline(device->device, pipeline);
+        }
+        device->generated_pipelines_by_signature[anchor.get()][signature] = it->second;
         return it->second;
+    };
+    {
+        std::lock_guard<std::mutex> guard(device->generated_pipelines_mutex);
+        auto & cache = device->generated_pipelines[anchor.get()];
+        auto it = cache.find(epilogue);
+        if (it != cache.end()) {
+            device->generated_pipelines_by_signature[anchor.get()][signature] = it->second;
+            return it->second;
+        }
     }
 
     const auto t_start = std::chrono::steady_clock::now();
     const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
-    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), device->spirv_opt, epilogue, ep.tensors.size());
+    const auto & result = ggml_vk_cached_shader(recipe.size(), recipe.data(), device->spirv_opt, epilogue, ep.tensors.size());
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         if (codegen_verbose()) {
             fprintf(stderr, "%s\n", epilogue.c_str());
         }
-        cache[epilogue] = nullptr;
-        by_signature[signature] = nullptr;
-        return nullptr;
+        return store(nullptr);
     }
 
     const double compile_ms = ms_since(t_start);
@@ -1307,15 +1320,13 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
     const std::string name = anchor->name + "_ep" + std::to_string(device->generated_pipeline_count++);
     vk_pipeline pipeline = ggml_vk_create_pipeline_variant(device, anchor, name, result.spirv,
         epilogue_push_constant_size(anchor->push_constant_size, ep.tensors.size()), first_binding + (uint32_t) ep.buffers.size());
-    cache[epilogue] = pipeline;
-    by_signature[signature] = pipeline;
 
     if (codegen_verbose()) {
         // print to stderr directly, since some tools filter the ggml log
         fprintf(stderr, "ggml_vulkan: codegen %s from %s in %.1f ms (shaderc %.1f, pipeline %.1f)\n%s",
                 name.c_str(), anchor->name.c_str(), ms_since(t_start), compile_ms, ms_since(t_driver), epilogue.c_str());
     }
-    return pipeline;
+    return store(pipeline);
 }
 
 vk_pipeline ggml_vk_codegen_epilogue_pipeline(vk_device & device, const vk_pipeline & anchor, vk_epilogue & ep) {
@@ -1515,7 +1526,8 @@ static bool ggml_vk_epilogue_overlaps_ok(const ggml_tensor * anchor, vk_epilogue
     return true;
 }
 
-static bool ggml_vk_find_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, vk_epilogue & ep) {
+// ahead: the nodes before this one are not recorded yet, so their pending writes are ignored
+static bool ggml_vk_find_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx, vk_epilogue & ep, bool ahead = false) {
     const ggml_tensor * node = cgraph->nodes[node_idx];
     const vk_epilogue_anchor_info anchor = ggml_vk_epilogue_anchor(ctx, cgraph, node_idx);
     if (anchor.push_constant_size == 0 || !ggml_vk_epilogue_node_ok(ctx, cgraph, node_idx)) {
@@ -1546,7 +1558,7 @@ static bool ggml_vk_find_epilogue(ggml_backend_vk_context * ctx, const ggml_cgra
     vk_epilogue_rules rules = ggml_vk_epilogue_limits(ctx, cgraph, node_idx, anchor);
     rules.ready = [&](const ggml_tensor * t) {
         return !computed_after_anchor(t) &&
-               (!ggml_vk_overlaps_unsynced(t, ctx->unsynced_nodes_written_expensive) || anchor_syncs());
+               (ahead || !ggml_vk_overlaps_unsynced(t, ctx->unsynced_nodes_written_expensive) || anchor_syncs());
     };
     rules.node_ok  = [&](int i) { return ggml_vk_epilogue_node_ok(ctx, cgraph, i); };
     rules.max_node = node_idx + VK_EPILOGUE_MAX_NODES;
@@ -1616,6 +1628,21 @@ bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cg
     ctx->epilogue = &ep;
     ctx->num_additional_fused_ops = ep.n_nodes;
     return true;
+}
+
+void ggml_vk_compile_epilogues(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, const std::vector<std::pair<int, vk_pipeline>> & nodes) {
+    if (!ggml_vk_codegen_enabled(ctx->device) || ctx->device->disable_fusion) {
+        return;
+    }
+    std::set<std::pair<const vk_pipeline_struct *, std::string>> seen;
+    std::vector<std::pair<vk_pipeline, vk_epilogue>> tasks;
+    for (const auto & [node_idx, anchor] : nodes) {
+        vk_epilogue ep;
+        if (ggml_vk_find_epilogue(ctx, cgraph, node_idx, ep, true) && seen.emplace(anchor.get(), generate_epilogue_glsl(ep, anchor->parameter_count)).second) {
+            tasks.emplace_back(anchor, std::move(ep));
+        }
+    }
+    ggml_vk_parallel_for(tasks.size(), [&](size_t i) { find_or_compile_pipeline(ctx->device, tasks[i].first, tasks[i].second); });
 }
 
 vk_epilogue_planner::vk_epilogue_planner(ggml_backend_vk_context * vk_ctx, const ggml_cgraph * cgraph,

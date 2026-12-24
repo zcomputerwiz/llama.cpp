@@ -2326,6 +2326,22 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
     }
 }
 
+void ggml_vk_parallel_for(size_t n, const std::function<void(size_t)> & fn) {
+    const size_t n_threads = std::min<size_t>(n, std::max(1u, std::thread::hardware_concurrency() / 2));
+    std::atomic<size_t> next { 0 };
+    std::vector<std::future<void>> workers;
+    for (size_t t = 0; t < n_threads; ++t) {
+        workers.push_back(std::async(std::launch::async, [&] {
+            for (size_t i = next++; i < n; i = next++) {
+                fn(i);
+            }
+        }));
+    }
+    for (auto & worker : workers) {
+        worker.get();
+    }
+}
+
 vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
     vk_compiled_shader result;
     ggml_vk_compile_shader_variant(size, data, optimize, epilogue.data(), epilogue.size(), n_slots,
@@ -2352,8 +2368,8 @@ std::string ggml_vk_shader_recipe(const vk_device & device, size_t size, const c
     return recipe;
 }
 
-// Pipeline specializations and devices share the SPIR-V for an ordinary shader recipe.
-static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize) {
+// Pipeline specializations and devices share the SPIR-V for a shader recipe and its epilogue.
+const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {
     struct entry {
         std::once_flag once;
         vk_compiled_shader shader;
@@ -2363,9 +2379,9 @@ static const vk_compiled_shader & ggml_vk_cached_shader(size_t size, const char 
     entry * e;
     {
         std::lock_guard<std::mutex> guard(mutex);
-        e = &cache[std::string(data, size) + (optimize ? '1' : '0')];
+        e = &cache[std::string(data, size) + (optimize ? '1' : '0') + std::to_string(n_slots) + '\n' + epilogue];
     }
-    std::call_once(e->once, [&] { e->shader = ggml_vk_compile_variant(size, data, optimize); });
+    std::call_once(e->once, [&] { e->shader = ggml_vk_compile_variant(size, data, optimize, epilogue, n_slots); });
     return e->shader;
 }
 
@@ -5464,18 +5480,31 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (shader.spirv.empty()) {
             GGML_ABORT("ggml_vulkan: %s", shader.error.c_str());
         }
-        ggml_vk_create_pipeline_func(device, task.pipeline, shader.spirv.size() * sizeof(uint32_t), shader.spirv.data(),
-                                     task.entrypoint, task.parameter_count, task.wg_denoms,
-                                     task.specialization_constants, task.disable_robustness,
-                                     task.require_full_subgroups, task.required_subgroup_size);
+        try {
+            ggml_vk_create_pipeline_func(device, task.pipeline, shader.spirv.size() * sizeof(uint32_t), shader.spirv.data(),
+                                         task.entrypoint, task.parameter_count, task.wg_denoms,
+                                         task.specialization_constants, task.disable_robustness,
+                                         task.require_full_subgroups, task.required_subgroup_size);
+        } catch (...) {
+            // the caller may go on after the error, so do not leave other threads waiting for this pipeline
+            {
+                std::lock_guard<std::mutex> guard(device->compile_mutex);
+                task.pipeline->compile_pending = false;
+            }
+            device->compile_cv.notify_all();
+            throw;
+        }
     }
 
     // Another thread may be compiling the pipeline we need; block on it here.
     if (wait_pipeline) {
         std::unique_lock<std::mutex> wait_lock(device->compile_mutex);
         device->compile_cv.wait(wait_lock, [&] {
-            return wait_pipeline->compiled.load();
+            return wait_pipeline->compiled.load() || !wait_pipeline->compile_pending;
         });
+        if (!wait_pipeline->compiled) {
+            throw std::runtime_error("ggml_vulkan: another thread failed to compile " + wait_pipeline->name);
+        }
     }
 }
 
@@ -18836,6 +18865,43 @@ static bool ggml_vk_graph_replay(ggml_backend_vk_context * ctx, vk_cached_graph 
     return true;
 }
 
+// Compiles the missing matrix multiplication shaders of a graph on several threads. Recording the graph would compile them one by one.
+static void ggml_vk_compile_mul_mat_shaders(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
+    std::set<vk_pipeline> missing;
+    std::vector<std::pair<int, vk_pipeline>> vec_nodes;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT || ggml_is_empty(node) || !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
+        }
+        const vk_mul_mat_path path = ggml_vk_mul_mat_path(ctx, node);
+        vk_pipeline pipeline;
+        if (path == VK_MUL_MAT_VEC) {
+            bool quantize_y;
+            pipeline = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
+        } else if (path == VK_MUL_MAT_MAT && ggml_vk_can_use_mmq(ctx->device, node)) {
+            const auto * map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, node->src[0]->type, GGML_TYPE_Q8_1, ggml_prec_get_acc(node), false, false, node->type);
+            pipeline = map ? ggml_vk_guess_matmul_pipeline_map(ctx, *map, node->ne[0], node->ne[1], false, false, false) : nullptr;
+        }
+        if (!pipeline) {
+            continue;
+        }
+        if (!pipeline->compiled) {
+            missing.insert(pipeline);
+        }
+        if (path == VK_MUL_MAT_VEC) {
+            vec_nodes.emplace_back(i, pipeline);
+        }
+    }
+    // a graph with new pipelines can also have new epilogues for the compiled ones
+    if (missing.empty()) {
+        return;
+    }
+    const std::vector<vk_pipeline> pipelines(missing.begin(), missing.end());
+    ggml_vk_parallel_for(pipelines.size(), [&](size_t i) { ggml_vk_load_shaders(ctx->device, pipelines[i]); });
+    ggml_vk_compile_epilogues(ctx, cgraph, vec_nodes);
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -18882,6 +18948,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
         return GGML_STATUS_SUCCESS;
     }
+
+    ggml_vk_compile_mul_mat_shaders(ctx, cgraph);
 
     // if earlier work can't be flushed, try capturing on the next computation
     uint32_t saved_descriptor_set_idx = 0;

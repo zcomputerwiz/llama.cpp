@@ -261,6 +261,9 @@ const char * ggml_vk_codegen_name(const ggml_tensor * anchor, const vk_epilogue 
 // Fuses the nodes that follow an anchor into it as a generated epilogue, if possible.
 bool ggml_vk_fuse_epilogue(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx);
 
+// Compiles the epilogue pipelines of these nodes on several threads. Each node comes with its anchor pipeline.
+void ggml_vk_compile_epilogues(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, const std::vector<std::pair<int, vk_pipeline>> & nodes);
+
 // Plans the generated epilogues for graph_optimize. For each anchor, it returns the nodes of the
 // epilogue that can move to right after the anchor, where graph_compute can fuse them.
 //

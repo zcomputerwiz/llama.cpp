@@ -1210,7 +1210,7 @@ struct vk_device_struct {
     std::mutex generated_pipelines_mutex;
     std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines;
     std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines_by_signature;
-    size_t generated_pipeline_count {};
+    std::atomic<size_t> generated_pipeline_count {};
 
     vk::Fence fence;
     vk_buffer sync_staging;
