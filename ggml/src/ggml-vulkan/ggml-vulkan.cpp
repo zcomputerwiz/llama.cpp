@@ -4525,6 +4525,25 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                         sizeof(vk_mat_vec_push_constants), {32, 1, 1}, {128, 32, 2 * i + 4}, 1, true, true, 32);
             }
         }
+
+        // a workgroup computes 16 columns, the dispatch computes all rows of 64 columns before it starts the next columns
+#define CREATE_MAT_VEC_COLS(TYPE, NAME) \
+        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_cols[TYPE], "mul_mat_vec_" #NAME "_q8_x8_cols", mul_mat_vec_ ## NAME ## _q8_x8_cols_len, mul_mat_vec_ ## NAME ## _q8_x8_cols_data, \
+                                "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {32, 16, 1}, {128, 32, 16, 64 / 16}, 1, true, true, 32);
+        CREATE_MAT_VEC_COLS(GGML_TYPE_Q2_0,    q2_0)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_Q2_K,    q2_k)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_Q3_K,    q3_k)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_Q4_K,    q4_k)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_IQ1_S,   iq1_s)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_IQ1_M,   iq1_m)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_IQ2_XXS, iq2_xxs)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_IQ2_XS,  iq2_xs)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_IQ2_S,   iq2_s)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_IQ3_XXS, iq3_xxs)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_IQ3_S,   iq3_s)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_IQ4_XS,  iq4_xs)
+#undef CREATE_MAT_VEC_COLS
+
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_x8, "quantize_q8_x8", quantize_q8_x8_len, quantize_q8_x8_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {256, 1, 1}, {}, 1, true, true, 64);
     }
 
@@ -9107,9 +9126,27 @@ static ggml_type ggml_vk_mat_vec_y_type(const ggml_tensor * b, bool indexed) {
     return widen ? GGML_TYPE_F32 : b->type;
 }
 
-// RDNA2 has a separate shader for 4 or more columns. It reads pairs of weight blocks and interleaved columns of activations.
+// RDNA2 has separate shaders for 4 or more columns. They read pairs of weight blocks and interleaved columns of activations.
+static bool ggml_vk_mat_vec_supports_q8_x8(const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * dst) {
+    return a->ne[0] % 512 == 0 && ggml_nrows(a) == a->ne[1] && ggml_nrows(b) == b->ne[1] && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+}
+
+// The shader for many columns is faster than the matmul shaders for each batch size. IQ4_XS has no row shader, so it starts with fewer columns.
+static vk_pipeline ggml_vk_mat_vec_cols_pipeline(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    const vk_pipeline & pipeline = device->pipeline_mul_mat_vec_cols[a->type];
+    if (!pipeline || b->ne[1] <= (a->type == GGML_TYPE_IQ4_XS ? 4 : mul_mat_vec_row_max_cols) || b->ne[1] > device->properties.limits.maxComputeWorkGroupCount[1] ||
+        !ggml_vk_mat_vec_supports_q8_x8(a, b, dst) || !ggml_is_contiguous(b) || !ggml_vk_src1_prec_allows_q8(dst) ||
+        !ggml_vk_should_use_mmvq(device, a->ne[1], b->ne[1], a->ne[0], a->type) ||
+        CEIL_DIV(a->ne[1], pipeline->wg_denoms[0]) * CEIL_DIV(b->ne[1], pipeline->wg_denoms[1]) > device->properties.limits.maxComputeWorkGroupCount[0]) {
+        return nullptr;
+    }
+    return pipeline;
+}
+
 static vk_pipeline ggml_vk_mat_vec_row_pipeline(const vk_device & device, const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * dst) {
-    if (b->ne[1] < 4 || a->ne[0] % 512 != 0 || ggml_nrows(a) != a->ne[1] || ggml_nrows(b) != b->ne[1] || b->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+    if (b->ne[1] < 4 || !ggml_vk_mat_vec_supports_q8_x8(a, b, dst)) {
         return nullptr;
     }
     if (CEIL_DIV(a->ne[1], 32) * CEIL_DIV(b->ne[1], mul_mat_vec_max_cols) > device->properties.limits.maxComputeWorkGroupCount[0]) {
@@ -9131,8 +9168,10 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
                          ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b_type, dst->type, ggml_vk_mat_vec_num_cols(ctx->device, a, b->ne[1]), m, a->ne[0]);
     };
     const bool b_bf16 = b->type == GGML_TYPE_BF16;
-    vk_pipeline pipeline;
-    if (ctx->device->integer_dot_signed && (b->type == GGML_TYPE_F32 || b_bf16) && ggml_is_contiguous(b) &&
+    vk_pipeline pipeline = indexed || swap_inputs ? nullptr : ggml_vk_mat_vec_cols_pipeline(ctx->device, dst);
+    if (pipeline) {
+        quantize_y = ctx->device->pipeline_quantize_q8_x8;
+    } else if (ctx->device->integer_dot_signed && (b->type == GGML_TYPE_F32 || b_bf16) && ggml_is_contiguous(b) &&
         (b->ne[1] * b->ne[0]) % (b_bf16 ? 8 : 4) == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
         ggml_vk_mmvq_type_ok(ctx->device, a->type) &&
         ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type)) {
@@ -9186,14 +9225,14 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     // ne12 and ne13 are 1. It overloads the batch_strides to hold the row strides.
     GGML_ASSERT(ne11 == 1 || ne12 * ne13 == 1);
     bool batch_n = ne11 > 1;
-    // with many columns, each batch of the shader is a group of columns
-    uint32_t n_batches = batch_n ? CEIL_DIV(ne11, ggml_vk_mat_vec_num_cols(ctx->device, src0, ne11)) : ne12 * ne13;
 
     const bool x_non_contig = !ggml_vk_dim01_contiguous(src0);
 
     vk_pipeline quantize_y;
     vk_pipeline dmmv = ggml_vk_mat_vec_pipeline(ctx, dst, swap_inputs, quantize_y);
     const bool row_shader = quantize_y && quantize_y == ctx->device->pipeline_quantize_q8_x8;
+    // with many columns, each batch of the shader is a group of columns
+    uint32_t n_batches = !batch_n ? ne12 * ne13 : CEIL_DIV(ne11, dmmv->wg_denoms[1] > 1 ? dmmv->wg_denoms[1] : ggml_vk_mat_vec_num_cols(ctx->device, src0, ne11));
     const ggml_type y_kernel_type = ggml_vk_mat_vec_y_type(src1, false);
     const bool y_needs_copy = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
 
@@ -9995,7 +10034,7 @@ static bool ggml_vk_use_mul_mat_vec(const vk_device & device, const ggml_tensor 
     const ggml_tensor * src1 = dst->src[1];
 
     // Multiple columns require a single batch.
-    if (dst->ne[1] != 1 && (ggml_vk_mat_vec_num_cols(device, src0, dst->ne[1]) == 0 || src1->ne[2] != 1 || src1->ne[3] != 1)) {
+    if (dst->ne[1] != 1 && ((ggml_vk_mat_vec_num_cols(device, src0, dst->ne[1]) == 0 && !ggml_vk_mat_vec_cols_pipeline(device, dst)) || src1->ne[2] != 1 || src1->ne[3] != 1)) {
         return false;
     }
 

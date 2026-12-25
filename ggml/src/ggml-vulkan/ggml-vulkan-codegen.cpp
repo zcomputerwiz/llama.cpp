@@ -1586,6 +1586,13 @@ static bool ggml_vk_find_epilogue(ggml_backend_vk_context * ctx, const ggml_cgra
         rules.max_node = gap - 1;
     }
 
+    // The code for a view or a CONCAT contains the number of columns, so each prompt length would compile a new shader.
+    if (node->op == GGML_OP_MUL_MAT && node->ne[1] > mul_mat_vec_row_max_cols &&
+        (std::any_of(ep.branches.begin(), ep.branches.end(), [](const vk_epilogue_branch & b) { return b.has_view; }) ||
+         std::any_of(ep.steps.begin(), ep.steps.end(), [](const vk_epilogue_step & s) { return s.op == GGML_OP_CONCAT; }))) {
+        return false;
+    }
+
     if (!ggml_vk_epilogue_overlaps_ok(node, ep)) {
         return false;
     }

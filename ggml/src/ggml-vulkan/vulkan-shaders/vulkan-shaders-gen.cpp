@@ -102,6 +102,11 @@ bool has_mat_vec_row_shader(const std::string& type_name) {
 }
 const std::vector<std::string> mat_vec_row_cols = {"4", "6", "8"};
 
+// types of mul_mat_vecq_cols.comp
+bool has_mat_vec_cols_shader(const std::string& type_name) {
+    return has_mat_vec_row_shader(type_name) || type_name == "iq4_xs" || type_name == "q2_0";
+}
+
 bool is_lut_quant(const std::string& type_name) {
     return is_iq_quant(type_name) || type_name == "mxfp4" || type_name == "nvfp4";
 }
@@ -614,6 +619,10 @@ void process_shaders() {
                 string_to_spv("mul_mat_vec_" + tname + "_q8_x8_" + cols, "mul_mat_vecq_row.comp",
                               merge_maps(base_dict, {{data_a_key, "1"}, {"NUM_COLS", cols}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
             }
+        }
+        if (has_mat_vec_cols_shader(tname)) {
+            string_to_spv("mul_mat_vec_" + tname + "_q8_x8_cols", "mul_mat_vecq_cols.comp",
+                          merge_maps(base_dict, {{data_a_key, "1"}, {"NUM_COLS", "8"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
 
         // Dequant shaders

@@ -1,0 +1,417 @@
+#version 450
+
+// Like mul_mat_vecq_row.comp, but for many columns. A workgroup computes several groups of 8 columns.
+// It keeps the unpacked weight block in registers, and it keeps the sums of the columns in shared memory.
+
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+#define MMQ
+#define NEEDS_IQ1S_GRID_GPU
+#define B_TYPE block_q8_x8
+
+#include "mul_mat_vec_base.glsl"
+
+// a subgroup has NUM_ROWS invocations
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// all columns of a workgroup, in groups of NUM_COLS
+layout (constant_id = 2) const uint TOTAL_COLS = 16;
+
+// The dispatch computes this many workgroups of columns for all rows before it starts the next columns, so that their activations stay in the L2 cache.
+layout (constant_id = 3) const uint BATCH_GROUPS = 4;
+
+const uint SPLIT = BLOCK_SIZE / NUM_ROWS;
+
+// SPIR-V optimization unrolls only the innermost loops, and arrays with an index from any other loop can go to scratch memory.
+// So call a function for each step instead of nested loops.
+#define REPEAT4(f) f(0); f(1); f(2); f(3)
+#define REPEAT8(f) REPEAT4(f); f(4); f(5); f(6); f(7)
+#define REPEAT16(f) REPEAT8(f); f(8); f(9); f(10); f(11); f(12); f(13); f(14); f(15)
+
+// steps of 16 weights that share a scale
+#if defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_Q3_K)
+#define SCALE_STEPS 1
+#elif defined(DATA_A_Q2_0)
+#define SCALE_STEPS 4
+#elif defined(DATA_A_Q2_K)
+#define SCALE_STEPS 16 // the weights are already scaled
+#else
+#define SCALE_STEPS 2
+#endif
+
+#if !defined(DATA_A_Q2_K) && !defined(DATA_A_Q3_K) && !defined(DATA_A_Q2_0) && !defined(DATA_A_IQ4_XS)
+#define UINT_SUMS
+#define SUM_TYPE uint
+#else
+#define SUM_TYPE float
+#endif
+
+// the unpacked weight block
+uint q[16][4];
+uvec4 scale_bytes; // one byte for each scale, the compiler finds the 24-bit multiply only if the shader extracts a scale right before it
+float scales[16 / SCALE_STEPS]; // for the types without UINT_SUMS
+int32_t start;                  // the part of the sums that comes from SUM_START
+uvec4 mins;
+vec2 d; // scales of the sums and the mins
+
+SUM_TYPE s[NUM_COLS]; // scaled sums
+
+shared float partial[SPLIT][TOTAL_COLS][NUM_ROWS];
+
+#include "mul_mat_vecq_block.glsl"
+
+// For Q3_K, the sums of 16 products must fit in 16 bits without a sign.
+#if defined(DATA_A_Q3_K)
+#define SUM_START 16384
+// Positive sums are scaled with one unsigned 24-bit multiply-add. The compiler does not find the signed one.
+#elif defined(UINT_SUMS)
+#define SUM_START (1 << 19)
+#else
+#define SUM_START 0
+#endif
+
+// adds the products of 16 weights, or starts new sums
+void dot16(const uint i, const bool first) {
+    if (i == 0 || !LOAD_AHEAD) load_y(i);
+    const ivec4 y[NUM_COLS] = y_next;
+    if (first) {
+        FOR_COLS t[c] = SUM_START;
+    }
+    t[0] = dot4(q[i][0], y[0].x, t[0]);
+    if (LOAD_AHEAD && i < 15) load_y(i + 1);
+    [[unroll]] for (uint c = 1; c < NUM_COLS; ++c) t[c] = dot4(q[i][0], y[c].x, t[c]);
+    FOR_COLS t[c] = dot4(q[i][1], y[c].y, t[c]);
+    FOR_COLS t[c] = dot4(q[i][2], y[c].z, t[c]);
+    FOR_COLS t[c] = dot4(q[i][3], y[c].w, t[c]);
+}
+
+// m += products of the sums of 16 activations with 16 signed bytes
+void add_min_part(const uint part) {
+    ivec4 y[NUM_COLS];
+    FOR_COLS y[c] = data_b[ib].sums16[part][c];
+    FOR_COLS m[c] = dot4(mins[0], y[c].x, m[c]);
+    FOR_COLS m[c] = dot4(mins[1], y[c].y, m[c]);
+    FOR_COLS m[c] = dot4(mins[2], y[c].z, m[c]);
+    FOR_COLS m[c] = dot4(mins[3], y[c].w, m[c]);
+}
+
+void add_mins() {
+    // the sums do not fit in 8 bits, so add the products with the high parts first
+    FOR_COLS m[c] = 0;
+    add_min_part(1);
+    FOR_COLS m[c] <<= 7;
+    add_min_part(0);
+}
+
+uint scale_at(const uint n) {
+#if defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS)
+    return bits(scale_bytes[n / 8 * 2 + n % 2], 8 * (n / 2 % 4), 7);
+#elif defined(DATA_A_IQ3_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ3_XXS)
+    return bits(scale_bytes[n % 2], 8 * (n / 2), 7);
+#else
+    return bits(scale_bytes[n / 4], 8 * (n % 4), 7);
+#endif
+}
+
+void add_scaled(const uint n) {
+#if defined(UINT_SUMS)
+    const uint scale = scale_at(n);
+    FOR_COLS s[c] = (uint(t[c]) & 0xffffff) * scale + (n == 0 ? 0 : s[c]);
+#else
+    FOR_COLS s[c] = n == 0 ? float(t[c]) * scales[n] : fma(float(t[c]), scales[n], s[c]);
+#endif
+}
+
+#include "mul_mat_vecq_tables.glsl"
+
+#if defined(DATA_A_Q2_K)
+void unpack_step(const uint i) {
+    // the products of weight and scale fit in 6 bits, so one multiply scales two bytes
+    const uint scale = bits(w[i / 4], 8 * (i % 4), 4);
+    FOR(j, 4) q[i][j] = pack32(unpack16((w[4 + (i / 8) * 8 + (i % 2) * 4 + j] >> (2 * ((i / 2) % 4))) & 0x03030303) * unpack16(scale | (scale << 16)));
+}
+
+void unpack_block() {
+    d = unpackHalf2x16(w[20]);
+    FOR(k, 4) mins[k] = (w[k] >> 4) & 0x0f0f0f0f;
+    REPEAT16(unpack_step);
+}
+#elif defined(DATA_A_Q4_K)
+void unpack_step(const uint i) {
+    FOR(j, 4) q[i][j] = (w[4 + (i / 4) * 8 + (i % 2) * 4 + j] >> (4 * ((i / 2) % 2))) & 0x0f0f0f0f;
+}
+
+void unpack_block() {
+    d = unpackHalf2x16(w[0]);
+    mins.xy = uvec2(w[2] & 0x3f3f3f3f, ((w[3] >> 4) & 0x0f0f0f0f) | ((w[2] >> 2) & 0x30303030));
+    scale_bytes = uvec4(w[1] & 0x3f3f3f3f, (w[3] & 0x0f0f0f0f) | ((w[1] >> 2) & 0x30303030), 0, 0);
+    REPEAT16(unpack_step);
+}
+#elif defined(DATA_A_Q3_K)
+void unpack_step(const uint i) {
+    FOR(j, 4) {
+        const uint hm = field((i % 2) * 4 + j);
+        q[i][j] = ((field(8 + (i / 8) * 8 + (i % 2) * 4 + j) >> (2 * ((i / 2) % 4))) & 0x03030303) | ((i / 2 < 2 ? hm << (2 - i / 2) : hm >> (i / 2 - 2)) & 0x04040404);
+    }
+}
+
+void unpack_block() {
+    d.x = unpackHalf2x16(w[27] >> (16 * odd)).x;
+    // 6 bits, the value 32 is zero
+    FOR(k, 4) scale_bytes[k] = ((field(24 + k % 2) >> (4 * (k / 2))) & 0x0f0f0f0f) | (((field(26) >> (2 * k)) & 0x03030303) << 4);
+    // the weights are 4 too high
+    FOR(k, 4) mins[k] = (scale_bytes[k] << 2) ^ 0x80808080;
+    REPEAT16(unpack_step);
+}
+#elif defined(DATA_A_IQ4_XS)
+void unpack32(const uint e) {
+    FOR(j, 4) {
+        // the low halves of the bytes are 16 weights, the high halves are the next 16
+        const uint x = w[2 + 4 * e + j];
+        const uvec2 v = zip(bytes[bits(x, 0, 8)] | (bytes[bits(x, 16, 8)] << 16), bytes[bits(x, 8, 8)] | (bytes[bits(x, 24, 8)] << 16));
+        q[2 * e][j] = v.x;
+        q[2 * e + 1][j] = v.y;
+    }
+    scales[e] = d.x * float(int32_t(bits(w[1], 4 * e, 4) | (bits(w[0], 16 + 2 * e, 2) << 4)) - 32);
+}
+
+void unpack_block() {
+    d.x = unpackHalf2x16(w[0]).x;
+    REPEAT8(unpack32);
+}
+#elif defined(DATA_A_Q2_0)
+void unpack_step(const uint i) {
+    FOR(j, 4) {
+        const uint o = 18 * (i / 4) + 2 + 4 * (i % 4) + j;
+        q[i][j] = bytes[bits(w[o / 4], 8 * (o % 4), 8)];
+    }
+}
+
+void unpack_block() {
+    FOR(k, 4) scales[k] = unpackHalf2x16(bits(w[9 * k / 2], 16 * (k % 2), 16)).x;
+    REPEAT16(unpack_step);
+}
+#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
+void unpack_step(const uint i) {
+    const uint e = i / 2, f = i % 2, qs = field(e), qh = bits(field(8 + e / 2), 16 * (e % 2), 16);
+    FOR(l, 2) {
+        const uint g = 2 * f + l;
+#if defined(DATA_A_IQ1_S)
+        const uint high = bits(qh, 3 * g, 3), negative = bits(qh, 15, 1);
+#else
+        const uint high = bits(qh, 4 * g, 3), negative = bits(qh, 4 * g + 3, 1);
+#endif
+        // the weights are x - 1 + 1/8 or x - 1 - 1/8, use 8 times the weight plus 16
+        const uint x = iq1s_grid_gpu[bits(qs, 8 * g, 8) | (high << 8)];
+        const uint k = negative != 0 ? 0x07070707 : 0x09090909;
+        q[i][2 * l] = ((x << 3) & 0x18181818) + k;
+        q[i][2 * l + 1] = ((x >> 1) & 0x18181818) + k;
+    }
+#if defined(DATA_A_IQ1_S)
+    const uint scale = 2 * bits(qh, 12, 3) + 1;
+    if (f == 0) scale_bytes[e / 4] |= scale << (8 * (e % 4));
+#else
+    const uint scale = 2 * bits(w[12 + e / 4], 16 * (e / 2 % 2) + 6 * (e % 2) + 3 * f, 3) + 1;
+#endif
+    mins[i / 4] |= scale << (8 * (i % 4));
+}
+
+void unpack_block() {
+#if defined(DATA_A_IQ1_S)
+    d.x = 0.125 * unpackHalf2x16(w[0] >> (16 * odd)).x;
+#else
+    d.x = 0.125 * unpackHalf2x16(bits(w[12], 12, 4) | (bits(w[12], 28, 4) << 4) | (bits(w[13], 12, 4) << 8) | (bits(w[13], 28, 4) << 12)).x;
+#endif
+    mins = uvec4(0);
+    scale_bytes = uvec4(0);
+    REPEAT16(unpack_step);
+#if defined(DATA_A_IQ1_M)
+    scale_bytes = mins;
+#endif
+}
+#else
+void unpack_step(const uint i) {
+    const uint e = i / 2, f = i % 2;
+#if defined(DATA_A_IQ2_S)
+    const uint qs = field(e), signs = field(8 + e), qh = bits(field(16 + e / 4), 8 * (e % 4), 8);
+    // one byte for each 2 bits
+    uint high = (qh | (qh << 12)) & 0x000f000f;
+    high = (high | (high << 6)) & 0x03030303;
+    const uvec2 index = zip(qs, high);
+#elif defined(DATA_A_IQ2_XS)
+    const uint qs = field(i);
+#elif defined(DATA_A_IQ2_XXS)
+    const uint qs = field(2 * e), signs = field(2 * e + 1);
+#elif defined(DATA_A_IQ3_XXS)
+    const uint qs = field(i), signs = field(16 + e);
+#else
+    const uint qs = field(i), signs = field(18 + e), qh = bits(field(16 + e / 4), 8 * (e % 4), 8);
+    const uvec2 index = zip(qs, (bits(qh, 4 * f, 4) * 0x00204081u) & 0x01010101u);
+#endif
+    FOR(l, 2) {
+        const uint g = 2 * f + l;
+#if defined(DATA_A_IQ2_S)
+        const uvec2 grid = iq2s_grid[bits(index[l], 16 * f, 16)];
+        const uint sign = bits(signs, 8 * g, 8);
+#elif defined(DATA_A_IQ2_XS)
+        const uvec2 grid = iq2xs_grid[bits(qs, 16 * l, 9)];
+        const uint sign = bits(qs, 16 * l + 9, 7);
+#elif defined(DATA_A_IQ2_XXS)
+        const uvec2 grid = iq2xxs_grid[bits(qs, 8 * g, 8)];
+        const uint sign = bits(signs, 7 * g, 7);
+#elif defined(DATA_A_IQ3_XXS)
+        const uvec2 grid = uvec2(iq3xxs_grid[bits(qs, 16 * l, 8)], iq3xxs_grid[bits(qs, 16 * l + 8, 8)]);
+        const uint sign = bits(signs, 7 * g, 7);
+#else
+        const uvec2 grid = uvec2(iq3s_grid[bits(index[0], 16 * l, 16)], iq3s_grid[bits(index[1], 16 * l, 16)]);
+        const uint sign = bits(signs, 8 * g, 8);
+#endif
+        const uvec2 v = apply_signs(grid, sign);
+        q[i][2 * l] = v.x;
+        q[i][2 * l + 1] = v.y;
+    }
+}
+
+void unpack_block() {
+    d.x = unpackHalf2x16(w[0] >> (16 * odd)).x;
+#if defined(DATA_A_IQ3_XXS)
+    d.x *= 0.25;
+#elif !defined(DATA_A_IQ3_S)
+    d.x *= 0.125;
+#endif
+#if defined(DATA_A_IQ2_S)
+    const uvec2 x = uvec2(field(18), field(19));
+#elif defined(DATA_A_IQ2_XS)
+    const uvec2 x = uvec2(field(16), field(17));
+#elif defined(DATA_A_IQ3_S)
+    const uint x = field(26);
+#elif defined(DATA_A_IQ2_XXS)
+    uint x = 0;
+    FOR(e, 8) x |= (field(2 * e + 1) >> 28) << (4 * e);
+#else
+    uint x = 0;
+    FOR(e, 8) x |= (field(16 + e) >> 28) << (4 * e);
+#endif
+#if defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS)
+    scale_bytes = uvec4(odd_bytes(x.x), odd_bytes(x.x >> 4), odd_bytes(x.y), odd_bytes(x.y >> 4));
+#else
+    scale_bytes = uvec4(odd_bytes(x), odd_bytes(x >> 4), 0, 0);
+#endif
+    REPEAT16(unpack_step);
+}
+#endif
+
+#if defined(DATA_A_Q3_K)
+int32_t t_prev[NUM_COLS];
+uint sum[NUM_COLS], scaled[NUM_COLS];
+#endif
+
+void add16(const uint i) {
+    dot16(i, i % SCALE_STEPS == 0);
+#if defined(DATA_A_Q3_K)
+    if (i % 2 == 0) {
+        t_prev = t;
+    } else {
+        const u16vec2 scale = unpack16(scale_at(i - 1) | (scale_at(i) << 16));
+        FOR_COLS {
+            const u16vec2 x = u16vec2(t_prev[c], t[c]);
+            scaled[c] = i == 1 ? dotEXT(x, scale) : dotAccSatEXT(x, scale, scaled[c]);
+            sum[c] = uint(t_prev[c]) + uint(t[c]) + (i == 1 ? 0 : sum[c]);
+        }
+    }
+#elif !defined(DATA_A_Q2_K)
+    if (i % SCALE_STEPS == SCALE_STEPS - 1) add_scaled(i / SCALE_STEPS);
+#endif
+}
+
+// adds the products of the unpacked block and one group of columns
+void add_block(const uint part, const uint first_col) {
+    REPEAT16(add16);
+
+#if defined(DATA_A_Q4_K)
+    ivec4 y[NUM_COLS];
+    FOR_COLS y[c] = data_b[ib].sums32[c];
+    FOR_COLS {
+        m[c] = dot4(mins[1], y[c].w, dotPacked4x8EXT(int32_t(mins[0]), y[c].z));
+        m[c] = dot4(mins[1], y[c].y, dot4(mins[0], y[c].x, m[c] << 7));
+    }
+#elif defined(DATA_A_Q2_K) || defined(DATA_A_Q3_K) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
+    add_mins();
+#endif
+
+#if defined(DATA_A_Q3_K)
+    FOR_COLS s[c] = float(int32_t(scaled[c]) - 32 * int32_t(sum[c]) - m[c] + SUM_START * 16 * 32 - start);
+#endif
+
+    FOR_COLS {
+#if defined(DATA_A_Q2_K)
+        float r = float(t[c]);
+#elif defined(UINT_SUMS)
+        float r = float(int32_t(s[c]) - start);
+#else
+        float r = s[c];
+#endif
+#if !defined(DATA_A_IQ4_XS) && !defined(DATA_A_Q2_0) // their scales contain it
+        r *= d.x;
+#endif
+#if defined(DATA_A_Q2_K) || defined(DATA_A_Q4_K)
+        r = fma(-d.y, float(m[c]), r);
+#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
+        r = fma(-16.0 * d.x, float(m[c]), r);
+#endif
+        partial[part][first_col + c][gl_SubgroupInvocationID] = fma(r, data_b[ib].d[c / 4][c % 4], partial[part][first_col + c][gl_SubgroupInvocationID]);
+    }
+}
+
+void main() {
+#if defined(NEEDS_INIT_IQ_SHMEM) || defined(DATA_A_Q2_0)
+    init_tables();
+#endif
+
+    // The groups of columns are next to each other in the dispatch, so that they share the weights in the caches.
+    const uint batch_size = (p.stride_d + NUM_ROWS - 1) / NUM_ROWS * BATCH_GROUPS;
+    const uint first_group = gl_WorkGroupID.x / batch_size * BATCH_GROUPS;
+    const uint index = gl_WorkGroupID.x % batch_size;
+    const uint num_groups = min(BATCH_GROUPS, (p.ne12 + TOTAL_COLS - 1) / TOTAL_COLS - first_group);
+    const uint group = first_group + index % num_groups;
+    const uint row = index / num_groups * NUM_ROWS + gl_SubgroupInvocationID;
+
+    // The broadcast tells the compiler that all invocations use the same blocks.
+    const uint part = subgroupBroadcastFirst(gl_SubgroupID);
+    const uint num_blocks = p.ncols / 256;
+
+    uint ia = (min(row, p.stride_d - 1) * num_blocks + part) * (BLOCK_BYTES / 2); // in 16-bit units
+
+    const uint first_col = group * TOTAL_COLS;
+    const uint num_cols = min(TOTAL_COLS, p.ne12 - first_col);
+    FOR(c, TOTAL_COLS) partial[part][c][gl_SubgroupInvocationID] = 0;
+    [[dont_unroll]] for (uint i = part; i < num_blocks; i += SPLIT) {
+        ib = first_col / NUM_COLS * num_blocks + i;
+        odd = (i * (BLOCK_BYTES / 2)) % 2; // the number of blocks in a row is even
+        FOR(j, NUM_WORDS) w[j] = data_a_words[ia / 2 + j];
+        ia += SPLIT * (BLOCK_BYTES / 2);
+        unpack_block();
+        start = 0;
+        FOR(k, 4) start = dot4(scale_bytes[k], 0x01010101, start);
+        start *= SUM_START;
+        for (uint c = 0; c < num_cols; c += NUM_COLS) {
+            add_block(part, c);
+            ib += num_blocks;
+        }
+    }
+
+    barrier();
+
+    // each subgroup stores some of the columns
+    const uint d_offset = first_col * p.batch_stride_d;
+    for (uint c = part; c < num_cols; c += SPLIT) {
+        if (row < p.stride_d) {
+            float sum = 0;
+            FOR(i, SPLIT) sum += partial[i][c][gl_SubgroupInvocationID];
+            store_output(c, 0, d_offset, row, sum);
+        }
+    }
+}

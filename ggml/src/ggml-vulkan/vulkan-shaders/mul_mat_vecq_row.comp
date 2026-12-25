@@ -23,63 +23,12 @@ layout (constant_id = 2) const uint STORE_COLS = 1;
 
 const uint SPLIT = BLOCK_SIZE / NUM_ROWS;
 
-layout (binding = 0) readonly buffer A_WORDS {uint data_a_words[];};
-
-#if defined(DATA_A_Q2_K)
-#define BLOCK_BYTES 84
-#elif defined(DATA_A_Q3_K) || defined(DATA_A_IQ3_S)
-#define BLOCK_BYTES 110
-#elif defined(DATA_A_Q4_K)
-#define BLOCK_BYTES 144
-#elif defined(DATA_A_IQ1_S)
-#define BLOCK_BYTES 50
-#elif defined(DATA_A_IQ1_M)
-#define BLOCK_BYTES 56
-#elif defined(DATA_A_IQ2_XXS)
-#define BLOCK_BYTES 66
-#elif defined(DATA_A_IQ2_XS)
-#define BLOCK_BYTES 74
-#elif defined(DATA_A_IQ2_S)
-#define BLOCK_BYTES 82
-#elif defined(DATA_A_IQ3_XXS)
-#define BLOCK_BYTES 98
-#else
-#error unimplemented
-#endif
-
-#define NUM_WORDS ((BLOCK_BYTES + 3) / 4)
-// Most IQ blocks start with 16 bits, then come 32-bit fields.
-#if defined(NEEDS_INIT_IQ_SHMEM) && !defined(DATA_A_IQ1_M)
-#define FIELD_SHIFT 16
-#else
-#define FIELD_SHIFT 0
-#endif
-
-#define FOR(i, n) [[unroll]] for (uint i = 0; i < (n); ++i)
-#define FOR_COLS FOR(c, NUM_COLS)
-
-uint w[NUM_WORDS]; // the weight block
-uint odd;          // 1 if the block starts in the middle of the first word
-uint ib;           // the activation block
-
-int32_t t[NUM_COLS]; // sums of products
-int32_t m[NUM_COLS]; // sums of mins
 float s[NUM_COLS];   // scaled sums
 float acc[NUM_COLS];
 
 shared float partial[SPLIT][NUM_COLS][NUM_ROWS];
 
-uint field(const uint i) {
-    return uint(((uint64_t(w[i + 1]) << 32) | w[i]) >> (FIELD_SHIFT + 16 * odd));
-}
-
-uint bits(const uint x, const uint o, const uint n) {
-    return bitfieldExtract(x, int(o), int(n));
-}
-
-int32_t dot4(const uint q, const int32_t y, const int32_t sum) {
-    return dotPacked4x8AccSatEXT(int32_t(q), y, sum);
-}
+#include "mul_mat_vecq_block.glsl"
 
 // For Q3_K, the sums of 16 products must fit in 16 bits without a sign.
 #if defined(DATA_A_Q3_K)
@@ -87,20 +36,6 @@ int32_t dot4(const uint q, const int32_t y, const int32_t sum) {
 #else
 #define SUM_START 0
 #endif
-
-// Loads that start after the first products of the previous step overlap the other products.
-// The types with small tables have more subgroups in flight, for them this is slower.
-#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS)
-const bool LOAD_AHEAD = false;
-#else
-const bool LOAD_AHEAD = true;
-#endif
-
-ivec4 y_next[NUM_COLS]; // 16 activations of each column
-
-void load_y(const uint i) {
-    FOR_COLS y_next[c] = data_b[ib].qs[i / 2][c][i % 2];
-}
 
 // adds the products of 16 weights, or starts new sums
 void dot16(const uint q[4], const uint i, const bool first) {
@@ -132,58 +67,7 @@ void add_scaled(const uint scale, const bool first) {
     FOR_COLS s[c] = first ? float(t[c]) * float(scale) : fma(float(t[c]), float(scale), s[c]);
 }
 
-#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
-void init_sign_masks() {}
-#elif defined(NEEDS_INIT_IQ_SHMEM)
-#if defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_S)
-#define NUM_SIGNS 256
-#else
-#define NUM_SIGNS 128
-#endif
-
-// To negate the bytes of a word: x ^ mask if all values are odd, else (x ^ mask) + ones.
-#if defined(DATA_A_IQ3_S)
-shared uvec2 sign_masks[NUM_SIGNS];
-#else
-shared uvec4 sign_masks[NUM_SIGNS];
-#endif
-
-// With 7 bits, the parity gives the last sign.
-void init_sign_masks() {
-    [[unroll]] for (uint i0 = 0; i0 < NUM_SIGNS; i0 += BLOCK_SIZE) {
-        const uint i = i0 + gl_LocalInvocationIndex;
-        if (NUM_SIGNS % BLOCK_SIZE == 0 || i < NUM_SIGNS) {
-            const uint v = NUM_SIGNS == 128 ? i | ((bitCount(i) & 1) << 7) : i;
-            const uvec2 b = (uvec2(v & 15, v >> 4) * 0x00204081u) & 0x01010101u;
-#if defined(DATA_A_IQ3_S)
-            sign_masks[i] = b * 0xfe;
-#else
-            sign_masks[i] = uvec4(b * 0xff, b);
-#endif
-        }
-    }
-    barrier();
-}
-
-uvec2 apply_signs(const uvec2 grid, const uint sign) {
-#if defined(DATA_A_IQ3_S)
-    return grid ^ sign_masks[sign];
-#else
-    const uvec4 m = sign_masks[sign];
-    return (grid ^ m.xy) + m.zw;
-#endif
-}
-#endif
-
-// 2 * x + 1 for the low 4 bits of each byte
-uint odd_bytes(const uint x) {
-    return ((x & 0x0f0f0f0f) << 1) | 0x01010101;
-}
-
-// 16-bit indices from the bytes of l and h: 0 and 2, 1 and 3
-uvec2 zip(const uint l, const uint h) {
-    return uvec2((l & 0x00ff00ff) | ((h & 0x00ff00ff) << 8), ((l >> 8) & 0x00ff00ff) | (h & 0xff00ff00));
-}
+#include "mul_mat_vecq_tables.glsl"
 
 void block() {
 #if defined(DATA_A_Q2_K)
@@ -368,8 +252,7 @@ void block() {
 
 void main() {
 #ifdef NEEDS_INIT_IQ_SHMEM
-    init_iq_shmem(gl_WorkGroupSize);
-    init_sign_masks();
+    init_tables();
 #endif
 
     // The groups of columns are next to each other in the dispatch, so that they share the weights in the caches.

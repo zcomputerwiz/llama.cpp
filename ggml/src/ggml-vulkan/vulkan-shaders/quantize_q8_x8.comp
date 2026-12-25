@@ -1,6 +1,6 @@
 #version 450
 
-// Quantizes the columns of the activations for mul_mat_vecq_row.comp. Each subgroup computes 256 values of one column.
+// Quantizes the columns of the activations for mul_mat_vecq_row.comp and mul_mat_vecq_cols.comp. Each subgroup computes 256 values of one column.
 
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_16bit_storage : require

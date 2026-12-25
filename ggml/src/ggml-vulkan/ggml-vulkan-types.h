@@ -454,6 +454,8 @@ struct vk_queue {
 };
 
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
+// products with more columns use pipeline_mul_mat_vec_cols
+static constexpr uint32_t mul_mat_vec_row_max_cols = 24;
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
@@ -983,7 +985,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;
     vk_pipeline pipeline_quantize_q8_1_bf16_x4; // bf16 activations input
-    vk_pipeline pipeline_quantize_q8_x8; // for pipeline_mul_mat_vec_row
+    vk_pipeline pipeline_quantize_q8_x8; // for pipeline_mul_mat_vec_row and pipeline_mul_mat_vec_cols
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
@@ -996,6 +998,8 @@ struct vk_device_struct {
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     // [type][4, 6 or 8 columns], null if the device does not use them
     vk_pipeline pipeline_mul_mat_vec_row[GGML_TYPE_COUNT][3];
+    // for more columns, null if the device does not use it
+    vk_pipeline pipeline_mul_mat_vec_cols[GGML_TYPE_COUNT];
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 

@@ -1182,7 +1182,7 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
                              GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
                              GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         for (int64_t m : {3, 9, 127}) {
-            for (int64_t n : {1, 2, 5, 7, 8, 9, 13, 16, 31, 48}) {
+            for (int64_t n : {1, 2, 5, 7, 8, 9, 13, 16, 31, 48, 70, 200}) {
                 if (m * n < 6) {
                     continue; // so few results can cancel to almost 0, which fails the NMSE check
                 }

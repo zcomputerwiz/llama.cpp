@@ -4762,6 +4762,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern));
         }
     }
+    // the Vulkan mat-vec shader for many columns
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_IQ3_XXS}) {
+        test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, 70, 1024, MUL_MAT_ADD_MM_RES));
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 1000, 70, 1024, {"add", "sigmoid", "mul"}));
+    }
     // fusable ops after an outer product
     for (bool query : {false, true}) {
         for (std::vector<std::string> ops : std::vector<std::vector<std::string>>{{}, {"scale"}, {"mul", "add"}, {"scale", "tanh", "scale"}}) {
