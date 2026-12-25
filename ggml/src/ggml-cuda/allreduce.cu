@@ -480,6 +480,30 @@ static void ggml_cuda_ar_launch_add_f32_bf16(
     }
 }
 
+// Give up well before the 2 s Windows GPU timeout.
+static constexpr long long GGML_CUDA_AR_POLL_LIMIT_CLOCKS = 2000000000LL;
+
+static __global__ void ggml_cuda_ar_ready_signal_kernel(int * ready) {
+    ggml_cuda_ar_signal_set(ready, 1);
+}
+
+// Waits for the peer's signal and rearms it. After a timeout, later waits return at once.
+static __global__ void ggml_cuda_ar_ready_wait_kernel(int * ready, int * dev_failed, int * host_failed) {
+    const long long start = clock64();
+    while (ggml_cuda_ar_signal_get_relaxed(ready) == 0) {
+        if (*(volatile int *) dev_failed != 0) {
+            return;
+        }
+        if (clock64() - start > GGML_CUDA_AR_POLL_LIMIT_CLOCKS) {
+            *(volatile int *) dev_failed  = 1;
+            *(volatile int *) host_failed = 1;
+            return;
+        }
+    }
+    ggml_cuda_ar_signal_acquire(ready);
+    *(volatile int *) ready = 0;
+}
+
 template <typename T_wire, int post_mode>
 static __global__ void ggml_cuda_ar_add_post_kernel(
         const float * local, const T_wire * peer, float * dst, int count, ggml_cuda_ar_post post) {
@@ -513,6 +537,9 @@ static __global__ void ggml_cuda_ar_add_post_kernel(
 // cudaEventSynchronize on ev.ker for both devices makes that consumption
 // explicit before we overwrite host_buf[slot] for the new AR.
 static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
+
+// Set by the device when a peer wait times out. Kept until the process exits.
+static int * ggml_cuda_ar_poll_failed = nullptr;
 
 // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
 // Larger tensors are reduced by issuing multiple chunked launches.
@@ -637,6 +664,8 @@ struct ggml_cuda_ar_pipeline {
     bool                      graph_peer_slots;
     uint8_t *                 graph_outbound[2];
     cudaEvent_t               graph_outbound_consumed[2][2];
+    uint64_t                  graph_peer_poll; // polled reductions after each event-ordered one, 0 disables
+    int *                     graph_ready[2]; // one cache line per outbound slot, then the failure flag
     cudaEvent_t               graph_edge[2];
     cudaEvent_t               graph_consumed[2];
     cudaEvent_t               graph_boundary[2];
@@ -784,6 +813,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
     p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
     p->graph_peer_read_bytes = ggml_cuda_ar_env_u64("GGML_CUDA_AR_GRAPH_PEER_READ_BYTES", 0);
     p->graph_peer_slots = ggml_cuda_ar_peer_slots_enabled.load(std::memory_order_relaxed);
+    p->graph_peer_poll = p->graph_peer_slots ? ggml_cuda_ar_env_u64("GGML_CUDA_AR_PEER_POLL", 0) : 0;
     p->graph_pingpong = ggml_cuda_ar_env_u64("GGML_CUDA_AR_GRAPH_PINGPONG", 1) != 0 &&
                         p->copy_threshold > 0 && p->copy_threshold <= GGML_CUDA_AR_GRAPH_SCRATCH_BYTES/2 &&
                         p->graph_peer_read_bytes == 0;
@@ -997,6 +1027,10 @@ static void ggml_cuda_ar_free_graph_events(ggml_cuda_ar_pipeline * p) {
         if (p->graph_outbound[j]) {
             CUDA_CHECK(cudaFree(p->graph_outbound[j]));
             p->graph_outbound[j] = nullptr;
+        }
+        if (p->graph_ready[j]) {
+            CUDA_CHECK(cudaFree(p->graph_ready[j]));
+            p->graph_ready[j] = nullptr;
         }
         if (p->graph_scratch[j]) {
             CUDA_CHECK(cudaFree(p->graph_scratch[j]));
@@ -1587,6 +1621,15 @@ bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * p) {
     if (p->graph_scratch[1]) {
         return true;
     }
+    if (p->graph_peer_poll && !ggml_cuda_ar_poll_failed) {
+        int * flag = nullptr;
+        if (cudaHostAlloc(reinterpret_cast<void **>(&flag), sizeof(int), cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        *flag = 0;
+        ggml_cuda_ar_poll_failed = flag;
+    }
     for (int j = 0; j < 2; ++j) {
         ggml_cuda_set_device(p->devices[j]);
         if (cudaMalloc(reinterpret_cast<void **>(&p->graph_scratch[j]), 2*GGML_CUDA_AR_GRAPH_SCRATCH_BYTES) != cudaSuccess ||
@@ -1605,8 +1648,24 @@ bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * p) {
             ggml_cuda_ar_free_graph_events(p);
             return false;
         }
+        if (p->graph_peer_poll) {
+            const size_t ready_bytes = 3*GGML_CUDA_AR_ARRIVAL_STRIDE;
+            if (cudaMalloc(reinterpret_cast<void **>(&p->graph_ready[j]), ready_bytes) != cudaSuccess ||
+                    cudaMemset(p->graph_ready[j], 0, ready_bytes) != cudaSuccess ||
+                    cudaStreamSynchronize(0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ggml_cuda_ar_free_graph_events(p);
+                return false;
+            }
+        }
     }
     return true;
+}
+
+void ggml_cuda_ar_check_poll() {
+    if (ggml_cuda_ar_poll_failed && *(volatile int *) ggml_cuda_ar_poll_failed != 0) {
+        GGML_ABORT("timed out waiting for the peer GPU, unset GGML_CUDA_AR_PEER_POLL");
+    }
 }
 
 void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline * p, const cudaStream_t streams[2], int from, bool boundary) {
@@ -1650,6 +1709,10 @@ cudaError_t ggml_cuda_ar_graph_reduce(
     const bool peer_read = slotted_peer || (use_bf16 && wire_bytes <= p->graph_peer_read_bytes);
     const bool protect_outbound = use_bf16 && p->graph_peer_read_bytes > 0;
     const size_t index = reduce_index++;
+    // Events split the launch into segments, so both GPUs start before all work is submitted.
+    const bool peer_poll = slotted_peer && index % (p->graph_peer_poll + 1) != 0;
+    constexpr size_t ready_stride = GGML_CUDA_AR_ARRIVAL_STRIDE/sizeof(int);
+    const size_t ready_slot = (index % 2)*ready_stride;
     const size_t receive_offset = p->graph_pingpong && index % 2 ? GGML_CUDA_AR_GRAPH_SCRATCH_BYTES/2 : 0;
     // The previous peer transfer follows the reduction that last used this slot.
     const bool wait_for_consumer = !p->graph_pingpong || index == 0;
@@ -1664,7 +1727,8 @@ cudaError_t ggml_cuda_ar_graph_reduce(
         if (protect_outbound) {
             CUDA_CHECK(cudaStreamWaitEvent(streams[j], p->graph_consumed[peer], 0));
         }
-        if (slotted_peer) {
+        // Later uses of a slot already follow the peer's read through the reduction in between.
+        if (slotted_peer && index < 2) {
             CUDA_CHECK(cudaStreamWaitEvent(streams[j], p->graph_outbound_consumed[peer][index % 2], 0));
         }
         if (use_bf16) {
@@ -1684,14 +1748,22 @@ cudaError_t ggml_cuda_ar_graph_reduce(
                 return copied;
             }
         }
-        CUDA_CHECK(cudaEventRecord(p->graph_edge[j], streams[j]));
+        if (peer_poll) {
+            ggml_cuda_ar_ready_signal_kernel<<<1, 1, 0, streams[j]>>>(p->graph_ready[peer] + ready_slot);
+        } else {
+            CUDA_CHECK(cudaEventRecord(p->graph_edge[j], streams[j]));
+        }
     }
     constexpr int threads = 256;
     const int blocks = std::min<int64_t>((ne + threads - 1) / threads, 1024);
     for (int j = 0; j < 2; ++j) {
         ggml_cuda_set_device(p->devices[j]);
         // Any local outgoing copy precedes the in-place reduction on the same stream.
-        CUDA_CHECK(cudaStreamWaitEvent(streams[j], p->graph_edge[1 - j], 0));
+        if (peer_poll) {
+            ggml_cuda_ar_ready_wait_kernel<<<1, 1, 0, streams[j]>>>(p->graph_ready[j] + ready_slot, p->graph_ready[j] + 2*ready_stride, ggml_cuda_ar_poll_failed);
+        } else {
+            CUDA_CHECK(cudaStreamWaitEvent(streams[j], p->graph_edge[1 - j], 0));
+        }
         void * dst = tensors[j]->data;
         const void * peer = slotted_peer ? p->graph_outbound[1 - j] + (index % 2)*GGML_CUDA_AR_SLOT_BYTES :
             peer_read ? p->graph_scratch[1 - j] + GGML_CUDA_AR_GRAPH_SCRATCH_BYTES : p->graph_scratch[j] + receive_offset;
@@ -1719,9 +1791,6 @@ cudaError_t ggml_cuda_ar_graph_reduce(
             ggml_cuda_ar_add_kernel<<<blocks, threads, 0, streams[j]>>>(static_cast<nv_bfloat16 *>(dst), static_cast<const nv_bfloat16 *>(peer), ne);
         }
         CUDA_CHECK(cudaGetLastError());
-        if (slotted_peer) {
-            CUDA_CHECK(cudaEventRecord(p->graph_outbound_consumed[j][index % 2], streams[j]));
-        }
         if (!p->graph_pingpong) {
             CUDA_CHECK(cudaEventRecord(p->graph_consumed[j], streams[j]));
         }
@@ -1905,6 +1974,8 @@ bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline *) {
 }
 void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline *, const cudaStream_t[2], int, bool) {
     GGML_ABORT("event graph is unavailable");
+}
+void ggml_cuda_ar_check_poll() {
 }
 void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline *, const cudaStream_t[2]) {
     GGML_ABORT("event graph is unavailable");

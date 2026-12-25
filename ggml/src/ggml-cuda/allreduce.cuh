@@ -42,6 +42,8 @@ bool ggml_cuda_ar_can_fuse_capture_add(const ggml_cuda_ar_pipeline * pipeline);
 
 bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * pipeline);
 void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2], int from, bool boundary);
+// Abort if a device-side peer wait timed out, since its results are invalid.
+void ggml_cuda_ar_check_poll();
 void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2]);
 cudaError_t ggml_cuda_ar_graph_reduce(
     ggml_cuda_ar_pipeline * pipeline,
