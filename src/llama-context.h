@@ -588,6 +588,10 @@ private:
         llama_memory_context_ptr mctx;
         llama_ubatch             ubatch        = {};
         llm_graph_result *       res           = nullptr;
+
+        // inputs that the draft tree changes, looked up while the draft runs
+        ggml_tensor *            t_pos         = nullptr;
+        ggml_tensor *            t_causal[2]   = {};
     };
     verify_prep_state verify_prep;
 };

@@ -5815,8 +5815,9 @@ private:
                         cur = next_node;
                     }
                     common_speculative_record_tree_result(spec.get(), tree_accept_mask, tree_target_next, slot.spec_tree.n_nodes);
-                    llama_commit_verify_tree(slot.ctx_tgt, slot.id, tree_accept_mask);
+                    // the GPU waits for this one, so it comes before the cleanup of the rejected cells
                     common_speculative_process_tree(spec.get(), slot.id, accepted_rows, accepted_pos, n_accepted_nodes);
+                    llama_commit_verify_tree(slot.ctx_tgt, slot.id, tree_accept_mask);
                 } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(

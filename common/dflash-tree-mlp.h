@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+
 // Lattice-only Model 1B (12 -> 64 -> 32 -> 1, SiLU) trained via BCE on 62-prompt ft600-qat-mixed-q4q8-imatrix replay (8,247 train rounds / 57,737 edges).
 namespace dflash_tree_mlp {
 static constexpr float mu[12] = {0.6024734f, -0.8060234f, 48.76923f, -0.3689129f, 2.202733f, 3.641053f, 0.8684007f, 0.03485888f, 0.2415657f, 0.7944164f, -0.3397273f, 2.964321f};
@@ -109,28 +112,49 @@ static constexpr float b1[32] = {0.01717452f, -0.09602427f, 0.01546205f, -0.0263
 static constexpr float w2[32] = {0.01828901f, -0.1358148f, -0.06382142f, -0.2197914f, 0.1153232f, -0.2084396f, 0.2144639f, -0.1309387f, 0.1427047f, 0.03015485f, 0.02429026f, 0.06440797f, 0.2108468f, 0.1865324f, 0.1247856f, 0.2274033f, 0.07606238f, 0.1229147f, -0.1587831f, 0.07755449f, 0.06084096f, 0.213168f, -0.1064314f, 0.1334813f, 0.03743977f, 0.1518187f, 0.0954529f, -0.05423563f, -0.006805977f, 0.2064472f, -0.04788625f, -0.1950093f};
 static constexpr float b2 = 0.1410748f;
 
+// The weights by column, so that the loops below vectorize without changing the order of the sums.
+template <int n_rows, int n_cols>
+struct by_column {
+    float w[n_cols][n_rows];
+
+    explicit by_column(const float * src) {
+        for (int r = 0; r < n_rows; ++r) {
+            for (int c = 0; c < n_cols; ++c) {
+                w[c][r] = src[r * n_cols + c];
+            }
+        }
+    }
+
+    void add_mul(float * sum, const float * x) const {
+        for (int c = 0; c < n_cols; ++c) {
+            const float * col = w[c];
+            const float   xc  = x[c];
+            for (int r = 0; r < n_rows; ++r) {
+                sum[r] += col[r] * xc;
+            }
+        }
+    }
+};
+
 inline float eval(const float x_raw[12]) {
+    static const by_column<64, 12> w0c(w0);
+    static const by_column<32, 64> w1c(w1);
+
     float x[12];
     for (int i = 0; i < 12; ++i) {
         x[i] = (x_raw[i] - mu[i]) / sd[i];
     }
     float h0[64];
-    for (int r = 0; r < 64; ++r) {
-        float s = b0[r];
-        const float * row = w0 + r * 12;
-        for (int c = 0; c < 12; ++c) {
-            s += row[c] * x[c];
-        }
-        h0[r] = s / (1.0f + std::exp(-s));
+    std::copy(b0, b0 + 64, h0);
+    w0c.add_mul(h0, x);
+    for (float & h : h0) {
+        h = h / (1.0f + std::exp(-h));
     }
     float h1[32];
-    for (int r = 0; r < 32; ++r) {
-        float s = b1[r];
-        const float * row = w1 + r * 64;
-        for (int c = 0; c < 64; ++c) {
-            s += row[c] * h0[c];
-        }
-        h1[r] = s / (1.0f + std::exp(-s));
+    std::copy(b1, b1 + 32, h1);
+    w1c.add_mul(h1, h0);
+    for (float & h : h1) {
+        h = h / (1.0f + std::exp(-h));
     }
     float out = b2;
     for (int c = 0; c < 32; ++c) {

@@ -6029,6 +6029,9 @@ bool llama_context::decode_prepare(const llama_batch_ext & batch_inp) {
     verify_prep.mctx          = std::move(mctx);
     verify_prep.ubatch        = ubatch;
     verify_prep.res           = res;
+    verify_prep.t_pos         = ggml_graph_get_tensor(res->get_gf(), "inp_pos");
+    verify_prep.t_causal[0]   = ggml_graph_get_tensor(res->get_gf(), "muse_causal_positions");
+    verify_prep.t_causal[1]   = ggml_graph_get_tensor(res->get_gf(), "muse_causal_positions_swa");
     return true;
 }
 
@@ -6052,22 +6055,16 @@ int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens,
     if (pos && parents) {
         GGML_ASSERT(n_tokens <= 32);
         std::memcpy(prep.ubatch.pos, pos, (size_t) n_tokens * sizeof(llama_pos));
+        // each node sees itself and its ancestors, parents come before their children
         uint32_t mask[32] = {};
-        const llama_seq_id seq_id = prep.ubatch.seq_id[0][0];
-        auto * mem = get_memory();
-        if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
-            if (iswa->get_base()) {
-                iswa->get_base()->update_verify_tree(seq_id, pos, parents, n_tokens, mask);
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            mask[i] = 1u << i;
+            if (parents[i] >= 0 && parents[i] < i) {
+                mask[i] |= mask[parents[i]];
             }
-            if (iswa->get_swa()) {
-                iswa->get_swa()->update_verify_tree(seq_id, pos, parents, n_tokens, mask);
-            }
-        } else if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
-            kv->update_verify_tree(seq_id, pos, parents, n_tokens, mask);
         }
 
-        ggml_cgraph * gf = prep.res->get_gf();
-        if (ggml_tensor * t_pos = ggml_graph_get_tensor(gf, "inp_pos")) {
+        if (ggml_tensor * t_pos = prep.t_pos) {
             const size_t nbytes = (size_t) n_tokens * sizeof(int32_t);
             ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(active_sched(), t_pos);
             if (bk) {
@@ -6081,8 +6078,8 @@ int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens,
             tail[i]            = pos[i];
             tail[n_tokens + i] = (int32_t) mask[i];
         }
-        for (const char * name : { "muse_causal_positions", "muse_causal_positions_swa" }) {
-            if (ggml_tensor * t_cp = ggml_graph_get_tensor(gf, name)) {
+        for (ggml_tensor * t_cp : prep.t_causal) {
+            if (t_cp) {
                 const int64_t nk = t_cp->ne[0] - 2 * n_tokens;
                 if (nk >= 0) {
                     const size_t off    = (size_t) nk * sizeof(int32_t);
@@ -6113,6 +6110,22 @@ int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens,
     }
 
     const ggml_status status = graph_compute(prep.res->get_gf(), prep.ubatch.n_tokens > 1);
+
+    // the graph has all its inputs, so the cells can follow after the launch
+    if (pos && parents) {
+        const llama_seq_id seq_id = prep.ubatch.seq_id[0][0];
+        auto * mem = get_memory();
+        if (auto * iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+            if (iswa->get_base()) {
+                iswa->get_base()->update_verify_tree(seq_id, pos, parents, n_tokens);
+            }
+            if (iswa->get_swa()) {
+                iswa->get_swa()->update_verify_tree(seq_id, pos, parents, n_tokens);
+            }
+        } else if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
+            kv->update_verify_tree(seq_id, pos, parents, n_tokens);
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         for (uint32_t i = 0; i < prep.ubatch.n_tokens; ++i) {
             memory->seq_rm(prep.ubatch.seq_id[i][0], prep.ubatch.pos[i], -1);

@@ -455,7 +455,7 @@ void llama_kv_cache::set_verify_tree(const int32_t * parents, int32_t n_nodes) {
     }
 }
 
-void llama_kv_cache::update_verify_tree(llama_seq_id seq_id, const llama_pos * pos, const int32_t * parents, int32_t n_nodes, uint32_t * out_mask) {
+void llama_kv_cache::update_verify_tree(llama_seq_id seq_id, const llama_pos * pos, const int32_t * parents, int32_t n_nodes) {
     GGML_ASSERT(n_nodes > 0 && n_nodes <= 32);
     tree_n = n_nodes;
     for (int32_t i = 0; i < n_nodes; ++i) {
@@ -466,9 +466,6 @@ void llama_kv_cache::update_verify_tree(llama_seq_id seq_id, const llama_pos * p
             p = parents[p];
         }
         tree_mask[i] = m;
-        if (out_mask) {
-            out_mask[i] = m;
-        }
     }
     if (tree_cells_valid && seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()) {
         auto & cells = v_cells[seq_to_stream[seq_id]];

@@ -2309,7 +2309,9 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             node_reach[idx]         = pick.raw_reach;
             node_conf[idx]          = pick.score;
 
-            expand_node(idx);
+            if (draft_tree.n_nodes < 16) {
+                expand_node(idx);
+            }
         }
 
         // Reorder nodes 1..n_nodes-1 by depth (BFS order) so sequence positions are non-decreasing
