@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <numeric>
 #include <random>
 #include <cinttypes>
 
@@ -1838,11 +1839,32 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 if (sample) {
-                    // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
                     sorted_idx.resize(top_k);
                     for (int32_t k = 0; k < top_k; ++k) {
                         sorted_idx[k] = k;
                     }
+                    if (dp.top_p < 1.0f) {
+                        // the target never keeps a token outside its top-p, so to draft one only costs acceptance
+                        // top-p comes before the temperature, as in the default sampler chain
+                        // the stop rule above uses the uncut probabilities, they predict the acceptance better
+                        std::sort(sorted_idx.begin(), sorted_idx.end(), [scores](int32_t a, int32_t b) { return scores[a] > scores[b]; });
+                        float rest = 0.0f;
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            rest += std::exp(scores[k] - scores[predecessor]);
+                        }
+                        const float cut = (1.0f - dp.top_p) * rest;
+                        for (const int32_t k : sorted_idx) {
+                            if (k != predecessor && rest <= cut) {
+                                probs[k] = 0.0f;
+                            }
+                            rest -= std::exp(scores[k] - scores[predecessor]);
+                        }
+                        const float sum = std::accumulate(probs.begin(), probs.end(), 0.0f);
+                        for (float & p : probs) {
+                            p /= sum;
+                        }
+                    }
+                    // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
                     std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
 
                     // a round-off overshoot keeps the argmax, which has q > 0

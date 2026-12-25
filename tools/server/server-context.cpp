@@ -4206,6 +4206,9 @@ private:
 
                         const bool spec_reject = slot.use_spec_rejection();
 
+                        const auto & sampling = slot.task->params.sampling;
+                        const bool use_top_p = sampling.mirostat == 0 && std::count(sampling.samplers.begin(), sampling.samplers.end(), COMMON_SAMPLER_TYPE_TOP_P) > 0;
+
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
                             /* .n_max    = */ n_draft_max,
@@ -4214,8 +4217,9 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .temp     = */ sampling.temp,
+                            /* .seed     = */ sampling.seed,
+                            /* .top_p    = */ use_top_p ? sampling.top_p : 1.0f,
                         };
 
                         drafting.push_back(&slot);
