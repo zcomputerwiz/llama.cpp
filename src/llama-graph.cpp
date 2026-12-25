@@ -5021,6 +5021,7 @@ void llm_graph_context::build_sampling() const {
 
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    ggml_build_forward_expand(gf, logits_t);
 
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {
@@ -5036,7 +5037,12 @@ void llm_graph_context::build_sampling() const {
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
 
+        const int first_node = ggml_graph_n_nodes(gf);
+        int       n_steps    = 0;
+        bool      same_steps = true;
+
         for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
+            const int chain_node = ggml_graph_n_nodes(gf);
             const bool     active = i < rows.size();
             const uint32_t row    = active ? rows[i] : 0;
             const int      i_out  = active ? 1       : 0;
@@ -5089,6 +5095,19 @@ void llm_graph_context::build_sampling() const {
                 }
                 outs[1] = data.candidates;
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+            }
+
+            const int n = ggml_graph_n_nodes(gf) - chain_node;
+            same_steps  = same_steps && (i == 0 || n == n_steps);
+            n_steps     = n;
+        }
+
+        // put the same step of all chains side by side, so a backend can run them at the same time
+        if (same_steps) {
+            ggml_tensor ** nodes = ggml_graph_nodes(gf) + first_node;
+            const std::vector<ggml_tensor *> chains(nodes, nodes + ggml_graph_n_nodes(gf) - first_node);
+            for (size_t j = 0; j < chains.size(); ++j) {
+                nodes[j % n_steps * cparams.n_outputs_max_per_seq + j / n_steps] = chains[j];
             }
         }
     }
