@@ -2112,7 +2112,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             res           = hit->res.get();
             n_reused++;
         } else {
-            size_t max_cache_slots = gf_cache_muse ? 2 : gf_cache_meta_mtp ? 12 : 6;
+            // DFlash injects any number of accepted rows, and each count is a graph of its own
+            size_t max_cache_slots = gf_cache_muse ? 2 : gf_cache_meta_mtp ? 12 : model.arch == LLM_ARCH_DFLASH ? 20 : 6;
             if (gf_cache_meta_mtp && !gf_cache.empty() && gf_cache.size() < max_cache_slots) {
                 static const size_t budget = []() -> size_t {
                     const char * mib = std::getenv("LLAMA_META_MTP_CACHE_MIB");
