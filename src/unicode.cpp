@@ -1375,6 +1375,132 @@ static std::vector<size_t> unicode_regex_split_custom_raon(const std::string & t
     return bpe_offsets;
 }
 
+// GPT4O system regex: "[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+// std::regex runs out of stack on long letter runs with this pattern
+static std::vector<size_t> unicode_regex_split_custom_gpt4o(const std::string & text, const std::vector<size_t> & offsets) {
+    std::vector<size_t> bpe_offsets; // store the offset of each word
+    bpe_offsets.reserve(offsets.size()); // Reserve memory for the approximate size
+
+    const auto cpts = unicode_cpts_from_utf8(text);
+
+    size_t start = 0;
+    for (auto offset : offsets) {
+        const size_t end = start + offset;
+        assert(end <= cpts.size());
+
+        auto is_newline = [&] (const size_t pos) { return pos < end && (cpts[pos] == '\r' || cpts[pos] == '\n'); };
+        auto is_space   = [&] (const size_t pos) {
+            return pos < end && (cpts[pos] < 128 ? cpts[pos] == ' ' || (cpts[pos] >= '\t' && cpts[pos] <= '\r') : unicode_cpt_flags_from_cpt(cpts[pos]).is_whitespace);
+        };
+        auto is_letter  = [&] (const size_t pos) { return pos < end && unicode_cpt_flags_from_cpt(cpts[pos]).is_letter; };
+        auto is_number  = [&] (const size_t pos) { return pos < end && unicode_cpt_flags_from_cpt(cpts[pos]).is_number; };
+        auto is_other   = [&] (const size_t pos) { return pos < end && !is_space(pos) && !is_letter(pos) && !is_number(pos); };
+        // letters and marks, only ASCII letters are told apart by case
+        auto is_word    = [&] (const size_t pos) { return is_letter(pos) || (pos < end && !is_space(pos) && unicode_cpt_flags_from_cpt(cpts[pos]).is_accent_mark); };
+        auto is_upper   = [&] (const size_t pos) { return is_word(pos) && !(cpts[pos] >= 'a' && cpts[pos] <= 'z'); };
+        auto is_lower   = [&] (const size_t pos) { return is_word(pos) && !(cpts[pos] >= 'A' && cpts[pos] <= 'Z'); };
+
+        // upper* lower+ if need_lower, else upper+, returns pos if there is no match
+        auto match_word = [&] (const size_t pos, const bool need_lower) -> size_t {
+            size_t cur = pos;
+            while (is_upper(cur)) {
+                cur++;
+            }
+            if (!need_lower) {
+                return cur;
+            }
+            if (!is_lower(cur)) {
+                // give back characters up to the last one that also counts as lower
+                while (cur > pos && !is_lower(cur - 1)) {
+                    cur--;
+                }
+                return cur;
+            }
+            while (is_lower(cur)) {
+                cur++;
+            }
+            return cur;
+        };
+
+        // (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?
+        auto skip_contraction = [&] (const size_t pos) -> size_t {
+            if (pos + 1 < end && cpts[pos] == '\'') {
+                const auto lower = [&] (const size_t i) -> uint32_t { return i < end && cpts[i] < 128 ? cpts[i] | 0x20 : 0; };
+                const uint32_t c1 = lower(pos + 1);
+                const uint32_t c2 = lower(pos + 2);
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                    return pos + 2;
+                }
+                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                    return pos + 3;
+                }
+            }
+            return pos;
+        };
+
+        size_t pos = start;
+        while (pos < end) {
+            size_t next = pos;
+
+            // words, with an optional leading character
+            const bool has_prefix = !is_newline(pos) && !is_letter(pos) && !is_number(pos);
+            for (const bool need_lower : { true, false }) {
+                for (size_t skip = has_prefix ? 1 : 0; next == pos; skip--) {
+                    const size_t word_end = match_word(pos + skip, need_lower);
+                    if (word_end > pos + skip) {
+                        next = skip_contraction(word_end);
+                    }
+                    if (skip == 0) {
+                        break;
+                    }
+                }
+            }
+
+            // \p{N}{1,3}
+            while (next < pos + 3 && next < end && is_number(pos) && is_number(next)) {
+                next++;
+            }
+
+            // <space>?[^\s\p{L}\p{N}]+[\r\n/]*
+            if (next == pos) {
+                size_t cur = pos + (cpts[pos] == ' ' ? 1 : 0);
+                if (is_other(cur)) {
+                    while (is_other(cur)) {
+                        cur++;
+                    }
+                    while (is_newline(cur) || (cur < end && cpts[cur] == '/')) {
+                        cur++;
+                    }
+                    next = cur;
+                }
+            }
+
+            // \s*[\r\n]+|\s+(?!\S)|\s+
+            if (next == pos) {
+                size_t cur = pos;
+                size_t last_newline_end = 0;
+                while (is_space(cur)) {
+                    cur++;
+                    if (is_newline(cur - 1)) {
+                        last_newline_end = cur;
+                    }
+                }
+                next = last_newline_end > 0 ? last_newline_end : cur < end && cur > pos + 1 ? cur - 1 : cur;
+            }
+
+            // no matches
+            if (next == pos) {
+                next++;
+            }
+            bpe_offsets.push_back(next - pos);
+            pos = next;
+        }
+        start = end;
+    }
+
+    return bpe_offsets;
+}
+
 static std::vector<size_t> unicode_regex_split_custom(const std::string & text, const std::string & regex_expr, const std::vector<size_t> & offsets) {
     std::vector<size_t> bpe_offsets;
 
@@ -1395,6 +1521,9 @@ static std::vector<size_t> unicode_regex_split_custom(const std::string & text, 
         // K2-Horizon: llama3 splitter with marks + ZWNJ/ZWJ inside letter runs
         // (the generic std::regex fallback cannot parse \p{..} on MSVC)
         bpe_offsets = unicode_regex_split_custom_k2_horizon(text, offsets);
+    } else if (
+            regex_expr == "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+") {
+        bpe_offsets = unicode_regex_split_custom_gpt4o(text, offsets);
     } else if (regex_expr == "\\p{Han}+") {
         // K2's first pattern - handle all K2 patterns together
         bpe_offsets = unicode_regex_split_custom_kimi_k2(text, offsets);

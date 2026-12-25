@@ -100,6 +100,22 @@ int main() {
         success = false;
     }
 
+    // the custom GPT4O splitter must match std::regex and handle letter runs that are too long for it
+    const std::string regex_gpt4o =
+        "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    const std::string text_gpt4o =
+        "getUserByID HTTPServer's I'LL we'Re x''s \xc3\x89" "COLE\xc3\xa9" "A stra\xc3\x9f" "eABC \xe4\xb8\xad\xe6\x96\x87 e\xcc\x81 \xcc\x81\xcc\x81" "B 12345 3.14 "
+        "foo(bar)://\r\n/  \n\n   if (a != b) {\t\t\xc2\xa0\xe3\x80\x80}\xf0\x9f\x98\x80  ";
+    if (unicode_regex_split(text_gpt4o, { regex_gpt4o }, false) != unicode_regex_split(text_gpt4o, { "(?:" + regex_gpt4o + ")" }, false)) {
+        fprintf(stderr, "custom GPT4O split differs from std::regex\n");
+        success = false;
+    }
+    const std::vector<std::string> expected_long = { std::string(100000, 'a'), " b" };
+    if (unicode_regex_split(expected_long[0] + expected_long[1], { regex_gpt4o }, false) != expected_long) {
+        fprintf(stderr, "unexpected GPT4O split of a long letter run\n");
+        success = false;
+    }
+
     const std::vector<std::string> regex_exprs_bytes    = { "\\p{L}+", "\\p{N}+", "\\s+" };
     const std::string              byte_encode_text     = "\xc4\x80\xc4\xb1\xe0\xa4\x95\xf0\x9f\x98\x80";
     const auto                     actual_byte_encode   = unicode_regex_split(byte_encode_text, regex_exprs_bytes, true);
