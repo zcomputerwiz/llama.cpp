@@ -19,6 +19,9 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A {vec4 data_a[];};
 layout (binding = 1) writeonly buffer D {block_q8_x8 data_b[];};
+#if defined(MUL) || defined(SWIGLU)
+layout (binding = 2) readonly buffer A2 {vec4 data_a2[];};
+#endif
 
 // The low 7 bits (part 0) and the other bits (part 1) of a sum are separate signed bytes. This puts byte i in its place in a word.
 uint sum_byte(const int sum, const uint part, const uint i) {
@@ -32,7 +35,15 @@ void main() {
     const uint ib = col / 8 * p.num_blocks + block;
     const uint c = col % 8;
 
-    const vec4 v = data_a[(col * p.num_blocks + block) * 64 + tid];
+    const uint idx = (col * p.num_blocks + block) * 64 + tid;
+#if defined(MUL)
+    const vec4 v = data_a[idx] * data_a2[idx];
+#elif defined(SWIGLU)
+    const vec4 gate = data_a[idx];
+    const vec4 v = gate / (1.0 + exp(-gate)) * data_a2[idx];
+#else
+    const vec4 v = data_a[idx];
+#endif
     const vec4 a = abs(v);
     const float d = subgroupMax(max(max(a.x, a.y), max(a.z, a.w))) / 127.0;
     const ivec4 q = ivec4(round(v * (d != 0.0 ? 1.0 / d : 0.0)));

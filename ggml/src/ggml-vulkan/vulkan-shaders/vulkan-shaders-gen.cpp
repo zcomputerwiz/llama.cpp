@@ -802,6 +802,8 @@ void process_shaders() {
     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
 
     string_to_spv("quantize_q8_x8", "quantize_q8_x8.comp", {});
+    string_to_spv("quantize_q8_x8_mul", "quantize_q8_x8.comp", {{"MUL", "1"}});
+    string_to_spv("quantize_q8_x8_swiglu", "quantize_q8_x8.comp", {{"SWIGLU", "1"}});
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
 

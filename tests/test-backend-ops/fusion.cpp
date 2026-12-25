@@ -752,6 +752,52 @@ struct test_add_rms_norm_mul : public test_case {
     }
 };
 
+// GGML_OP_MUL or GGML_OP_GLU + GGML_OP_MUL_MAT + GGML_OP_RMS_NORM (the conversion of the activations computes the first operation)
+struct test_activations_mul_mat : public test_case {
+    const ggml_op op;
+    const ggml_type type;
+    const int64_t cols;
+    const bool reuse; // the activations have a second user, so they must be stored
+
+    ggml_tensor * prod = nullptr;
+    ggml_tensor * out  = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ACTIVATIONS_MUL_MAT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { prod, out }; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    std::string vars() override { return VARS_TO_STR4(op, type, cols, reuse); }
+
+    test_activations_mul_mat(ggml_op op, ggml_type type, int64_t cols, bool reuse = false) : op(op), type(type), cols(cols), reuse(reuse) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, cols);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, cols);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, 1024, 1024);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_set_name(w, "w");
+
+        ggml_tensor * act = op == GGML_OP_MUL ? ggml_mul(ctx, a, b) : ggml_swiglu_split(ctx, a, b);
+        ggml_set_name(act, "act");
+        prod = ggml_mul_mat(ctx, w, act);
+        ggml_set_name(prod, "prod");
+        out = ggml_add(ctx, ggml_rms_norm(ctx, prod, 1e-6f), prod); // the norm alone hides a wrong scale
+        if (reuse) {
+            out = ggml_add(ctx, out, act);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_UNARY(RELU) + GGML_OP_SQR (fused operation)
 struct test_relu_sqr : public test_case {
     const ggml_type type;
@@ -4565,6 +4611,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
     test_cases.emplace_back(new test_add_rms_norm_mul({ 6656, 1, 1, 1 }, 1e-6f, true));
+    for (ggml_op op : { GGML_OP_MUL, GGML_OP_GLU }) {
+        for (ggml_type type : { GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ3_XXS }) {
+            for (int64_t cols : { 1, 5, 8, 16, 40 }) {
+                test_cases.emplace_back(new test_activations_mul_mat(op, type, cols));
+            }
+        }
+        test_cases.emplace_back(new test_activations_mul_mat(op, GGML_TYPE_Q2_K, 8, true));
+    }
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 1.0f }) {
         for (uint32_t n : { 64, 1025 }) {

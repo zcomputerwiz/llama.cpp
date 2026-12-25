@@ -989,6 +989,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_quantize_q8_1_x4;
     vk_pipeline pipeline_quantize_q8_1_bf16_x4; // bf16 activations input
     vk_pipeline pipeline_quantize_q8_x8; // for pipeline_mul_mat_vec_row and pipeline_mul_mat_vec_cols
+    vk_pipeline pipeline_quantize_q8_x8_mul, pipeline_quantize_q8_x8_swiglu; // with the operation that computes the activations
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
@@ -1070,7 +1071,7 @@ struct vk_device_struct {
     // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
     vk_pipeline pipeline_rms_norm_mul_add_norm_mul_f32; // RDNA2 only
-    vk_pipeline pipeline_prefetch; // RDNA2 only
+    vk_pipeline pipeline_prefetch; // discrete RDNA2 only
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
@@ -1640,6 +1641,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+    vk_pipeline fused_quantize; // the pipeline that also computes the activations of the fused MUL_MAT
     vk_moe_fusion fused_moe {VK_MOE_NONE};
 
     // for GGML_VK_PERF_LOGGER

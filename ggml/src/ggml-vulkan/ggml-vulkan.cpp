@@ -4547,6 +4547,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef CREATE_MAT_VEC_COLS
 
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_x8, "quantize_q8_x8", quantize_q8_x8_len, quantize_q8_x8_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {256, 1, 1}, {}, 1, true, true, 64);
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_x8_mul, "quantize_q8_x8_mul", quantize_q8_x8_mul_len, quantize_q8_x8_mul_data, "main", 3, sizeof(vk_quantize_q8_1_push_constants), {256, 1, 1}, {}, 1, true, true, 64);
+        ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_x8_swiglu, "quantize_q8_x8_swiglu", quantize_q8_x8_swiglu_len, quantize_q8_x8_swiglu_data, "main", 3, sizeof(vk_quantize_q8_1_push_constants), {256, 1, 1}, {}, 1, true, true, 64);
     }
 
     if (device->subgroup_clustered && device->subgroup_require_full_support) {
@@ -4646,7 +4648,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                         device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 ? 1024 : 512;
     if (rms_max_block_size == 1024) {
         ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_norm_mul_f32, "rms_norm_mul_add_norm_mul_f32", RMS_SHADER(rms_norm_mul_add_norm_mul_f32), "main", 7, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, 1024}, 1, true, rms_subgroups);
-        ggml_vk_create_pipeline(device, device->pipeline_prefetch, "prefetch", prefetch_len, prefetch_data, "main", 1, sizeof(uint32_t), {1, 1, 1}, {}, 1);
+        // the caches of integrated GPUs are too small for this
+        if (!device->uma) {
+            ggml_vk_create_pipeline(device, device->pipeline_prefetch, "prefetch", prefetch_len, prefetch_data, "main", 1, sizeof(uint32_t), {1, 1, 1}, {}, 1);
+        }
     }
     for (uint32_t i = 0; i < 3; ++i) {
         const uint32_t block_size = i == 2 ? rms_max_block_size : 128u << i;
@@ -9337,12 +9342,14 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             ggml_pipeline_request_descriptor_sets(ctx, to_fp16_vk_1, 1);
         }
         if (quantize_y) {
-            ggml_pipeline_request_descriptor_sets(ctx, quantize_y, 1);
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->fused_quantize ? ctx->fused_quantize : quantize_y, 1);
         }
     }
 
+    const int num_fused_adds = ctx->epilogue || ctx->fused_quantize ? 0 : ctx->num_additional_fused_ops;
+
     // With a generated epilogue, the shader writes through the epilogue's bindings instead of this one.
-    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + (ctx->epilogue ? 0 : ctx->num_additional_fused_ops)]);
+    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + num_fused_adds]);
     vk_subbuffer d_Qx = ggml_vk_tensor_subbuffer(ctx, src0);
     vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1);
     vk_subbuffer d_X, d_Y;
@@ -9390,7 +9397,12 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             }
             if (row_shader) {
                 const vk_quantize_q8_1_push_constants pc = { (uint32_t)y_ne, (uint32_t)ne10 / 256 };
-                ggml_vk_dispatch_pipeline(ctx, subctx, quantize_y, { d_Qy, d_Y }, pc, { (uint32_t)ne10, (uint32_t)ne11, 1 });
+                if (ctx->fused_quantize) {
+                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->fused_quantize,
+                                              { ggml_vk_tensor_subbuffer(ctx, src1->src[0]), d_Y, ggml_vk_tensor_subbuffer(ctx, src1->src[1]) }, pc, { (uint32_t)ne10, (uint32_t)ne11, 1 });
+                } else {
+                    ggml_vk_dispatch_pipeline(ctx, subctx, quantize_y, { d_Qy, d_Y }, pc, { (uint32_t)ne10, (uint32_t)ne11, 1 });
+                }
                 ggml_vk_sync_buffers(ctx, subctx);
             } else {
                 ggml_vk_quantize_q8_1(ctx, subctx, d_Qy, d_Y, y_ne, src1->type);
@@ -9436,7 +9448,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         if (vk_pipeline recompiled = ggml_vk_codegen_recompiled_pipeline(ctx->device, dmmv)) {
             dmmv = recompiled;
         }
-        if (ctx->num_additional_fused_ops > 0) {
+        if (num_fused_adds > 0) {
             const ggml_tensor * add = cgraph->nodes[node_idx + 1];
             const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
 
@@ -9444,7 +9456,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             fusion_flags |= MAT_VEC_FUSION_FLAGS_BIAS0;
         }
 
-        if (ctx->num_additional_fused_ops == 2) {
+        if (num_fused_adds == 2) {
             const ggml_tensor * add = cgraph->nodes[node_idx + 2];
             const ggml_tensor * bias = add->src[0] == cgraph->nodes[node_idx + 1] ? add->src[1] : add->src[0];
 
@@ -16900,7 +16912,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             }
         }
         // Add all fused nodes to the unsynchronized lists.
-        const bool expensive = ggml_vk_get_node_flops(node) > 0;
+        const bool expensive = ggml_vk_get_node_flops(node) > 0 || ctx->fused_quantize;
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
@@ -16980,7 +16992,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL:
-        if (ctx->num_additional_fused_ops && !ctx->epilogue) {
+        if (ctx->fused_quantize) {
+            ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx + 1);
+        } else if (ctx->num_additional_fused_ops && !ctx->epilogue) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_mul(ctx, compute_ctx, src0, src1, node);
@@ -17157,7 +17171,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         case GGML_GLU_OP_GEGLU_ERF:
         case GGML_GLU_OP_GEGLU_QUICK:
         case GGML_GLU_OP_SWIGLU_CLAMP:
-            ggml_vk_glu(ctx, compute_ctx, src0, src1, node);
+            if (ctx->fused_quantize) {
+                ggml_vk_mul_mat(ctx, compute_ctx, cgraph, node_idx + 1);
+            } else {
+                ggml_vk_glu(ctx, compute_ctx, src0, src1, node);
+            }
             break;
         default:
             return false;
@@ -18817,6 +18835,32 @@ bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct 
     return true;
 }
 
+// The row shaders read converted activations, so the conversion can compute a MUL or SWIGLU of two tensors itself. Without a norm after
+// the product, an epilogue of the product can be better. Returns the pipeline for the conversion, or null.
+static vk_pipeline ggml_vk_fused_quantize_pipeline(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * node = cgraph->nodes[node_idx];
+    const bool swiglu = node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU;
+    if ((node->op != GGML_OP_MUL && !swiglu) || node_idx + 2 >= cgraph->n_nodes || cgraph->nodes[node_idx + 2]->op != GGML_OP_RMS_NORM ||
+        !ggml_can_fuse_subgraph(cgraph, node_idx, { node->op, GGML_OP_MUL_MAT }, { node_idx + 1 })) {
+        return nullptr;
+    }
+    const ggml_tensor * mul_mat = cgraph->nodes[node_idx + 1];
+    for (const ggml_tensor * src : { node->src[0], node->src[1] }) {
+        if (!src || src->type != GGML_TYPE_F32 || !ggml_are_same_shape(src, node) || !ggml_is_contiguous(src) || get_misalign_bytes(ctx, src) != 0) {
+            return nullptr;
+        }
+    }
+    if (mul_mat->src[1] != node || ggml_vk_mul_mat_path(ctx, mul_mat) != VK_MUL_MAT_VEC) {
+        return nullptr;
+    }
+    vk_pipeline quantize_y;
+    ggml_vk_mat_vec_pipeline(ctx, mul_mat, false, quantize_y);
+    if (!quantize_y || quantize_y != ctx->device->pipeline_quantize_q8_x8) {
+        return nullptr;
+    }
+    return swiglu ? ctx->device->pipeline_quantize_q8_x8_swiglu : ctx->device->pipeline_quantize_q8_x8_mul;
+}
+
 // Post-norm, residual add and the next pre-norm (see rms_norm_mul_add_norm_mul_pattern).
 static bool ggml_vk_can_fuse_rms_norm_next_norm(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     if (!ctx->device->pipeline_rms_norm_mul_add_norm_mul_f32 ||
@@ -19468,6 +19512,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+        ctx->fused_quantize = nullptr;
         ctx->fused_moe = VK_MOE_NONE;
         const char *fusion_string {};
         ctx->epilogue = nullptr;
@@ -19495,6 +19540,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_NORM_MUL;
                 fusion_string = "RMS_NORM_MUL_ADD_NORM_MUL";
                 std::fill_n(op_srcs_fused_elementwise, 5, true);
+            } else if ((ctx->fused_quantize = ggml_vk_fused_quantize_pipeline(ctx, cgraph, i))) {
+                ctx->num_additional_fused_ops = 1;
+                fusion_string = cgraph->nodes[i]->op == GGML_OP_MUL ? "MUL_MUL_MAT" : "GLU_MUL_MAT";
+                const uint64_t mul_mat_flops = ggml_vk_get_node_flops(cgraph->nodes[i + 1]);
+                total_flops += mul_mat_flops;
+                batch_flops += mul_mat_flops;
             } else if (num_adds) {
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
@@ -19691,7 +19742,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         // Check whether fusion would overwrite src operands while they're still in use.
         // If so, disable fusion.
         // A generated epilogue checked its overlaps when it was found.
-        if (ctx->num_additional_fused_ops && !ctx->epilogue) {
+        // With fused_quantize, a barrier separates the reads of the first node from the writes of the product.
+        if (ctx->num_additional_fused_ops && !ctx->epilogue && !ctx->fused_quantize) {
             // There are up to two output nodes - topk_moe has two.
             uint32_t bits = ctx->fused_ops_write_mask & ~(1 << ctx->num_additional_fused_ops);
             ggml_tensor *output_nodes[2] {};
