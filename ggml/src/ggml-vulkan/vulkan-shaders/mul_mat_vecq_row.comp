@@ -63,8 +63,8 @@ void add_mins(const uvec4 mins) {
     }
 }
 
-void add_scaled(const uint scale, const bool first) {
-    FOR_COLS s[c] = first ? float(t[c]) * float(scale) : fma(float(t[c]), float(scale), s[c]);
+void add_scaled(const float scale, const bool first) {
+    FOR_COLS s[c] = first ? float(t[c]) * scale : fma(float(t[c]), scale, s[c]);
 }
 
 #include "mul_mat_vecq_tables.glsl"
@@ -99,6 +99,30 @@ void block() {
     FOR_COLS {
         m[c] = dot4(mins[1], y[c].w, dotPacked4x8EXT(int32_t(mins[0]), y[c].z));
         m[c] = dot4(mins[1], y[c].y, dot4(mins[0], y[c].x, m[c] << 7));
+    }
+#elif defined(DATA_A_Q8_0)
+    const float d = 1;
+    FOR(j, 8) {
+        FOR(f, 2) {
+            uint q[4];
+            FOR(k, 4) {
+                const uint o = 34 * j + 16 * f + 4 * k + 2; // in bytes
+                q[k] = o % 4 == 0 ? w[o / 4] : (w[o / 4] >> 16) | (w[o / 4 + 1] << 16);
+            }
+            dot16(q, 2 * j + f, f == 0);
+        }
+        add_scaled(unpackHalf2x16(w[34 * j / 4] >> (16 * (j % 2))).x, j == 0);
+    }
+#elif defined(DATA_A_Q2_0)
+    const float d = 1;
+    FOR(i, 16) {
+        uint q[4];
+        FOR(j, 4) {
+            const uint o = 18 * (i / 4) + 4 * (i % 4) + j + 2; // in bytes
+            q[j] = bytes[bits(w[o / 4], 8 * (o % 4), 8)];
+        }
+        dot16(q, i, i % 4 == 0);
+        if (i % 4 == 3) add_scaled(unpackHalf2x16(w[9 * (i / 4) / 2] >> (16 * (i / 4 % 2))).x, i == 3);
     }
 #elif defined(DATA_A_Q3_K)
     const float d = unpackHalf2x16(w[27] >> (16 * odd)).x;
@@ -251,7 +275,7 @@ void block() {
 }
 
 void main() {
-#ifdef NEEDS_INIT_IQ_SHMEM
+#if defined(NEEDS_INIT_IQ_SHMEM) || defined(DATA_A_Q2_0)
     init_tables();
 #endif
 
@@ -262,7 +286,7 @@ void main() {
 
     // The broadcast tells the compiler that all invocations use the same blocks.
     const uint part = subgroupBroadcastFirst(gl_SubgroupID);
-    const uint num_blocks = p.ncols / QUANT_K;
+    const uint num_blocks = p.ncols / 256;
 
     uint ia = (min(row, p.stride_d - 1) * num_blocks + part) * (BLOCK_BYTES / 2); // in 16-bit units
 

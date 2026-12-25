@@ -97,14 +97,14 @@ bool has_mmvq_shader(const std::string& type_name) {
 
 // types and column counts of mul_mat_vecq_row.comp
 bool has_mat_vec_row_shader(const std::string& type_name) {
-    return type_name == "q2_k" || type_name == "q3_k" || type_name == "q4_k" || type_name == "iq1_s" || type_name == "iq1_m" ||
+    return type_name == "q2_k" || type_name == "q3_k" || type_name == "q4_k" || type_name == "q2_0" || type_name == "q8_0" || type_name == "iq1_s" || type_name == "iq1_m" ||
            type_name == "iq2_xxs" || type_name == "iq2_xs" || type_name == "iq2_s" || type_name == "iq3_xxs" || type_name == "iq3_s";
 }
 const std::vector<std::string> mat_vec_row_cols = {"4", "6", "8"};
 
 // types of mul_mat_vecq_cols.comp
 bool has_mat_vec_cols_shader(const std::string& type_name) {
-    return has_mat_vec_row_shader(type_name) || type_name == "iq4_xs" || type_name == "q2_0";
+    return (has_mat_vec_row_shader(type_name) && type_name != "q8_0") || type_name == "iq4_xs";
 }
 
 bool is_lut_quant(const std::string& type_name) {

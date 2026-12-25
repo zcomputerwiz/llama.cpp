@@ -24,6 +24,8 @@ layout (binding = 0) readonly buffer A_WORDS {uint data_a_words[];};
 #define BLOCK_BYTES 136
 #elif defined(DATA_A_Q2_0)
 #define BLOCK_BYTES 72 // 4 blocks of 64 weights
+#elif defined(DATA_A_Q8_0)
+#define BLOCK_BYTES 272 // 8 blocks of 32 weights
 #else
 #error unimplemented
 #endif
@@ -60,7 +62,7 @@ int32_t dot4(const uint q, const int32_t y, const int32_t sum) {
 
 // Loads that start after the first products of the previous step overlap the other products.
 // The types with small tables have more subgroups in flight, for them this is slower.
-#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS)
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_Q2_0)
 const bool LOAD_AHEAD = false;
 #else
 const bool LOAD_AHEAD = true;

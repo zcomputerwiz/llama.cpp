@@ -4510,6 +4510,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             {GGML_TYPE_Q2_K,    arr_dmmv_q2_k_q8_x8},
             {GGML_TYPE_Q3_K,    arr_dmmv_q3_k_q8_x8},
             {GGML_TYPE_Q4_K,    arr_dmmv_q4_k_q8_x8},
+            {GGML_TYPE_Q2_0,    arr_dmmv_q2_0_q8_x8},
+            {GGML_TYPE_Q8_0,    arr_dmmv_q8_0_q8_x8},
             {GGML_TYPE_IQ1_S,   arr_dmmv_iq1_s_q8_x8},
             {GGML_TYPE_IQ1_M,   arr_dmmv_iq1_m_q8_x8},
             {GGML_TYPE_IQ2_XXS, arr_dmmv_iq2_xxs_q8_x8},
