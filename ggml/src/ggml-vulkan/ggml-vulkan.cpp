@@ -4646,6 +4646,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                         device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 ? 1024 : 512;
     if (rms_max_block_size == 1024) {
         ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_norm_mul_f32, "rms_norm_mul_add_norm_mul_f32", RMS_SHADER(rms_norm_mul_add_norm_mul_f32), "main", 7, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, 1024}, 1, true, rms_subgroups);
+        ggml_vk_create_pipeline(device, device->pipeline_prefetch, "prefetch", prefetch_len, prefetch_data, "main", 1, sizeof(uint32_t), {1, 1, 1}, {}, 1);
     }
     for (uint32_t i = 0; i < 3; ++i) {
         const uint32_t block_size = i == 2 ? rms_max_block_size : 128u << i;
@@ -9220,6 +9221,28 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
     }
     return pipeline;
+}
+
+// Loads the first weights of the next product into the cache while the current node leaves the memory idle. Only products with few
+// columns gain, because more columns are limited by the math. The barrier after the node also waits for the loads, so more is slower.
+static void ggml_vk_prefetch_weights(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_cgraph * cgraph, int node_idx) {
+    const uint64_t size = 3 << 20;
+    vk_pipeline pipeline = ctx->device->pipeline_prefetch;
+    if (!pipeline) {
+        return;
+    }
+    for (int i = node_idx + 1; i < std::min(node_idx + 16, cgraph->n_nodes); ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        if (node->src[1]->ne[1] <= 8 && ggml_vk_mat_vec_row_pipeline(ctx->device, node->src[0], node->src[1], node)) {
+            const uint32_t lines = std::min<uint64_t>(size, ggml_nbytes(node->src[0])) / 128;
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { ggml_vk_tensor_subbuffer(ctx, node->src[0]) }, std::array<uint32_t, 1>{ lines }, { CEIL_DIV(lines, 512), 1, 1 });
+        }
+        return;
+    }
 }
 
 static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, bool swap_inputs = false) {
@@ -15321,6 +15344,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
                 std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
                 std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
             });
+        ggml_vk_prefetch_weights(ctx, subctx, cgraph, node_idx);
         ggml_vk_rms_norm_finish(ctx, src0);
         return;
     }

@@ -782,6 +782,7 @@ void process_shaders() {
     string_to_spv("split_k_reduce_bf16_native", "mul_mat_split_k_reduce.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
     string_to_spv("stream_k_fixup_bf16_native", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
     string_to_spv("flash_attn_bcast", "flash_attn_bcast.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}});
+    string_to_spv("prefetch", "prefetch.comp", {});
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});
 
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
