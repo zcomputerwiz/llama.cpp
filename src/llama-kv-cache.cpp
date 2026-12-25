@@ -1422,10 +1422,11 @@ uint32_t llama_kv_cache::get_kv_bucket_size() const {
     if (other) {
         return other->get_kv_bucket_size();
     }
-    if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_MUSE_GLIMMER) || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
-        return 256;
+    if (model.arch == LLM_ARCH_DFLASH) {
+        // every new extent rebuilds all cached graphs of the drafter
+        return n_seq_max == 1 ? 1024 : 256;
     }
-    if (model.arch == LLM_ARCH_MUSE_GLIMMER && get_size() < 128 * 1024) {
+    if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_MUSE_GLIMMER) || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
         return 256;
     }
     if (qwen4_kv_bucket == 256 || qwen4_kv_bucket == 512 || qwen4_kv_bucket == 1024 || qwen4_kv_bucket == 2048) {
@@ -1443,6 +1444,10 @@ uint32_t llama_kv_cache::get_kv_bucket_size() const {
     }();
     if (env_bucket != 0) {
         return env_bucket;
+    }
+    if (model.arch == LLM_ARCH_MUSE_GLIMMER) {
+        // Every new extent rebuilds and recaptures the graph, which costs more than attending to the padding.
+        return n_seq_max == 1 ? 1024 : get_size() < 128 * 1024 ? 256 : 512;
     }
     return n_seq_max == 1 && get_size() >= 128 * 1024 ? 1024 : 512;
 }
