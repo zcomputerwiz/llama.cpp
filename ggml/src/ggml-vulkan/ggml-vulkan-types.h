@@ -677,6 +677,8 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_qsa_edges {
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
+// post-norm, residual add and the next pre-norm. Both the ADD and the last MUL are outputs.
+static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_norm_mul_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
@@ -775,6 +777,7 @@ enum rms_norm_mode {
     RMS_NORM_MUL,
     RMS_NORM_MUL_ADD,
     RMS_NORM_MUL_ADD_MUL,
+    RMS_NORM_MUL_ADD_NORM_MUL,
     RMS_NORM_MUL_ROPE,
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
@@ -1066,6 +1069,7 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
     // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
+    vk_pipeline pipeline_rms_norm_mul_add_norm_mul_f32; // RDNA2 only
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
@@ -1573,6 +1577,10 @@ struct ggml_backend_vk_context {
     const ggml_tensor * prealloc_y_last_ids {};
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
+    // The row shaders in the order in which the graphs use them, for each number of columns (see ggml_vk_preload_row_pipeline).
+    // row_pos is the next position in the current graph.
+    std::vector<vk_pipeline> row_pipelines[3];
+    std::array<size_t, 3>    row_pos {};
 
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;

@@ -700,10 +700,11 @@ struct test_add_rms_norm : public test_case {
     }
 };
 
-// GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL (fused operation)
+// GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL (fused operation), optionally after the RMS_NORM + MUL of a post-norm
 struct test_add_rms_norm_mul : public test_case {
     const std::array<int64_t, 4> ne;
     const float                  eps;
+    const bool                   post_norm;
 
     ggml_tensor * sum = nullptr;
     ggml_tensor * out = nullptr;
@@ -717,9 +718,9 @@ struct test_add_rms_norm_mul : public test_case {
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { sum, out }; }
 
-    std::string vars() override { return VARS_TO_STR2(ne, eps); }
+    std::string vars() override { return VARS_TO_STR3(ne, eps, post_norm); }
 
-    test_add_rms_norm_mul(std::array<int64_t, 4> ne = { 4096, 1, 1, 1 }, float eps = 1e-6f) : ne(ne), eps(eps) {}
+    test_add_rms_norm_mul(std::array<int64_t, 4> ne = { 4096, 1, 1, 1 }, float eps = 1e-6f, bool post_norm = false) : ne(ne), eps(eps), post_norm(post_norm) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
@@ -729,6 +730,11 @@ struct test_add_rms_norm_mul : public test_case {
         ggml_set_name(b, "b");
         ggml_set_name(w, "w");
 
+        if (post_norm) {
+            ggml_tensor * wp = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+            ggml_set_name(wp, "wp");
+            a = ggml_mul(ctx, ggml_rms_norm(ctx, a, 0.5f), wp); // not the epsilon of the next norm
+        }
         sum = ggml_add(ctx, a, b);
         ggml_set_name(sum, "sum");
         ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, sum, eps), w);
@@ -4551,6 +4557,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_rms_norm_mul_rope({256, 2, 5, 1}, 1e-6f, false, set_rows, true, GGML_ROPE_TYPE_IMROPE, mul, true, GGML_TYPE_F32, false, true, GGML_TYPE_F32, 64, "unaligned_rope"));
         }
     }
+
+    // post-norm, residual add and the next pre-norm. 8192 is the longest row that the Vulkan backend fuses.
+    for (int64_t n : { 64, 257, 1025, 6656, 8192, 8193 }) {
+        for (float eps : { 1e-6f, 1.0f }) {
+            test_cases.emplace_back(new test_add_rms_norm_mul({ n, 5, 4, 3 }, eps, true));
+        }
+    }
+    test_cases.emplace_back(new test_add_rms_norm_mul({ 6656, 1, 1, 1 }, 1e-6f, true));
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 1.0f }) {
         for (uint32_t n : { 64, 1025 }) {

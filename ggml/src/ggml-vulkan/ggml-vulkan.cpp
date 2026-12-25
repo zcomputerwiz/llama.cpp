@@ -4644,6 +4644,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // 128/256/512 block sizes, picked by row length. RDNA2 is faster with 1024 for long rows.
     const uint32_t rms_max_block_size = device->architecture == AMD_RDNA2 && device->properties.limits.maxComputeWorkGroupInvocations >= 1024 &&
                                         device->properties.limits.maxComputeWorkGroupSize[0] >= 1024 ? 1024 : 512;
+    if (rms_max_block_size == 1024) {
+        ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_norm_mul_f32, "rms_norm_mul_add_norm_mul_f32", RMS_SHADER(rms_norm_mul_add_norm_mul_f32), "main", 7, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, 1024}, 1, true, rms_subgroups);
+    }
     for (uint32_t i = 0; i < 3; ++i) {
         const uint32_t block_size = i == 2 ? rms_max_block_size : 128u << i;
         const std::string suffix = "_" + std::to_string(block_size);
@@ -9147,6 +9150,33 @@ static vk_pipeline ggml_vk_mat_vec_cols_pipeline(const vk_device & device, const
     return pipeline;
 }
 
+// The index in pipeline_mul_mat_vec_row for this number of columns.
+static uint32_t ggml_vk_mat_vec_row_index(int64_t cols) {
+    return (std::min<uint32_t>(cols, mul_mat_vec_max_cols) - 3) / 2;
+}
+
+// Loads the code of the row shader that the next product will use, because the instruction cache does not hold all shaders of
+// a layer. One workgroup reads two blocks of each row and stores nothing. The order comes from an earlier graph with a similar
+// number of columns, and a wrong guess is harmless.
+static void ggml_vk_preload_row_pipeline(ggml_backend_vk_context * ctx, vk_context & subctx, const vk_pipeline & current, const vk_subbuffer & weights, int64_t cols) {
+    std::vector<vk_pipeline> & order = ctx->row_pipelines[ggml_vk_mat_vec_row_index(cols)];
+    const size_t pos = ctx->row_pos[ggml_vk_mat_vec_row_index(cols)]++;
+    order.resize(std::max(order.size(), pos + 1));
+    order[pos] = current;
+    if (pos + 1 == order.size() || order[pos + 1] == current || weights.size < 128 * 2 * 272) {
+        return;
+    }
+    vk_pipeline pipeline = order[pos + 1];
+    vk_mat_vec_push_constants pc {};
+    pc.ncols = 512;
+    pc.ne12  = 1;
+    std::vector<uint8_t> push_constants(pipeline->push_constant_size); // an epilogue has more
+    memcpy(push_constants.data(), &pc, sizeof(pc));
+    const std::vector<vk::DescriptorBufferInfo> buffers(pipeline->parameter_count, weights);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline_impl(ctx, subctx, pipeline, buffers, push_constants.data(), push_constants.size(), pipeline->wg_denoms);
+}
+
 static vk_pipeline ggml_vk_mat_vec_row_pipeline(const vk_device & device, const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * dst) {
     if (b->ne[1] < 4 || !ggml_vk_mat_vec_supports_q8_x8(a, b, dst)) {
         return nullptr;
@@ -9154,8 +9184,7 @@ static vk_pipeline ggml_vk_mat_vec_row_pipeline(const vk_device & device, const 
     if (CEIL_DIV(a->ne[1], 32) * CEIL_DIV(b->ne[1], mul_mat_vec_max_cols) > device->properties.limits.maxComputeWorkGroupCount[0]) {
         return nullptr;
     }
-    const uint32_t cols = std::min<uint32_t>(b->ne[1], mul_mat_vec_max_cols);
-    return device->pipeline_mul_mat_vec_row[a->type][(cols - 3) / 2];
+    return device->pipeline_mul_mat_vec_row[a->type][ggml_vk_mat_vec_row_index(b->ne[1])];
 }
 
 // quantize_y is the pipeline that quantizes the activations, or null if the shader reads them directly
@@ -9411,6 +9440,10 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     }
 
     ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(n_batches, ctx->device->properties.limits.maxComputeWorkGroupCount[1]));
+
+    if (row_shader) {
+        ggml_vk_preload_row_pipeline(ctx, subctx, dmmv, d_X, src1->ne[1]);
+    }
 
     uint32_t base_work_group_y = 0;
     while (base_work_group_y < n_batches) {
@@ -15260,6 +15293,38 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         return;
     }
 
+    if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD_NORM_MUL) {
+        const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+        ggml_tensor * add = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * next_rms = cgraph->nodes[node_idx + 3];
+        const ggml_tensor * next_mul = cgraph->nodes[node_idx + 4];
+        const ggml_tensor * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+        const ggml_tensor * residual = add->src[0] == mul ? add->src[1] : add->src[0];
+
+        vk_op_binary_push_constants pc = ggml_vk_rms_norm_push_constants(src0, weight, add, op_params[0], 0);
+        pc.param2 = ggml_get_op_params_f32(next_rms, 0);
+        init_pushconst_tensor_offsets(ctx, pc, src0, weight, residual, src0, add);
+
+        vk_pipeline pipeline = ctx->device->pipeline_rms_norm_mul_add_norm_mul_f32;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {
+                ggml_vk_tensor_subbuffer(ctx, src0, true),
+                ggml_vk_tensor_subbuffer(ctx, weight, true),
+                ggml_vk_tensor_subbuffer(ctx, add),
+                ggml_vk_tensor_subbuffer(ctx, residual),
+                ggml_vk_tensor_subbuffer(ctx, src0, true),
+                ggml_vk_tensor_subbuffer(ctx, next_mul->src[1]),
+                ggml_vk_tensor_subbuffer(ctx, next_mul),
+            }, pc, {
+                (uint32_t)src0->ne[1],
+                std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
+            });
+        ggml_vk_rms_norm_finish(ctx, src0);
+        return;
+    }
+
     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD || ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL) {
         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         ggml_tensor * add = cgraph->nodes[node_idx + 2];
@@ -18728,6 +18793,25 @@ bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct 
     return true;
 }
 
+// Post-norm, residual add and the next pre-norm (see rms_norm_mul_add_norm_mul_pattern).
+static bool ggml_vk_can_fuse_rms_norm_next_norm(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ctx->device->pipeline_rms_norm_mul_add_norm_mul_f32 ||
+        !ggml_vk_can_fuse(ctx, cgraph, node_idx, rms_norm_mul_add_pattern) ||
+        !ggml_vk_can_fuse(ctx, cgraph, node_idx + 3, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+        return false;
+    }
+    const ggml_tensor * rms  = cgraph->nodes[node_idx];
+    const ggml_tensor * add  = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * next = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * mul  = cgraph->nodes[node_idx + 4];
+    // A single row uses the partial sums instead.
+    return rms->type == GGML_TYPE_F32 && next->src[0] == add && mul->src[0] == next &&
+           add->src[0]->type == GGML_TYPE_F32 && add->src[1]->type == GGML_TYPE_F32 &&
+           ggml_nrows(add) > 1 && add->ne[0] > 256 && add->ne[0] <= 8 * 1024 &&
+           ggml_nrows(mul->src[1]) == 1 && mul->src[1]->ne[0] == add->ne[0] &&
+           ggml_is_contiguous(mul) && get_misalign_bytes(ctx, mul) == 0 && get_misalign_bytes(ctx, mul->src[1]) == 0;
+}
+
 bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {
     const ggml_tensor * rms = cgraph->nodes[node_idx];
@@ -19201,6 +19285,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->prealloc_size_add_rms_partials_offset = 0;
     ctx->do_add_rms_partials = false;
     ctx->do_add_rms_partials_offset_calculation = false;
+    ctx->row_pos.fill(0);
 
     int last_node = cgraph->n_nodes - 1;
 
@@ -19369,8 +19454,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             const bool moe_ok = moe_n > 0 && ggml_vk_moe_tensors_ok(ctx, cgraph, i, moe_n, moe, moe_ds);
             // Generated epilogues take precedence over the hand-written fusions they overlap with, except the MoE kernels.
             // An epilogue on the first expert mat-vec would take the chain that the MoE kernel fuses as a whole.
-            const bool fused_epilogue = !moe_ok && ggml_vk_fuse_epilogue(ctx, cgraph, i);
-            uint32_t num_adds = fused_epilogue ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
+            const bool next_norm = !moe_ok && ggml_vk_can_fuse_rms_norm_next_norm(ctx, cgraph, i);
+            const bool fused_epilogue = !moe_ok && !next_norm && ggml_vk_fuse_epilogue(ctx, cgraph, i);
+            uint32_t num_adds = fused_epilogue || next_norm ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
             if (fused_epilogue) {
                 const vk_epilogue & epilogue = *ctx->epilogue;
                 fusion_string = (vk_perf_logger_enabled || ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) ?
@@ -19379,6 +19465,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 for (const vk_epilogue_branch & branch : epilogue.branches) {
                     ctx->fused_ops_write_mask |= 1u << branch.out_node;
                 }
+            } else if (next_norm) {
+                ctx->num_additional_fused_ops = 4;
+                ctx->fused_ops_write_mask |= 1 << 2;
+                ctx->fused_rms_norm_mode = RMS_NORM_MUL_ADD_NORM_MUL;
+                fusion_string = "RMS_NORM_MUL_ADD_NORM_MUL";
+                std::fill_n(op_srcs_fused_elementwise, 5, true);
             } else if (num_adds) {
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
@@ -19924,6 +20016,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
 
+        if (ctx->device->pipeline_rms_norm_mul_add_norm_mul_f32 && keep_pattern(rms_norm_mul_add_norm_mul_pattern)) {
+            continue;
+        }
         if (keep_pattern(rms_norm_mul_add_mul_pattern)) {
             continue;
         }

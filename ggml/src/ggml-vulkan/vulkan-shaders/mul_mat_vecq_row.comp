@@ -33,6 +33,10 @@ shared float partial[SPLIT][NUM_COLS][NUM_ROWS];
 // For Q3_K, the sums of 16 products must fit in 16 bits without a sign.
 #if defined(DATA_A_Q3_K)
 #define SUM_START 16384
+// Positive sums are scaled with one unsigned 24-bit multiply-add. The compiler does not find the signed one.
+#elif defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
+#define UINT_SUMS
+#define SUM_START (1 << 19)
 #else
 #define SUM_START 0
 #endif
@@ -62,6 +66,16 @@ void add_mins(const uvec4 mins) {
         }
     }
 }
+
+#if defined(UINT_SUMS)
+uint us[NUM_COLS];
+uint sum_scales;
+
+void add_scaled(const uint scale, const bool first) {
+    FOR_COLS us[c] = (uint(t[c]) & 0xffffff) * (scale & 0x7f) + (first ? 0 : us[c]);
+    sum_scales = scale + (first ? 0 : sum_scales);
+}
+#endif
 
 void add_scaled(const float scale, const bool first) {
     FOR_COLS s[c] = first ? float(t[c]) * scale : fma(float(t[c]), scale, s[c]);
@@ -257,6 +271,7 @@ void block() {
         add_scaled(bits(odd_bytes(field(26) >> (4 * (e % 2))), 8 * (e / 2), 8), e == 0);
 #endif
     }
+    FOR_COLS s[c] = float(int32_t(us[c] - SUM_START * sum_scales));
 #if defined(DATA_A_IQ3_XXS)
     d *= 0.25;
 #elif !defined(DATA_A_IQ3_S)
