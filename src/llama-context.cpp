@@ -2543,6 +2543,24 @@ static void copy_tensor_async_rows(
         return;
     }
 
+    // number of rows starting at i that are evenly spaced views of one tensor
+    const auto n_spaced = [&](size_t i) {
+        const auto * first = tensors[i];
+        size_t n = 1;
+        if (first->view_src == nullptr) {
+            return n;
+        }
+        for (; i + n < tensors.size(); ++n) {
+            const auto * cur = tensors[i + n];
+            if (cur == nullptr || cur->view_src != first->view_src || cur->ne[0] != first->ne[0] || ggml_nelements(cur) != ggml_nelements(first) ||
+                    cur->view_offs != first->view_offs + n*ggml_nbytes(first)) {
+                break;
+            }
+        }
+        return n;
+    };
+
+    size_t copied = 0; // rows before this index are already queued
     for (size_t i = 0; i < tensors.size(); ++i) {
         auto * tensor = tensors[i];
         if (tensor == nullptr) {
@@ -2557,7 +2575,17 @@ static void copy_tensor_async_rows(
 
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched, tensor);
         T * row_ptr = dst.data + (size_t) row * stride;
-        ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, ggml_nbytes(tensor));
+        if (i >= copied) {
+            const size_t n = n_spaced(i);
+            const size_t size = ggml_nbytes(tensor);
+            GGML_ASSERT((size_t) (row + n - 1) * stride + n_elements <= dst.size);
+            if (n > 1) {
+                ggml_backend_tensor_get_2d_async(backend, tensor->view_src, row_ptr, tensor->view_offs, size, n, size, stride*sizeof(T));
+            } else {
+                ggml_backend_tensor_get_async(backend, tensor, row_ptr, 0, size);
+            }
+            copied = i + n;
+        }
 
         if (counts) {
             GGML_ASSERT(row < counts->size());

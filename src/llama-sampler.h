@@ -71,6 +71,11 @@ struct llama_sampler_gathered {
 };
 
 llama_sampler_gathered llama_sampler_chain_gather_batch(llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * logits);
+// Run the rest of the chain on all gathered rows at once, with the rows in dim 2 of each output.
+// Returns false if a sampler does not support it.
+bool llama_sampler_chain_apply_batch(
+        llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, llama_sampler_data * data,
+        const llama_sampler_gathered & gathered);
 void llama_sampler_chain_apply_gathered(
         llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, llama_sampler_data * data,
         const llama_sampler_gathered & gathered, int64_t row);

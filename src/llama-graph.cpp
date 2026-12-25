@@ -4923,6 +4923,29 @@ void llm_graph_context::build_sampling() const {
             gathered = llama_sampler_chain_gather_batch(sampler, ctx0, gf, logits_batch);
         }
 
+        // a full batch has no unused chains, so the graph keeps its topology
+        llama_sampler_data batch = {};
+        if (gathered && rows.size() == cparams.n_outputs_max_per_seq &&
+                llama_sampler_chain_apply_batch(sampler, ctx0, gf, &batch, gathered)) {
+            const auto add_rows = [&](ggml_tensor * t, std::vector<ggml_tensor *> & t_rows) {
+                if (t == nullptr) {
+                    return;
+                }
+                res->t_sampling_all.push_back(t);
+                const int64_t n = ggml_nelements(t)/rows.size();
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    t_rows[rows[i]] = ggml_view_1d(ctx0, t, n, i*n*ggml_element_size(t));
+                    ggml_build_forward_expand(gf, t_rows[rows[i]]);
+                }
+            };
+            add_rows(batch.sampled,    res->t_sampled);
+            add_rows(batch.probs,      res->t_sampled_probs);
+            add_rows(batch.logits,     res->t_sampled_logits);
+            add_rows(batch.candidates, res->t_candidates);
+            inp_sampling->shard_inputs.emplace(seq_id, llama_sampler_backend_get_shard_input(sampler));
+            continue;
+        }
+
         for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
             const bool     active = i < rows.size();
             const uint32_t row    = active ? rows[i] : 0;
