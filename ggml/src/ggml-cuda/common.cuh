@@ -1497,6 +1497,22 @@ struct ggml_backend_cuda_context {
     bool         h2d_stage_chunk_active[H2D_STAGE_NCHUNKS] = {};
     cudaStream_t h2d_stage_stream = nullptr;
 
+    // Small uploads wait here and go out in one driver call, since every submission is slow on WDDM.
+    // stream() flushes them, so later work on the stream always sees the data.
+    static constexpr int    H2D_BATCH_MAX_COUNT = 32;
+    static constexpr size_t H2D_BATCH_MAX_COPY  = 64 * 1024;
+
+    void *       h2d_batch_dst[H2D_BATCH_MAX_COUNT] = {};
+    const void * h2d_batch_src[H2D_BATCH_MAX_COUNT] = {};
+    size_t       h2d_batch_size[H2D_BATCH_MAX_COUNT] = {};
+    int          h2d_batch_count = 0;
+    cudaStream_t h2d_batch_stream = nullptr;
+
+    void h2d_batch_flush();
+
+    // returns false if the copy must be submitted directly
+    bool h2d_batch_add(void * dst, const void * data, size_t size);
+
     void * stage_h2d(const void * data, size_t row_bytes, cudaStream_t s, size_t rows = 1, size_t pitch = 0) {
         GGML_ASSERT(row_bytes && rows && rows <= H2D_STAGE_MAX_COPY / row_bytes);
         const size_t size = row_bytes * rows;
@@ -1518,6 +1534,7 @@ struct ggml_backend_cuda_context {
 
         const size_t padded = (size + 63) & ~size_t(63);
         if (h2d_stage_off + padded > H2D_STAGE_CHUNK_BYTES) {
+            h2d_batch_flush();
             CUDA_CHECK(cudaEventRecord(h2d_stage_events[h2d_stage_chunk], s));
             h2d_stage_chunk_active[h2d_stage_chunk] = true;
             h2d_stage_chunk = (h2d_stage_chunk + 1) % H2D_STAGE_NCHUNKS;
@@ -1566,6 +1583,9 @@ struct ggml_backend_cuda_context {
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {
+        if (h2d_batch_count > 0) {
+            h2d_batch_flush();
+        }
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));

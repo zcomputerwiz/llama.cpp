@@ -3278,6 +3278,70 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
     delete backend;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+#define GGML_CUDA_USE_H2D_BATCH
+#endif
+
+void ggml_backend_cuda_context::h2d_batch_flush() {
+#ifdef GGML_CUDA_USE_H2D_BATCH
+    const int n = h2d_batch_count;
+    if (n == 0) {
+        return;
+    }
+    h2d_batch_count = 0;
+    ggml_cuda_set_device(device);
+    if (n == 1) {
+        CUDA_CHECK(cudaMemcpyAsync(h2d_batch_dst[0], h2d_batch_src[0], h2d_batch_size[0], cudaMemcpyHostToDevice, h2d_batch_stream));
+        return;
+    }
+    cudaMemcpyAttributes attrs = {};
+    attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t attrs_idx = 0;
+    CUDA_CHECK(cudaMemcpyBatchAsync(h2d_batch_dst, h2d_batch_src, h2d_batch_size, n, &attrs, &attrs_idx, 1, h2d_batch_stream));
+#endif
+}
+
+bool ggml_backend_cuda_context::h2d_batch_add(void * dst, const void * data, size_t size) {
+#ifdef GGML_CUDA_USE_H2D_BATCH
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_CUDA_H2D_BATCH");
+        if (value != nullptr && atoi(value) == 0) {
+            return false;
+        }
+        // the batch copy needs a CUDA 12.8 driver, which can be older than the runtime
+        int version = 0;
+        return cudaDriverGetVersion(&version) == cudaSuccess && version >= 12080;
+    }();
+    if (!enabled || size == 0 || size > H2D_BATCH_MAX_COPY) {
+        return false;
+    }
+    bool flush = h2d_batch_count == H2D_BATCH_MAX_COUNT;
+    for (int i = 0; i < h2d_batch_count && !flush; ++i) {
+        // copies within a batch are unordered, so they must not overlap
+        const char * other = (const char *) h2d_batch_dst[i];
+        flush = (const char *) dst < other + h2d_batch_size[i] && other < (const char *) dst + size;
+    }
+    if (flush) {
+        h2d_batch_flush();
+    }
+    // look up the stream only when the batch is empty, because stream() flushes it
+    if (h2d_batch_count == 0) {
+        h2d_batch_stream = stream();
+    }
+    const void * src = stage_h2d(data, size, h2d_batch_stream);
+    h2d_batch_dst[h2d_batch_count]  = dst;
+    h2d_batch_src[h2d_batch_count]  = src;
+    h2d_batch_size[h2d_batch_count] = size;
+    h2d_batch_count++;
+    return true;
+#else
+    GGML_UNUSED(dst);
+    GGML_UNUSED(data);
+    GGML_UNUSED(size);
+    return false;
+#endif
+}
+
 static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
@@ -3285,6 +3349,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     ggml_cuda_set_device(cuda_ctx->device);
+    if (cuda_ctx->h2d_batch_add((char *) tensor->data + offset, data, size)) {
+        return;
+    }
     cudaStream_t stream = cuda_ctx->stream();
     const void * src_ptr = (size > 0 && size <= ggml_backend_cuda_context::H2D_STAGE_MAX_COPY)
         ? cuda_ctx->stage_h2d(data, size, stream)
