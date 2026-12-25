@@ -696,6 +696,41 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync);
+
+// Fill the split state cache for all ancestors of the tensor, sources first and without recursion.
+// A stale entry drops the whole cache, resolving a long chain recursively from there overflows the stack.
+static void ggml_backend_meta_resolve_ancestors(
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor) {
+    auto is_cached = [](const ggml_tensor * t) {
+        const auto & cache = ((const ggml_backend_meta_buffer_context *) t->buffer->context)->split_state_cache;
+        const auto it = cache.find({t, true});
+        return it != cache.end() && memcmp(it->second.second, (const char *) t, sizeof(it->second.second)) == 0;
+    };
+
+    std::vector<const ggml_tensor *> stack = { tensor };
+    while (!stack.empty()) {
+        const ggml_tensor * cur = stack.back();
+        const size_t n_stack = stack.size();
+        if (ggml_nelements(cur) != 0 && (cur == tensor || !is_cached(cur))) {
+            for (int i = 0; i < GGML_MAX_SRC; i++) {
+                const ggml_tensor * src = cur->src[i];
+                if (src != nullptr && src != cur && ggml_backend_buffer_is_meta(src->buffer) && !is_cached(src)) {
+                    stack.push_back(src);
+                }
+            }
+        }
+        if (stack.size() > n_stack) {
+            continue;
+        }
+        stack.pop_back();
+        if (cur != tensor) {
+            ggml_backend_meta_get_split_state(stc, cur, /*assume_sync =*/ true);
+        }
+    }
+}
+
+static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
@@ -1201,6 +1236,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // Recursive lookups need separate scratch space at each active depth.
         static thread_local std::deque<std::vector<ggml_backend_meta_split_state>> scratch;
         static thread_local size_t scratch_depth = 0;
+        constexpr size_t max_recursion = 4; // the stack frames are large
+        if (scratch_depth >= max_recursion) {
+            ggml_backend_meta_resolve_ancestors(stc, tensor);
+        }
         if (scratch.size() == scratch_depth) {
             scratch.emplace_back(GGML_MAX_SRC, unknown);
         }

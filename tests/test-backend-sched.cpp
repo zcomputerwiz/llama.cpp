@@ -1439,6 +1439,29 @@ static test_result test_meta_failed_reserve() {
     return buffer && live == 2 ? TEST_OK : fail("Meta weight allocation retry failed");
 }
 
+// a stale entry drops the split state cache, the tensors before it must then be resolved without deep recursion
+static test_result test_meta_split_state_deep_chain(ggml_backend_t cpu) {
+    ggml_backend_dev_t devices[] = { ggml_backend_get_device(cpu), ggml_backend_get_device(cpu) };
+    ggml_backend_dev_t meta_device = ggml_backend_meta_device(devices, 2, meta_mirrored, nullptr);
+    constexpr int n_ops = 4000;
+    ggml_context_ptr ctx(ggml_init({ (n_ops + 1) * ggml_tensor_overhead(), nullptr, true }));
+    ggml_tensor * cur = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 4);
+    for (int i = 0; i < n_ops; ++i) {
+        cur = ggml_sqr(ctx.get(), cur);
+    }
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_dev_buffer_type(meta_device)));
+    if (!buffer) {
+        return fail("failed to allocate Meta tensors");
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    ggml_set_name(cur, "stale");
+    ggml_backend_meta_split_state split = {};
+    if (!ggml_backend_meta_tensor_split_state(cur, &split, nullptr)) {
+        return fail("not a Meta tensor");
+    }
+    return split.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ? TEST_OK : fail("wrong split axis %d", (int) split.axis);
+}
+
 static test_result test_meta_many_external_views(ggml_backend_t gpu0, ggml_backend_t gpu1) {
     ggml_backend_dev_t devices[] = { ggml_backend_get_device(gpu0), ggml_backend_get_device(gpu1) };
     ggml_backend_ptr meta(ggml_backend_dev_init(ggml_backend_meta_device(devices, 2, meta_mirrored, nullptr), nullptr));
@@ -2084,6 +2107,8 @@ int main(int argc, char ** argv) {
 
     case_begin("test_meta_failed_reserve");
     case_end(test_meta_failed_reserve());
+    case_begin("test_meta_split_state_deep_chain");
+    case_end(test_meta_split_state_deep_chain(cpu));
 
     // Test cases for single backends against CPU backend
     for (size_t b_id = 0; b_id < n_non_cpu_backends; b_id++) {
