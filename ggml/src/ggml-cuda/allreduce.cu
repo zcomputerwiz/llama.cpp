@@ -1700,7 +1700,7 @@ cudaError_t ggml_cuda_ar_graph_reduce(
     const size_t wire_bytes = ne*ggml_type_size(use_bf16 ? GGML_TYPE_BF16 : type);
     GGML_ASSERT(wire_bytes <= GGML_CUDA_AR_GRAPH_SCRATCH_BYTES);
     GGML_ASSERT(!p->graph_pingpong || wire_bytes <= GGML_CUDA_AR_GRAPH_SCRATCH_BYTES/2);
-    const bool slotted_peer = p->graph_peer_slots && use_bf16 && (wire_bytes == 32768 || wire_bytes == GGML_CUDA_AR_SLOT_BYTES);
+    const bool slotted_peer = p->graph_peer_slots && use_bf16 && wire_bytes <= GGML_CUDA_AR_SLOT_BYTES;
     static const bool log_paths = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
     static std::atomic<bool> logged_peer_slots{false};
     if (slotted_peer && log_paths && !logged_peer_slots.exchange(true)) {
