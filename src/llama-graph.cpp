@@ -4916,7 +4916,7 @@ void llm_graph_context::build_sampling() const {
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
 
-        ggml_tensor * gathered = nullptr;
+        llama_sampler_gathered gathered;
         if (batch_candidates && rows.size() > 1 && rows.back() - rows.front() == rows.size() - 1) {
             ggml_tensor * logits_batch = ggml_view_2d(ctx0, logits_t, logits_t->ne[0], rows.size(),
                     logits_t->nb[1], rows.front() * logits_t->nb[1]);

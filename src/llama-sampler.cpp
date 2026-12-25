@@ -805,11 +805,35 @@ static void llama_sampler_chain_backend_apply(llama_sampler *, ggml_context *, g
 static ggml_tensor * llama_sampler_chain_pack_candidates(
         llama_sampler_chain * chain, ggml_context * ctx, ggml_tensor * logits, int32_t k) {
     const int64_t n_cand = k * (int64_t) chain->vocab_split.n_devs;
+    const int64_t n_rows = logits->ne[1];
     ggml_tensor * local_idx = ggml_top_k(ctx, logits, (int) n_cand);
-    ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, logits->ne[0]);
-    ggml_tensor * local_val = ggml_reshape_1d(ctx, ggml_get_rows(ctx, logits_rows, local_idx), n_cand);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx, logits, 1, logits->ne[0], n_rows);
+    ggml_tensor * local_val = ggml_reshape_2d(ctx, ggml_get_rows(ctx, logits_rows, local_idx), n_cand, n_rows);
     ggml_tensor * local_gid = ggml_add(ctx, ggml_cast(ctx, local_idx, GGML_TYPE_F32), chain->inp_shard_off);
     return ggml_concat(ctx, local_val, local_gid, 2);
+}
+
+// gathered: [n_cand, n_rows, 2], values first, then global token ids
+static llama_sampler_gathered llama_sampler_chain_select_candidates(
+        ggml_context * ctx, ggml_tensor * gathered, int32_t k, bool is_greedy) {
+    const int64_t n_cand = gathered->ne[0];
+    const int64_t n_rows = gathered->ne[1];
+
+    ggml_tensor * all_vals = ggml_view_2d(ctx, gathered, n_cand, n_rows, gathered->nb[1], 0);
+    ggml_tensor * all_ids  = ggml_cast(ctx, ggml_view_2d(ctx, gathered, n_cand, n_rows, gathered->nb[1], gathered->nb[2]), GGML_TYPE_I32);
+    ggml_tensor * ids_rows = ggml_reshape_3d(ctx, all_ids, 1, n_cand, n_rows);
+
+    llama_sampler_gathered res;
+    if (is_greedy) {
+        ggml_tensor * best = ggml_reshape_2d(ctx, ggml_argmax(ctx, all_vals), 1, n_rows);
+        res.sampled = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ids_rows, best), 1, n_rows);
+    } else {
+        ggml_tensor * vals_rows = ggml_reshape_3d(ctx, all_vals, 1, n_cand, n_rows);
+        ggml_tensor * sel_k     = ggml_top_k(ctx, all_vals, k);
+        res.logits     = ggml_reshape_2d(ctx, ggml_get_rows(ctx, vals_rows, sel_k), k, n_rows);
+        res.candidates = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ids_rows,  sel_k), k, n_rows);
+    }
+    return res;
 }
 
 static void llama_sampler_chain_shard_input(llama_sampler_chain * chain, ggml_context * ctx) {
@@ -820,13 +844,13 @@ static void llama_sampler_chain_shard_input(llama_sampler_chain * chain, ggml_co
     }
 }
 
-ggml_tensor * llama_sampler_chain_gather_batch(llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * logits) {
+llama_sampler_gathered llama_sampler_chain_gather_batch(llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * logits) {
     if (smpl->iface->backend_apply != llama_sampler_chain_backend_apply || logits->ne[1] <= 1 || logits->ne[1] > 16) {
-        return nullptr;
+        return {};
     }
     auto * chain = (llama_sampler_chain *) smpl->ctx;
     if (chain->vocab_split.n_devs <= 1) {
-        return nullptr;
+        return {};
     }
 
     for (const auto & entry : chain->samplers) {
@@ -837,32 +861,26 @@ ggml_tensor * llama_sampler_chain_gather_batch(llama_sampler * smpl, ggml_contex
         if (llama_sampler_chain_is_top_k(entry.ptr, &k) || llama_sampler_chain_is_greedy(entry.ptr)) {
             // Keep the packed gather below the NCCL BF16 conversion threshold.
             if (logits->ne[1] >= 32768 / (2 * (int64_t) chain->vocab_split.n_devs * k)) {
-                return nullptr;
+                return {};
             }
             llama_sampler_data data = { logits, nullptr, nullptr, nullptr };
             for (auto prefix = chain->samplers.data(); prefix != &entry; ++prefix) {
                 prefix->ptr->iface->backend_apply(prefix->ptr, ctx, gf, &data);
             }
             llama_sampler_chain_shard_input(chain, ctx);
-            // Keep each row on the same top-k kernel so equal scores keep their existing order.
-            ggml_tensor * packed = nullptr;
-            for (int64_t row = 0; row < data.logits->ne[1]; ++row) {
-                ggml_tensor * logits_row = ggml_view_1d(ctx, data.logits, data.logits->ne[0], row * data.logits->nb[1]);
-                ggml_tensor * row_candidates = llama_sampler_chain_pack_candidates(chain, ctx, logits_row, k);
-                packed = packed == nullptr ? row_candidates : ggml_concat(ctx, packed, row_candidates, 1);
-            }
-            return ggml_backend_meta_allgather_axis0(ctx, packed);
+            ggml_tensor * packed = llama_sampler_chain_pack_candidates(chain, ctx, data.logits, k);
+            return llama_sampler_chain_select_candidates(ctx, ggml_backend_meta_allgather_axis0(ctx, packed), k, llama_sampler_chain_is_greedy(entry.ptr));
         }
         if (!llama_sampler_chain_can_batch_prefix(entry.ptr)) {
             break;
         }
     }
-    return nullptr;
+    return {};
 }
 
 static void llama_sampler_chain_apply_row(
         struct llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, llama_sampler_data * data,
-        ggml_tensor * gathered_batch, int64_t row) {
+        const llama_sampler_gathered & batch, int64_t row) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
     GGML_ASSERT(chain->is_init && "llama_sampler_chain_backend_init() not called");
 
@@ -881,24 +899,20 @@ static void llama_sampler_chain_apply_row(
         const bool is_greedy = sharded && !is_top_k && llama_sampler_chain_is_greedy(entry.ptr);
 
         if (is_top_k || is_greedy) {
-            const int64_t n_devs = (int64_t) chain->vocab_split.n_devs;
-            const int32_t k      = is_greedy ? 1 : top_k_val;
-            const int64_t n_cand = n_devs * (int64_t) k;
+            const int32_t k = is_greedy ? 1 : top_k_val;
 
-            ggml_tensor * gathered = gathered_batch ? gathered_batch :
-                ggml_backend_meta_allgather_axis0(ctx, llama_sampler_chain_pack_candidates(chain, ctx, data->logits, k));
-            const size_t row_offset = row * gathered->nb[1];
-            ggml_tensor * all_vals = ggml_view_1d(ctx, gathered, n_cand, row_offset);
-            ggml_tensor * all_ids  = ggml_cast(ctx, ggml_view_1d(ctx, gathered, n_cand, row_offset + gathered->nb[2]), GGML_TYPE_I32);
+            llama_sampler_gathered sel = batch;
+            if (!sel) {
+                ggml_tensor * packed = llama_sampler_chain_pack_candidates(chain, ctx, data->logits, k);
+                sel = llama_sampler_chain_select_candidates(ctx, ggml_backend_meta_allgather_axis0(ctx, packed), k, is_greedy);
+            }
 
             if (is_greedy) {
-                ggml_tensor * best = ggml_argmax(ctx, all_vals);
-                data->sampled = ggml_get_rows(ctx, ggml_reshape_2d(ctx, all_ids, 1, n_cand), best);
+                data->sampled = ggml_view_1d(ctx, sel.sampled, 1, row * sel.sampled->nb[1]);
                 ggml_set_name(data->sampled, "greedy_sampled_token");
             } else {
-                ggml_tensor * sel_k = ggml_top_k(ctx, all_vals, k);
-                data->logits     = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, all_vals, 1, n_cand), sel_k), k);
-                data->candidates = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, all_ids,  1, n_cand), sel_k), k);
+                data->logits     = ggml_view_1d(ctx, sel.logits,     k, row * sel.logits->nb[1]);
+                data->candidates = ggml_view_1d(ctx, sel.candidates, k, row * sel.candidates->nb[1]);
                 ggml_set_name(data->logits,     "top_k_rows");
                 ggml_set_name(data->candidates, "top_k_candidates");
             }
@@ -907,7 +921,7 @@ static void llama_sampler_chain_apply_row(
             continue;
         }
 
-        if (sharded && (gathered_batch || llama_sampler_chain_is_penalties(entry.ptr))) {
+        if (sharded && (batch || llama_sampler_chain_is_penalties(entry.ptr))) {
             continue;
         }
 
@@ -919,12 +933,12 @@ static void llama_sampler_chain_apply_row(
 
 static void llama_sampler_chain_backend_apply(
         llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, llama_sampler_data * data) {
-    llama_sampler_chain_apply_row(smpl, ctx, gf, data, nullptr, 0);
+    llama_sampler_chain_apply_row(smpl, ctx, gf, data, {}, 0);
 }
 
 void llama_sampler_chain_apply_gathered(
         llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, llama_sampler_data * data,
-        ggml_tensor * gathered, int64_t row) {
+        const llama_sampler_gathered & gathered, int64_t row) {
     llama_sampler_chain_apply_row(smpl, ctx, gf, data, gathered, row);
 }
 

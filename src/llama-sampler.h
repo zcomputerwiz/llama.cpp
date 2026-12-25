@@ -61,10 +61,19 @@ void llama_sampler_chain_set_vocab_split(
         llama_sampler * smpl,
         const llama_sampler_vocab_split & split);
 
-ggml_tensor * llama_sampler_chain_gather_batch(llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * logits);
+// candidates of all output rows, merged across the vocabulary shards
+struct llama_sampler_gathered {
+    ggml_tensor * sampled    = nullptr; // [1, n_rows], greedy only
+    ggml_tensor * logits     = nullptr; // [k, n_rows]
+    ggml_tensor * candidates = nullptr; // [k, n_rows]
+
+    explicit operator bool() const { return sampled != nullptr || logits != nullptr; }
+};
+
+llama_sampler_gathered llama_sampler_chain_gather_batch(llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * logits);
 void llama_sampler_chain_apply_gathered(
         llama_sampler * smpl, ggml_context * ctx, ggml_cgraph * gf, llama_sampler_data * data,
-        ggml_tensor * gathered, int64_t row);
+        const llama_sampler_gathered & gathered, int64_t row);
 
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,
