@@ -184,3 +184,10 @@ Not worth building on the current code (`bbb9feb99`, dual 3090, c=16384, 14 prom
 - The 425,984 byte lattice readback takes about 12 us of a 23-25 ms round, so a compact readback cannot give a visible gain.
 - Building the tree takes about 55 us on the CPU. Setting the last inputs and launching the verify takes about 200 us, which a GPU tree builder alone does not remove.
 - Adding 200 / 400 us between draft and verify made rounds 169 [122, 211] / 299 [252, 342] us longer (paired by round). So this time does count, but removing all of it would give about 1 %, and only if the verify is queued before the draft ends and the tree kernel and the copies to both GPUs cost nothing.
+
+## Update (2026-12-26): grouped multiplies in the verify pass
+
+- A few-column Q4_K multiply on a 3090 has a fixed cost of about 10 us per launch, whatever its size or block layout. `ggml_cuda_try_fuse_mul_mat_group` now runs up to 4 `MUL_MAT` nodes in a row with the same src1 in one launch (9 to 16 columns, GA10X only). `GGML_CUDA_MMQ_FEW_GROUP=0` disables it.
+- Muse builds the attention gate next to Q, K and V for batches of up to 16 tokens, so all 4 are grouped: 59.4 -> 36.7 us per layer in a kernel benchmark. FFN gate + up: 109.9 -> 106.9 us.
+- `GGML_CUDA_AR_PEER_POLL` default 25 -> 51. 103 is not faster.
+- Server, 14 prompts, both changes: -7.8 % ms/round [-8.8, -6.8]. Grouping alone: -6.6 % [-7.8, -5.5]. Qwen4 with DFlash: no change.

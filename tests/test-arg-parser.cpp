@@ -226,7 +226,7 @@ static void test(void) {
         assert(automatic.dflash_meta_async_copy && automatic.qwen4_indexer_indirect);
         assert(automatic.cuda_ar_peer_slots && automatic.cuda_ar_fuse_add == true && automatic.kv_swa_f16);
         assert(automatic.speculative.draft.n_max == 15 && automatic.n_parallel == 1);
-        assert(common_get_env("LLAMA_MUSE_DRAFT_TREE") == "1" && common_get_env("GGML_CUDA_AR_PEER_POLL") == "25");
+        assert(common_get_env("LLAMA_MUSE_DRAFT_TREE") == "1" && common_get_env("GGML_CUDA_AR_PEER_POLL") == "51");
         assert(common_get_env("LLAMA_DFLASH_STATE_PREFIX") == "1");
         assert(automatic.hostnames.at(0) == "--no-dflash-state-prefix");
 

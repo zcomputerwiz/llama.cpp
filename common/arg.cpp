@@ -970,7 +970,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         set_default("LLAMA_MUSE_CAUSAL_MASK", "1");
         set_default("LLAMA_MUSE_DRAFT_TREE", "1");
         set_default("LLAMA_MUSE_TREE_MLP", "1");
-        set_default("GGML_CUDA_AR_PEER_POLL", "25");
+        set_default("GGML_CUDA_AR_PEER_POLL", "51");
         set_default("GGML_CUDA_P2P", "1");
         set_default("CUDA_SCALE_LAUNCH_QUEUES", "4x");
     }
