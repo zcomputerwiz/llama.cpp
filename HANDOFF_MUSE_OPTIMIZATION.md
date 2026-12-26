@@ -203,4 +203,12 @@ Not worth building on the current code (`bbb9feb99`, dual 3090, c=16384, 14 prom
 
 - The merged norm kernel and the SiLU, sigmoid and SwiGLU gates also store their result quantized for the next few-column Q4_K multiply (9 to 16 columns, GA10X). The multiply finds it in `mmq_few_src1_cache`, so the separate quantize launch is gone. `GGML_CUDA_MMQ_FEW_PACK=0` disables it.
 - Server, 14 prompts: -1.8 % ms/round [-2.15, -1.46], same tokens. Qwen4 with DFlash: no change.
-- Did not help: loading the partial results of the attention stream-K fixup 8 at a time (6.6 -> 7.0 us). It reads about 2 MB per launch, so it is probably limited by bandwidth.
+- Did not help: loading the partial results of the attention stream-K fixup 8 at a time (6.6 -> 7.0 us). It reads about 2 MB per launch at 64 attention blocks and 4 MB at 128, so it may be limited by bandwidth (not confirmed).
+
+## Update (2026-12-26): attention fixup merged with the output gate
+
+- The uniform stream-K fixup (head size 128) also applies sigmoid(gate) and stores the result quantized for the output projection, if a few-column Q4_K multiply follows. Other attention shapes use the two separate launches as before. `GGML_CUDA_MMQ_FEW_PACK=0` disables this too.
+- At 128 attention blocks: 7.5 us instead of 6.6 + 2.2 us per layer. Server, 14 prompts: -0.44 % ms/round [-0.86, -0.08], same tokens. Qwen4 with DFlash: no change.
+- Did not help: fewer attention blocks. 2 pieces of 64 KV positions per block instead of 1: +2.1 % ms/round, 4 pieces: +3.2 %, at most 20 blocks per output tile: +0.9 % (within noise). Attention loses more time than the fixup saves. Only tested up to about 2K cached positions.
+- Did not help enough: getting the softmax maximum first and adding with 4 independent accumulators. 7.6 -> 7.1 us at 128 blocks, 4.9 -> 5.1 us at 64, no measurable change in ms/round, and different tokens.
+- Not tested: BF16 partial results. This only makes sense if the fixup is limited by bandwidth.

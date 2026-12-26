@@ -2,6 +2,7 @@
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
+#include "fattn.cuh"
 #include "fp8.cuh"
 #include "fwht.cuh"
 #include "gated_delta_net.cuh"
@@ -12,6 +13,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "quantize.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -3054,6 +3056,42 @@ static bool ggml_cuda_try_gated_pack(ggml_backend_cuda_context * cuda_ctx, const
     return packed != nullptr;
 }
 
+// attention with an output gate: FLASH_ATTN_EXT -> RESHAPE -> MUL with sigmoid(gate)
+static bool ggml_cuda_try_fuse_flash_attn_gate(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->op != GGML_OP_FLASH_ATTN_EXT ||
+            !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_FLASH_ATTN_EXT, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL }, { i + 3 })) {
+        return false;
+    }
+    ggml_tensor *       attn    = cgraph->nodes[i];
+    const ggml_tensor * reshape = cgraph->nodes[i + 1];
+    const ggml_tensor * sigmoid = cgraph->nodes[i + 2];
+    ggml_tensor *       mul     = cgraph->nodes[i + 3];
+    const ggml_tensor * gate    = sigmoid->src[0];
+    if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || reshape->src[0] != attn || attn->ne[3] != 1 ||
+            !((mul->src[0] == reshape && mul->src[1] == sigmoid) || (mul->src[0] == sigmoid && mul->src[1] == reshape)) ||
+            mul->ne[0] != attn->ne[0]*attn->ne[1] || !ggml_cuda_can_gated_pack(GGML_UNARY_OP_SIGMOID, gate, reshape, mul)) {
+        return false;
+    }
+    // each value is read before it is written, so mul may be in place but must not overlap otherwise
+    for (const ggml_tensor * t : { (const ggml_tensor *) attn, gate }) {
+        if (t->data != mul->data && ggml_cuda_tensors_overlap(t, mul)) {
+            return false;
+        }
+    }
+    int4 * packed = ggml_cuda_mmq_few_src1_dst(*cuda_ctx, cgraph, i + 4, mul);
+    if (!packed) {
+        return false;
+    }
+    cuda_ctx->fattn_gate = { (const float *) gate->data, (float *) mul->data, packed, int((mul->ne[1] + MMQ_FEW_NCOLS - 1)/MMQ_FEW_NCOLS) };
+    ggml_cuda_flash_attn_ext(*cuda_ctx, attn);
+    if (cuda_ctx->fattn_gate.packed) {
+        // this attention kernel has no gated version
+        cuda_ctx->fattn_gate = {};
+        ggml_cuda_op_gated_pack(*cuda_ctx, GGML_UNARY_OP_SIGMOID, gate, reshape, mul, packed);
+    }
+    return true;
+}
+
 bool ggml_cuda_try_compute_pack(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
     return node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU && node->src[1] &&
@@ -3658,6 +3696,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, /*bias_add_node=*/ nullptr, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    if (ggml_cuda_try_fuse_flash_attn_gate(cuda_ctx, cgraph, i)) {
+        return 3;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||

@@ -75,3 +75,21 @@ static __device__ __forceinline__ void quantize_mmq_few_store_q4_K(const float4 
     int4 * yg = packed + ((4*i4/QK_K)*ncg + col/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
     quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_DS4, false>(v, yg, 4*i4 % QK_K, col % MMQ_FEW_NCOLS);
 }
+
+// The same for one value per thread, i: index of the value in the column. A warp holds the 32 values of a sub-block.
+static __device__ __forceinline__ void quantize_mmq_few_store_q4_K(const float v, int4 * packed, const int i, const int col, const int ncg) {
+    const float amax  = warp_reduce_max<WARP_SIZE>(fabsf(v));
+    const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+    const float d     = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+    const int   q     = roundf(v*d_inv);
+    const float sum   = d*warp_reduce_sum<WARP_SIZE>(q);
+
+    int q4 = (q & 0xFF) << (8*(i % 4));
+    q4 |= ggml_cuda_shfl_xor(q4, 1);
+    q4 |= ggml_cuda_shfl_xor(q4, 2);
+    if (i % 4 == 0) {
+        int4 * yg = packed + ((i/QK_K)*ncg + col/MMQ_FEW_NCOLS)*MMQ_FEW_Q8_1_INT4;
+        const mmq_few_quant pack = { *(const char4 *) &q4, d, sum };
+        quantize_mmq_few_write<MMQ_Q8_1_DS_LAYOUT_DS4, false>(pack, yg, i % QK_K, col % MMQ_FEW_NCOLS);
+    }
+}

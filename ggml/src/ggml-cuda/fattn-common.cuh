@@ -4,6 +4,7 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
+#include "quantize-mmq-few.cuh"
 #include "vecdotq.cuh"
 
 #include <cstdint>
@@ -1290,7 +1291,8 @@ void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t * scratch,
         int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
-template<int D, int ncols1, int ncols2, bool shared_scales = false> // D == head size
+// gated: store the result times sigmoid(gate) in gated_dst instead, also quantized for the few-row MMQ (ncg column groups)
+template<int D, int ncols1, int ncols2, bool shared_scales = false, bool gated = false> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
         float * dst_ptr,
@@ -1301,7 +1303,11 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         const int blocks_per_tile,
         const uint3 fd_iter_j_z_ne12,
         const uint3 fd_iter_j_z,
-        const uint3 fd_iter_j) {
+        const uint3 fd_iter_j,
+        const float * gate,
+        float * gated_dst,
+        int4 * packed,
+        const int ncg) {
     constexpr int ncols = ncols1*ncols2;
     ggml_cuda_pdl_lc();
     float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
@@ -1331,11 +1337,22 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
 
     const int zt_Q = z_KV*gqa_ratio + zt_gqa*ncols2; // Global Q head start index.
 
-    if (jt*ncols1 + j >= ne01 || zt_gqa*ncols2 + c >= gqa_ratio) {
+    if (zt_gqa*ncols2 + c >= gqa_ratio) {
+        return;
+    }
+    const int col = jt*ncols1 + j;
+    if (col >= ne01) {
+        if constexpr (gated) {
+            if (col < ncg*MMQ_FEW_NCOLS) {
+                ggml_cuda_pdl_sync();
+                quantize_mmq_few_store_q4_K(0.0f, packed, (zt_Q + c)*D + tid, col, ncg);
+            }
+        }
         return;
     }
 
-    dst += sequence*ne02*ne01*D + jt*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
+    const int64_t offset = sequence*ne02*ne01*D + jt*ne02*(ncols1*D) + zt_Q*D + (j*ne02 + c)*D + tid;
+    dst += offset;
 
     ggml_cuda_pdl_sync();
     // Load the partial result that needs a fixup
@@ -1416,7 +1433,14 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
     }
 
     // Write back final result:
-    *dst = fattn_normalize(dst_val, rowsum);
+    const float result = fattn_normalize(dst_val, rowsum);
+    if constexpr (gated) {
+        const float v = result * (1.0f / (1.0f + expf(-gate[offset])));
+        gated_dst[offset] = v;
+        quantize_mmq_few_store_q4_K(v, packed, (zt_Q + c)*D + tid, col, ncg);
+    } else {
+        *dst = result;
+    }
 }
 
 // General fixup kernel for the case where the number of blocks per tile is not uniform across tiles
@@ -1955,12 +1979,20 @@ void launch_fattn(
                     fixup_smem = bpt * sizeof(float4);
                 }
             }
+            const auto gate = ctx.fattn_gate;
+            if constexpr (DV == 128) {
+                if (gate.packed && ntiles_x*ncols1 >= gate.ncg*MMQ_FEW_NCOLS) {
+                    fixup = flash_attn_stream_k_fixup_uniform<DV, ncols1, ncols2, false, true>;
+                    ctx.fattn_gate = {};
+                }
+            }
             const ggml_cuda_kernel_launch_params launch_params =
                 ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, fixup_smem, main_stream);
             ggml_cuda_kernel_launch(fixup, launch_params,
                 (float *) KQV->data, dst_tmp_meta.ptr,
                  Q->ne[1], Q->ne[2], K->ne[2], nblocks_sk,
-                 gqa_ratio, bpt, fd0, fd1, fd2);
+                 gqa_ratio, bpt, fd0, fd1, fd2,
+                 gate.gate, gate.dst, gate.packed, gate.ncg);
         } else if (ntiles_dst % blocks_num.x != 0) {
             // General fixup for the cases where nblocks_stream_k < ntiles_dst.
             const int total_work = ntiles_KV * ntiles_dst;

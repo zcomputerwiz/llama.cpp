@@ -1760,6 +1760,14 @@ struct ggml_backend_cuda_context {
             reset_key();
         }
     } mmq_few_src1_cache;
+
+    // Set by a fusion for the next FLASH_ATTN_EXT: its last kernel can also store result*sigmoid(gate) and the quantized values, it then resets this.
+    struct fattn_gate_state {
+        const float * gate   = nullptr;
+        float *       dst    = nullptr;
+        int4 *        packed = nullptr; // see ggml_cuda_mmq_few_src1_dst
+        int           ncg    = 0;
+    } fattn_gate;
 };
 
 struct ggml_cuda_mm_fusion_args_host {
