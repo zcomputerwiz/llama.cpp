@@ -17752,6 +17752,8 @@ static void ggml_vk_restore_weight_order(const ggml_tensor * tensor) {
     VK_CHECK(device->device.waitForFences({ fence }, true, UINT64_MAX), "restore_weight_order waitForFences", device);
     device->device.destroyFence(fence);
 
+    GGML_LOG_DEBUG("ggml_vulkan: %s goes back to the normal order, products with it get slower\n", t->name);
+
     const std::vector<uint8_t> normal = ggml_vk_read_reordered(t);
     ggml_vk_buffer_write(buf, vk_tensor_offset(t), normal.data(), normal.size());
     t->extra = nullptr;
@@ -19467,13 +19469,6 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     std::shared_lock<std::shared_mutex> weight_order_guard(ctx->device->weight_order_mutex);
-    while (const ggml_tensor * weights = ggml_vk_find_unreadable_weights(ctx->device, cgraph)) {
-        weight_order_guard.unlock();
-        ggml_vk_synchronize(ctx);
-        ggml_vk_restore_weight_order(weights);
-        weight_order_guard.lock();
-    }
-
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
     ctx->device->diag_prev_end = -1;
@@ -19490,20 +19485,32 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     vk_cached_graph * cached = nullptr;
     bool vk_graph_replay = false;
     bool vk_graph_capture = false;
+    bool same_graph = false;
     if (cgraph->n_nodes > 0 && ggml_vk_graph_reuse_enabled(ctx)) {
         cached = ggml_vk_graph_get(ctx, cgraph->nodes[0]);
         if (ggml_vk_graph_update_required(ctx, cgraph, cached)) {
             // a different graph: drop the old capture and allow capturing again
             ggml_vk_graph_retire(ctx, cached);
             cached->disabled = false;
-        } else if (!cached->disabled) {
-            if (!cached->warmup_complete) {
-                vk_graph_capture = true;
-            } else if (!cached->resources.cmd_buffers.empty() && !cached->in_flight) {
-                // a capture still in flight can't be submitted again, so record normally
-                vk_graph_replay = true;
+        } else {
+            same_graph = true;
+            if (!cached->disabled) {
+                if (!cached->warmup_complete) {
+                    vk_graph_capture = true;
+                } else if (!cached->resources.cmd_buffers.empty() && !cached->in_flight) {
+                    // a capture still in flight can't be submitted again, so record normally
+                    vk_graph_replay = true;
+                }
             }
         }
+    }
+
+    // the same graph with the same weight order was checked before
+    while (const ggml_tensor * weights = same_graph ? nullptr : ggml_vk_find_unreadable_weights(ctx->device, cgraph)) {
+        weight_order_guard.unlock();
+        ggml_vk_synchronize(ctx);
+        ggml_vk_restore_weight_order(weights);
+        weight_order_guard.lock();
     }
 
     if (vk_graph_replay && ggml_vk_graph_replay(ctx, cached)) {
