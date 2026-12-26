@@ -2088,38 +2088,10 @@ static void ggml_cuda_mul_mat_q_few_impl(ggml_backend_cuda_context & ctx, const 
         auto & cache = ctx.mmq_few_src1_cache;
         if (ctx.curr_stream_no == 0 && cache.dev_ptr && q_bytes <= cache.CAPACITY) {
             src1_q_ptr = cache.dev_ptr;
-            const size_t src1_bytes = ggml_nbytes(src1);
-            const bool hit = cache.src1_data == src1->data
-                && cache.src1_bytes == src1_bytes
-                && cache.src1_type == src1->type
-                && cache.ds_layout == ds_layout
-                && cache.nvfp4_order == nvfp4_order
-                && cache.ne10 == ne10
-                && cache.ne11 == ne11
-                && cache.ne12 == ne12
-                && cache.ne13 == ne13
-                && cache.s11 == s11
-                && cache.s12 == s12
-                && cache.s13 == s13
-                && cache.nunits == nunits
-                && cache.ncg == ncg;
-            if (!hit) {
+            if (!cache.matches(src1, ds_layout, nvfp4_order, nunits, ncg)) {
                 quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q_ptr, mmq_few_ds_layout(src0->type), nvfp4_order,
                     ne10, s11, s12, s13, ne11, ne12, ne13, stream);
-                cache.src1_data = src1->data;
-                cache.src1_bytes = src1_bytes;
-                cache.src1_type = src1->type;
-                cache.ds_layout = ds_layout;
-                cache.nvfp4_order = nvfp4_order;
-                cache.ne10 = ne10;
-                cache.ne11 = ne11;
-                cache.ne12 = ne12;
-                cache.ne13 = ne13;
-                cache.s11 = s11;
-                cache.s12 = s12;
-                cache.s13 = s13;
-                cache.nunits = nunits;
-                cache.ncg = ncg;
+                cache.set_key(src1, ds_layout, nvfp4_order, nunits, ncg);
             }
         } else {
             src1_q_pool.alloc(n_int4);
@@ -2226,6 +2198,34 @@ bool ggml_cuda_can_group_mul_mat_q_few(const ggml_tensor * mm, const int device)
         src1->ne[1] > MMQ_FEW_NCOLS && src1->ne[1] <= 2*MMQ_FEW_NCOLS && ggml_nrows(src0) == src0->ne[1] && ggml_nrows(src1) == src1->ne[1] &&
         src0->ne[0]/QK_K*(ggml_nrows(src0) + MMQ_FEW_EVEN_NROWS) < INT32_MAX/MMQ_FEW_MAX_MATS &&
         ggml_cuda_should_use_mmq_few(src0, src1, nullptr, mm, cc);
+}
+
+int4 * ggml_cuda_mmq_few_src1_dst(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_tensor * src1) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_CUDA_MMQ_FEW_PACK");
+        return value == nullptr || std::atoi(value) != 0;
+    }();
+    auto & cache = ctx.mmq_few_src1_cache;
+    if (!enabled || ctx.curr_stream_no != 0 || !cache.dev_ptr || src1->type != GGML_TYPE_F32 || !ggml_is_matrix(src1) || !ggml_is_contiguous(src1)) {
+        return nullptr;
+    }
+    int j = i;
+    while (j < cgraph->n_nodes && (ggml_is_empty(cgraph->nodes[j]) || cgraph->nodes[j]->op == GGML_OP_VIEW || cgraph->nodes[j]->op == GGML_OP_RESHAPE ||
+            cgraph->nodes[j]->op == GGML_OP_PERMUTE || cgraph->nodes[j]->op == GGML_OP_TRANSPOSE)) {
+        ++j;
+    }
+    const ggml_tensor * mm = j < cgraph->n_nodes ? cgraph->nodes[j] : nullptr;
+    if (!mm || mm->op != GGML_OP_MUL_MAT || !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) || mm->src[1] != src1 ||
+            !ggml_cuda_can_group_mul_mat_q_few(mm, ctx.device)) {
+        return nullptr;
+    }
+    const int nunits = src1->ne[0]/QK_K;
+    const int ncg    = mmq_few_ncg(src1->ne[1]);
+    if (int64_t(nunits)*ncg*MMQ_FEW_Q8_1_INT4*sizeof(int4) > cache.CAPACITY) {
+        return nullptr;
+    }
+    cache.set_key_pending(src1, (int) mmq_few_ds_layout(GGML_TYPE_Q4_K), false, nunits, ncg);
+    return cache.dev_ptr;
 }
 
 void ggml_cuda_mul_mat_q_few_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, const int nmms) {
@@ -2384,6 +2384,11 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 bool ggml_cuda_can_group_mul_mat_q_few(const ggml_tensor * mm, const int device) {
     GGML_UNUSED_VARS(mm, device);
     return false;
+}
+
+int4 * ggml_cuda_mmq_few_src1_dst(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_tensor * src1) {
+    GGML_UNUSED_VARS(ctx, cgraph, i, src1);
+    return nullptr;
 }
 
 void ggml_cuda_mul_mat_q_few_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, const int nmms) {

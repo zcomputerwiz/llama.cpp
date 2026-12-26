@@ -1665,8 +1665,51 @@ struct ggml_backend_cuda_context {
         int          nunits      = 0;
         int          ncg         = 0;
 
+        const void * pending     = nullptr; // src1_data once all writes of the current fusion are known
+
         void reset_key() {
             src1_data = nullptr;
+            pending   = nullptr;
+        }
+
+        bool matches(const ggml_tensor * src1, int layout, bool nvfp4, int n_units, int n_groups) const {
+            const size_t ts = ggml_type_size(src1->type);
+            return src1_data == src1->data && src1_bytes == ggml_nbytes(src1) && src1_type == src1->type &&
+                ds_layout == layout && nvfp4_order == nvfp4 && nunits == n_units && ncg == n_groups &&
+                ne10 == src1->ne[0] && ne11 == src1->ne[1] && ne12 == src1->ne[2] && ne13 == src1->ne[3] &&
+                s11 == src1->nb[1]/ts && s12 == src1->nb[2]/ts && s13 == src1->nb[3]/ts;
+        }
+
+        void set_key(const ggml_tensor * src1, int layout, bool nvfp4, int n_units, int n_groups) {
+            const size_t ts = ggml_type_size(src1->type);
+            src1_data   = src1->data;
+            src1_bytes  = ggml_nbytes(src1);
+            src1_type   = src1->type;
+            ds_layout   = layout;
+            nvfp4_order = nvfp4;
+            nunits      = n_units;
+            ncg         = n_groups;
+            ne10        = src1->ne[0];
+            ne11        = src1->ne[1];
+            ne12        = src1->ne[2];
+            ne13        = src1->ne[3];
+            s11         = src1->nb[1]/ts;
+            s12         = src1->nb[2]/ts;
+            s13         = src1->nb[3]/ts;
+        }
+
+        // For a fused kernel that writes src1 and its quantized values: the key becomes valid after the invalidation for this fusion.
+        void set_key_pending(const ggml_tensor * src1, int layout, bool nvfp4, int n_units, int n_groups) {
+            set_key(src1, layout, nvfp4, n_units, n_groups);
+            pending   = src1_data;
+            src1_data = nullptr;
+        }
+
+        void commit_pending() {
+            if (pending) {
+                src1_data = pending;
+                pending   = nullptr;
+            }
         }
 
         void invalidate_write(const ggml_tensor * tensor) {

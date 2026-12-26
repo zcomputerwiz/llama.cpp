@@ -4953,6 +4953,62 @@ struct test_rms_norm_add_rms_norm : public test_case {
     }
 };
 
+// a mul_mat right after the nodes that compute its src1, the CUDA backend can quantize src1 in the same kernel
+struct test_mul_mat_src1_pack : public test_case {
+    const std::string producer; // norm, silu, sigmoid or swiglu
+    const int64_t     k;
+    const int64_t     n;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SRC1_PACK";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(producer, k, n);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_src1_pack(std::string producer, int64_t k, int64_t n) : producer(producer), k(k), n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        ggml_set_name(a, "a");
+        ggml_tensor * src1;
+        if (producer == "norm") {
+            ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+            ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+            src1 = ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), w1), a);
+            src1 = ggml_mul(ctx, ggml_rms_norm(ctx, src1, 1e-5f), w2);
+        } else if (producer == "swiglu") {
+            src1 = ggml_swiglu_split(ctx, x, a);
+        } else {
+            src1 = ggml_mul(ctx, producer == "silu" ? ggml_silu(ctx, x) : ggml_sigmoid(ctx, x), a);
+        }
+        // the second mul_mat uses the same quantized src1
+        ggml_tensor * mm0 = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, 128), src1);
+        ggml_tensor * mm1 = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, 512), src1);
+        verify = { src1, mm0, mm1 };
+        if (gf) {
+            ggml_build_forward_expand(gf, mm0);
+            ggml_build_forward_expand(gf, mm1);
+        }
+        ggml_tensor * out = ggml_add(ctx, ggml_sum(ctx, mm0), ggml_sum(ctx, mm1));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_mul_mat_group : public test_case {
     const ggml_type type;
     const int64_t   k;
@@ -12910,6 +12966,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_Q4_K, k, n, {   33, 1000,   7,    0 }));
             test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_Q4_K, k, n, { 4999, 5000,   0,    0 }));
             test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_Q4_K, k, n, { 6144, 6100,  20,    0 }));
+        }
+    }
+
+    for (const char * producer : { "norm", "silu", "sigmoid", "swiglu" }) {
+        for (int64_t k : { 2048, 4096, 6656, 9984 }) {
+            for (int64_t n : { 1, 8, 9, 13, 16, 17 }) {
+                test_cases.emplace_back(new test_mul_mat_src1_pack(producer, k, n));
+            }
         }
     }
 

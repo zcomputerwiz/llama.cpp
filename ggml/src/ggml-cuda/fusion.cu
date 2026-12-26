@@ -3044,6 +3044,22 @@ static int ggml_cuda_try_fuse_mul_mat_group(ggml_backend_cuda_context * cuda_ctx
     return idxs[n - 1] - i;
 }
 
+// next: index of the node after dst
+static bool ggml_cuda_try_gated_pack(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int next, ggml_unary_op op,
+        const ggml_tensor * x, const ggml_tensor * g, ggml_tensor * dst) {
+    int4 * packed = ggml_cuda_can_gated_pack(op, x, g, dst) ? ggml_cuda_mmq_few_src1_dst(*cuda_ctx, cgraph, next, dst) : nullptr;
+    if (packed) {
+        ggml_cuda_op_gated_pack(*cuda_ctx, op, x, g, dst, packed);
+    }
+    return packed != nullptr;
+}
+
+bool ggml_cuda_try_compute_pack(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_tensor * node = cgraph->nodes[i];
+    return node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU && node->src[1] &&
+        ggml_cuda_try_gated_pack(cuda_ctx, cgraph, i + 1, GGML_UNARY_OP_SILU, node->src[0], node->src[1], node);
+}
+
 // the norm after a block, its residual and the norm before the next block: RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL
 static bool ggml_cuda_try_fuse_rms_norm_add_rms_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM ||
@@ -3079,7 +3095,8 @@ static bool ggml_cuda_try_fuse_rms_norm_add_rms_norm(ggml_backend_cuda_context *
     if (ggml_cuda_tensors_overlap(add, mul2)) {
         return false;
     }
-    ggml_cuda_op_rms_norm_add_rms_norm(*cuda_ctx, x, w1, a, w2, add, mul2, ggml_get_op_params_f32(rms1, 0), ggml_get_op_params_f32(rms2, 0));
+    int4 * packed = ggml_cuda_mmq_few_src1_dst(*cuda_ctx, cgraph, i + 5, mul2);
+    ggml_cuda_op_rms_norm_add_rms_norm(*cuda_ctx, x, w1, a, w2, add, mul2, ggml_get_op_params_f32(rms1, 0), ggml_get_op_params_f32(rms2, 0), packed);
     return true;
 }
 
@@ -3646,7 +3663,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        ggml_tensor * mul = cgraph->nodes[i + 1];
+        if (!ggml_cuda_try_gated_pack(cuda_ctx, cgraph, i + 2, ggml_get_unary_op(node), node->src[0], mul->src[0] == node ? mul->src[1] : mul->src[0], mul)) {
+            ggml_cuda_op_unary_mul(*cuda_ctx, node, mul);
+        }
         return 1;
     }
 

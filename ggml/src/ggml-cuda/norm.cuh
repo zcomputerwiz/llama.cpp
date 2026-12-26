@@ -22,7 +22,7 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
 bool ggml_cuda_can_fuse_rms_norm_add_rms_norm(const ggml_tensor * x, const ggml_tensor * w1, const ggml_tensor * a, const ggml_tensor * w2,
         const ggml_tensor * add, const ggml_tensor * mul2);
 void ggml_cuda_op_rms_norm_add_rms_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w1, const ggml_tensor * a,
-        const ggml_tensor * w2, ggml_tensor * add, ggml_tensor * mul2, float eps1, float eps2);
+        const ggml_tensor * w2, ggml_tensor * add, ggml_tensor * mul2, float eps1, float eps2, int4 * packed); // packed: see ggml_cuda_mmq_few_src1_dst
 
 void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
                                        ggml_tensor *               dst,

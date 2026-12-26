@@ -1,5 +1,6 @@
 #include "norm.cuh"
 #include "convert.cuh"
+#include "quantize-mmq-few.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -900,9 +901,10 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
 }
 
 // One block per row. All of x and a is read before the first write, so add and mul2 may use the same memory as x or a.
-template <int block_size, int vpt>
+// pack: also store mul2 quantized, the blocks after the last row store zeros.
+template <int block_size, int vpt, bool pack>
 static __global__ void rms_norm_add_rms_norm_f32(const float4 * x, const float4 * w1, const float4 * a, const float4 * w2,
-        float4 * add, float4 * mul2, const int ncols, const float eps1, const float eps2) {
+        float4 * add, float4 * mul2, const int ncols, const float eps1, const float eps2, const int nrows, int4 * packed) {
     ggml_cuda_pdl_lc();
     extern __shared__ float s_sum[];
 
@@ -910,6 +912,15 @@ static __global__ void rms_norm_add_rms_norm_f32(const float4 * x, const float4 
     const int64_t offset = (int64_t) blockIdx.x*ncols4;
 
     ggml_cuda_pdl_sync();
+
+    if constexpr (pack) {
+        if ((int) blockIdx.x >= nrows) {
+            for (int i = threadIdx.x; i < ncols4; i += block_size) {
+                quantize_mmq_few_store_q4_K(make_float4(0.0f, 0.0f, 0.0f, 0.0f), packed, i, blockIdx.x, gridDim.x/MMQ_FEW_NCOLS);
+            }
+            return;
+        }
+    }
 
     float4 v[vpt];
     float  sum = 0.0f;
@@ -950,7 +961,11 @@ static __global__ void rms_norm_add_rms_norm_f32(const float4 * x, const float4 
         const int i = threadIdx.x + k*block_size;
         if (i < ncols4) {
             const float4 m = w2[i];
-            mul2[offset + i] = make_float4(scale2*v[k].x*m.x, scale2*v[k].y*m.y, scale2*v[k].z*m.z, scale2*v[k].w*m.w);
+            const float4 r = make_float4(scale2*v[k].x*m.x, scale2*v[k].y*m.y, scale2*v[k].z*m.z, scale2*v[k].w*m.w);
+            mul2[offset + i] = r;
+            if constexpr (pack) {
+                quantize_mmq_few_store_q4_K(r, packed, i, blockIdx.x, gridDim.x/MMQ_FEW_NCOLS);
+            }
         }
     }
 }
@@ -974,19 +989,20 @@ bool ggml_cuda_can_fuse_rms_norm_add_rms_norm(const ggml_tensor * x, const ggml_
 }
 
 void ggml_cuda_op_rms_norm_add_rms_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w1, const ggml_tensor * a,
-        const ggml_tensor * w2, ggml_tensor * add, ggml_tensor * mul2, float eps1, float eps2) {
+        const ggml_tensor * w2, ggml_tensor * add, ggml_tensor * mul2, float eps1, float eps2, int4 * packed) {
     const int ncols = x->ne[0];
+    const int nrows = ggml_nrows(x);
     const auto launch = [&](auto kernel, const int block_size) {
-        const ggml_cuda_kernel_launch_params launch_params{ dim3(ggml_nrows(x), 1, 1), dim3(block_size, 1, 1), 32*sizeof(float), ctx.stream() };
+        const ggml_cuda_kernel_launch_params launch_params{ dim3(packed ? GGML_PAD(nrows, MMQ_FEW_NCOLS) : nrows, 1, 1), dim3(block_size, 1, 1), 32*sizeof(float), ctx.stream() };
         ggml_cuda_kernel_launch(kernel, launch_params, (const float4 *) x->data, (const float4 *) w1->data, (const float4 *) a->data,
-            (const float4 *) w2->data, (float4 *) add->data, (float4 *) mul2->data, ncols, eps1, eps2);
+            (const float4 *) w2->data, (float4 *) add->data, (float4 *) mul2->data, ncols, eps1, eps2, nrows, packed);
     };
     if (ncols <= 4*512) {
-        launch(rms_norm_add_rms_norm_f32<512, 1>, 512);
+        launch(packed ? rms_norm_add_rms_norm_f32<512, 1, true> : rms_norm_add_rms_norm_f32<512, 1, false>, 512);
     } else if (ncols <= 4*1024) {
-        launch(rms_norm_add_rms_norm_f32<1024, 1>, 1024);
+        launch(packed ? rms_norm_add_rms_norm_f32<1024, 1, true> : rms_norm_add_rms_norm_f32<1024, 1, false>, 1024);
     } else {
-        launch(rms_norm_add_rms_norm_f32<1024, 4>, 1024);
+        launch(packed ? rms_norm_add_rms_norm_f32<1024, 4, true> : rms_norm_add_rms_norm_f32<1024, 4, false>, 1024);
     }
 }
 

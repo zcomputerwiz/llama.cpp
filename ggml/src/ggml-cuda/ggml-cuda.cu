@@ -3691,6 +3691,7 @@ static bool ggml_cuda_eval_node(
         for (int k = i; k <= i + nodes_to_skip; ++k) {
             cuda_ctx->mmq_few_src1_cache.invalidate_write(cgraph->nodes[k]);
         }
+        cuda_ctx->mmq_few_src1_cache.commit_pending();
         i += nodes_to_skip;
         return false;
     }
@@ -3711,8 +3712,9 @@ static bool ggml_cuda_eval_node(
     GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-    bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+    bool ok = (!ggml_cuda_fusion_disabled() && ggml_cuda_try_compute_pack(cuda_ctx, cgraph, i)) || ggml_cuda_compute_forward(*cuda_ctx, node);
     cuda_ctx->mmq_few_src1_cache.invalidate_write(node);
+    cuda_ctx->mmq_few_src1_cache.commit_pending();
     if (ok && node->op == GGML_OP_ARGSORT) {
         ggml_cuda_expert_trace_node(*cuda_ctx, node);
     }

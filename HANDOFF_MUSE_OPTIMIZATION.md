@@ -198,3 +198,9 @@ Not worth building on the current code (`bbb9feb99`, dual 3090, c=16384, 14 prom
 - The kernel that adds the BF16 data of the peer GPU also waits for the peer's signal, instead of a separate wait kernel.
 - Server, 14 prompts, both changes: -1.6 % ms/round [-1.95, -1.33], same tokens. The norm alone: about -1 %. Qwen4 with DFlash: no change.
 - Did not help: signalling from the last block of the BF16 conversion kernel. `__threadfence_system()` in every block made rounds slower than separate launches, use `__threadfence()` between blocks.
+
+## Update (2026-12-26): src1 quantized by the kernel that computes it
+
+- The merged norm kernel and the SiLU, sigmoid and SwiGLU gates also store their result quantized for the next few-column Q4_K multiply (9 to 16 columns, GA10X). The multiply finds it in `mmq_few_src1_cache`, so the separate quantize launch is gone. `GGML_CUDA_MMQ_FEW_PACK=0` disables it.
+- Server, 14 prompts: -1.8 % ms/round [-2.15, -1.46], same tokens. Qwen4 with DFlash: no change.
+- Did not help: loading the partial results of the attention stream-K fixup 8 at a time (6.6 -> 7.0 us). It reads about 2 MB per launch, so it is probably limited by bandwidth.
