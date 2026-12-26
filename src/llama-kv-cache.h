@@ -288,6 +288,9 @@ public:
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
 private:
+    // step size of n_kv
+    uint32_t get_n_kv_pad() const;
+
     const llama_model & model;
     const llama_hparams & hparams;
 

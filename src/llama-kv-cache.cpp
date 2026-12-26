@@ -1448,12 +1448,17 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+uint32_t llama_kv_cache::get_n_kv_pad() const {
+    // each step builds the graphs of all batch sizes again, larger steps cost less than that for Muse
+    return model.arch == LLM_ARCH_MUSE_GLIMMER && n_seq_max == 1 ? 1024 : 256;
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
+    const uint32_t n_pad = get_n_kv_pad();
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
@@ -1536,7 +1541,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
+    const uint32_t n_pad_cur = get_n_kv_pad();
 
     uint32_t n_max = 0;
 
