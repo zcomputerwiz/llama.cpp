@@ -4955,7 +4955,7 @@ struct test_rms_norm_add_rms_norm : public test_case {
 
 // a mul_mat right after the nodes that compute its src1, the CUDA backend can quantize src1 in the same kernel
 struct test_mul_mat_src1_pack : public test_case {
-    const std::string producer; // norm, silu, sigmoid, swiglu, attn or attn_q (gated attention, F16 or quantized K and V)
+    const std::string producer; // norm, silu, sigmoid, swiglu or gated attention: attn, attn_mask, attn_mask_q (quantized K and V)
     const int64_t     k;
     const int64_t     n;
 
@@ -4992,10 +4992,10 @@ struct test_mul_mat_src1_pack : public test_case {
             src1 = ggml_mul(ctx, ggml_rms_norm(ctx, src1, 1e-5f), w2);
         } else if (producer == "swiglu") {
             src1 = ggml_swiglu_split(ctx, x, a);
-        } else if (producer == "attn" || producer == "attn_q") {
-            const bool    quantized = producer == "attn_q";
+        } else if (producer == "attn" || producer == "attn_mask" || producer == "attn_mask_q") {
+            const bool    quantized = producer == "attn_mask_q";
             const int64_t n_head    = k/128;
-            const int64_t n_kv      = quantized ? 2048 : 1024;
+            const int64_t n_kv      = quantized ? 2048 : producer == "attn_mask" ? 1024 : 64; // 64: too short to split a tile
             int64_t n_head_kv = n_head;
             while (n_head_kv % 2 == 0 && n_head/n_head_kv < 8) {
                 n_head_kv /= 2;
@@ -5003,7 +5003,9 @@ struct test_mul_mat_src1_pack : public test_case {
             ggml_tensor * q = ggml_permute(ctx, ggml_reshape_3d(ctx, x, 128, n_head, n), 0, 2, 1, 3);
             ggml_tensor * kc = ggml_new_tensor_3d(ctx, quantized ? GGML_TYPE_Q4_0 : GGML_TYPE_F16, 128, n_kv, n_head_kv);
             ggml_tensor * vc = ggml_new_tensor_3d(ctx, quantized ? GGML_TYPE_Q8_0 : GGML_TYPE_F16, 128, n_kv, n_head_kv);
-            src1 = ggml_flash_attn_ext(ctx, q, kc, vc, nullptr, 1.0f/sqrtf(128.0f), 0.0f, 0.0f);
+            // CUDA only computes several heads of a K/V head together if there is a mask
+            ggml_tensor * mask = producer == "attn" ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n);
+            src1 = ggml_flash_attn_ext(ctx, q, kc, vc, mask, 1.0f/sqrtf(128.0f), 0.0f, 0.0f);
             ggml_prec_set_acc(src1, GGML_PREC_F32);
             src1 = ggml_mul(ctx, ggml_reshape_2d(ctx, src1, k, n), ggml_sigmoid(ctx, a));
         } else {
@@ -12983,7 +12985,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    for (const char * producer : { "norm", "silu", "sigmoid", "swiglu", "attn", "attn_q" }) {
+    for (const char * producer : { "norm", "silu", "sigmoid", "swiglu", "attn", "attn_mask", "attn_mask_q" }) {
         for (int64_t k : { 2048, 4096, 6656, 9984 }) {
             for (int64_t n : { 1, 8, 9, 13, 16, 17 }) {
                 test_cases.emplace_back(new test_mul_mat_src1_pack(producer, k, n));
