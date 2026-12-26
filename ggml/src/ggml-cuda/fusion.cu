@@ -3,6 +3,7 @@
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
+#include "fwht.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "mmq.cuh"
@@ -3005,7 +3006,48 @@ static bool ggml_cuda_match_gdn_beta_gate(const ggml_cgraph * cgraph, int i, ggm
     return true;
 }
 
+// MUL_MAT nodes in a row with the same src1, e.g. the Q, K, V and gate projections of an attention layer
+static int ggml_cuda_try_fuse_mul_mat_group(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || !cuda_ctx->stream_context().concurrent_events.empty()) {
+        return 0;
+    }
+    const ggml_tensor * first = cgraph->nodes[i];
+
+    ggml_tensor * mms[MMQ_FEW_MAX_MATS];
+    int idxs[MMQ_FEW_MAX_MATS];
+    int n = 0;
+    for (int j = i; j < cgraph->n_nodes && n < MMQ_FEW_MAX_MATS; ++j) {
+        ggml_tensor * mm = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(mm)) {
+            continue;
+        }
+        if (mm->op != GGML_OP_MUL_MAT || !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) || mm->src[1] != first->src[1] ||
+                mm->src[0]->ne[0] != first->src[0]->ne[0] || mm->src[0]->op != GGML_OP_NONE || mm->src[0]->view_src ||
+                ggml_get_src_scale(mm, 0) || ggml_get_src_scale(mm, 1) || ggml_cuda_op_mul_mat_use_fwht(mm) ||
+                !ggml_cuda_can_group_mul_mat_q_few(mm, cuda_ctx->device)) {
+            break;
+        }
+        bool overlap = ggml_cuda_tensors_overlap(mm, mm->src[1]);
+        for (int k = 0; k < n; ++k) {
+            overlap = overlap || ggml_cuda_tensors_overlap(mm, mms[k]);
+        }
+        if (overlap) {
+            break;
+        }
+        mms[n]    = mm;
+        idxs[n++] = j;
+    }
+    if (n < 2) {
+        return 0;
+    }
+    ggml_cuda_mul_mat_q_few_group(*cuda_ctx, mms, n);
+    return idxs[n - 1] - i;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_mul_mat_group(cuda_ctx, cgraph, i)) {
+        return n;
+    }
     if (int n = ggml_cuda_try_fuse_hc_norm_pack(cuda_ctx, cgraph, i)) {
         return n;
     }

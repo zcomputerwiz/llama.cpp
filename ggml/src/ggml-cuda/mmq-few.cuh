@@ -9,6 +9,11 @@ void ggml_cuda_hc_norm_mm(ggml_backend_cuda_context & ctx, const ggml_tensor * m
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc,
         bool grouped_gate = false);
 
+// Up to MMQ_FEW_MAX_MATS MUL_MAT nodes with the same src1 and src0 row length in one launch, each of them must pass ggml_cuda_can_group_mul_mat_q_few.
+static constexpr int MMQ_FEW_MAX_MATS = 4;
+bool ggml_cuda_can_group_mul_mat_q_few(const ggml_tensor * mm, int device);
+void ggml_cuda_mul_mat_q_few_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * mms, int nmms);
+
 // Optional fusion: grouped Q4_K/Q5_K gate/up and GLU, or scalar weight scaling for NVFP4/F8_E4M3.
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion = nullptr);

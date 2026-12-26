@@ -4909,6 +4909,59 @@ struct test_situ : public test_case {
     }
 };
 
+// MUL_MAT nodes with the same src1, e.g. the Q, K, V and gate projections of an attention layer
+struct test_mul_mat_group : public test_case {
+    const ggml_type type;
+    const int64_t   k;
+    const int64_t   n;
+    const std::array<int64_t, 4> rows; // 0: unused
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_GROUP";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, k, n, rows);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_group(ggml_type type, int64_t k, int64_t n, std::array<int64_t, 4> rows) : type(type), k(k), n(n), rows(rows) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = nullptr;
+        for (int64_t m : rows) {
+            if (m > 0) {
+                ggml_tensor * mm = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, k, m), b);
+                verify.push_back(mm);
+            }
+        }
+        if (gf) {
+            // expand the products in a row
+            for (ggml_tensor * mm : verify) {
+                ggml_build_forward_expand(gf, mm);
+            }
+        }
+        for (ggml_tensor * mm : verify) {
+            ggml_tensor * sum = ggml_sum(ctx, mm);
+            out = out ? ggml_add(ctx, out, sum) : sum;
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the row L2 clip of Inkling 2: [x*w ->] l2_norm(x, t)*t [-> *f with one f per token]
 struct test_l2_clip : public test_case {
     const std::array<int64_t, 4> ne;
@@ -12802,6 +12855,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
     }
     test_cases.emplace_back(new test_situ({64, 2, 5}, 2.0f, 10.0f));
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        for (int64_t n : { 1, 8, 9, 16, 17 }) {
+            test_cases.emplace_back(new test_mul_mat_group(type, 2048, n, { 1024, 64, 64, 1024 }));
+        }
+    }
+    for (int64_t k : { 256, 2048, 6656 }) {
+        for (int64_t n : { 10, 16 }) {
+            test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_Q4_K, k, n, { 2048,  128, 128, 2048 }));
+            test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_Q4_K, k, n, {  128,  128,   0,    0 }));
+            test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_Q4_K, k, n, {   33, 1000,   7,    0 }));
+            test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_Q4_K, k, n, { 4999, 5000,   0,    0 }));
+            test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_Q4_K, k, n, { 6144, 6100,  20,    0 }));
+        }
+    }
+
     for (bool with_w : { false, true }) {
         for (bool with_f : { false, true }) {
             for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 24, 1, 1}, {128, 4, 7, 1}, {16, 24, 3, 1}, {1500, 2, 3, 2} }) {
