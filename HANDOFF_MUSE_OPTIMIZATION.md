@@ -191,3 +191,10 @@ Not worth building on the current code (`bbb9feb99`, dual 3090, c=16384, 14 prom
 - Muse builds the attention gate next to Q, K and V for batches of up to 16 tokens, so all 4 are grouped: 59.4 -> 36.7 us per layer in a kernel benchmark. FFN gate + up: 109.9 -> 106.9 us.
 - `GGML_CUDA_AR_PEER_POLL` default 25 -> 51. 103 is not faster.
 - Server, 14 prompts, both changes: -7.8 % ms/round [-8.8, -6.8]. Grouping alone: -6.6 % [-7.8, -5.5]. Qwen4 with DFlash: no change.
+
+## Update (2026-12-26): merged norms and peer waits
+
+- `RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL` (post norm, residual, next pre norm) runs in one kernel: 8.9 -> 5.7 us, 102 times per verify pass.
+- The kernel that adds the BF16 data of the peer GPU also waits for the peer's signal, instead of a separate wait kernel.
+- Server, 14 prompts, both changes: -1.6 % ms/round [-1.95, -1.33], same tokens. The norm alone: about -1 %. Qwen4 with DFlash: no change.
+- Did not help: signalling from the last block of the BF16 conversion kernel. `__threadfence_system()` in every block made rounds slower than separate launches, use `__threadfence()` between blocks.
