@@ -2170,7 +2170,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    graph_slot_select(ubatch.n_tokens);
+    graph_slot_select(ubatch.n_tokens, ubatch.has_embd() || ubatch.embd_row);
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -3361,7 +3361,7 @@ void llama_context::graph_res_reset() {
     }
 }
 
-void llama_context::graph_slot_select(uint32_t n_tokens) {
+void llama_context::graph_slot_select(uint32_t n_tokens, bool embd) {
     constexpr uint32_t n_tokens_max = 32;
     constexpr size_t   n_slots_max  = 8; // each scheduler reserves about 100 MB for the split inputs
 
@@ -3372,6 +3372,9 @@ void llama_context::graph_slot_select(uint32_t n_tokens) {
 
     if (n_tokens > n_tokens_max) {
         n_tokens = 0;
+    } else if (embd) {
+        // tokens and embeddings have different graphs
+        n_tokens += n_tokens_max;
     }
     if (n_tokens == graph_slot_n_tokens) {
         return;

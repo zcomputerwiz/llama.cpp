@@ -303,8 +303,8 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
-    // make the graph slot for this batch size the one in use
-    void graph_slot_select(uint32_t n_tokens);
+    // make the graph slot for this batch size and input type the one in use
+    void graph_slot_select(uint32_t n_tokens, bool embd);
 
     // the previous graphs can no longer be reused
     void graph_res_reset();
@@ -503,7 +503,7 @@ private:
     // Small batches of different sizes alternate in speculative decoding. Each size keeps its scheduler and graphs, so that a switch needs no rebuild.
     // The slot in use is swapped with the members above. The schedulers share the compute buffers.
     struct graph_slot {
-        uint32_t n_tokens = 0; // 0 = larger batches
+        uint32_t n_tokens = 0; // 0 = larger batches, more than 32 = embeddings
         uint64_t last_use = 0;
 
         ggml_backend_sched_ptr              sched;
