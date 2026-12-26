@@ -18,6 +18,12 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               mul_tensor,
                                      ggml_tensor *               add_tensor);
 
+// RMS_NORM -> MUL(w1) -> ADD(a) -> RMS_NORM -> MUL(w2), writes add and mul2. All tensors except the 1D weights are contiguous F32 with the shape of x.
+bool ggml_cuda_can_fuse_rms_norm_add_rms_norm(const ggml_tensor * x, const ggml_tensor * w1, const ggml_tensor * a, const ggml_tensor * w2,
+        const ggml_tensor * add, const ggml_tensor * mul2);
+void ggml_cuda_op_rms_norm_add_rms_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w1, const ggml_tensor * a,
+        const ggml_tensor * w2, ggml_tensor * add, ggml_tensor * mul2, float eps1, float eps2);
+
 void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
                                        ggml_tensor *               dst,
                                        ggml_tensor *               mul_tensor,

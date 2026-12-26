@@ -899,6 +899,97 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     });
 }
 
+// One block per row. All of x and a is read before the first write, so add and mul2 may use the same memory as x or a.
+template <int block_size, int vpt>
+static __global__ void rms_norm_add_rms_norm_f32(const float4 * x, const float4 * w1, const float4 * a, const float4 * w2,
+        float4 * add, float4 * mul2, const int ncols, const float eps1, const float eps2) {
+    ggml_cuda_pdl_lc();
+    extern __shared__ float s_sum[];
+
+    const int     ncols4 = ncols / 4;
+    const int64_t offset = (int64_t) blockIdx.x*ncols4;
+
+    ggml_cuda_pdl_sync();
+
+    float4 v[vpt];
+    float  sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = threadIdx.x + k*block_size;
+        if (i < ncols4) {
+            v[k] = x[offset + i];
+            sum += v[k].x*v[k].x + v[k].y*v[k].y + v[k].z*v[k].z + v[k].w*v[k].w;
+        }
+    }
+    sum = block_reduce<block_reduce_method::SUM, block_size>(sum, s_sum);
+    const float scale1 = rsqrtf(sum / ncols + eps1);
+
+    sum = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = threadIdx.x + k*block_size;
+        if (i < ncols4) {
+            const float4 m = w1[i];
+            const float4 r = a[offset + i];
+            v[k].x = scale1*v[k].x*m.x + r.x;
+            v[k].y = scale1*v[k].y*m.y + r.y;
+            v[k].z = scale1*v[k].z*m.z + r.z;
+            v[k].w = scale1*v[k].w*m.w + r.w;
+            add[offset + i] = v[k];
+            sum += v[k].x*v[k].x + v[k].y*v[k].y + v[k].z*v[k].z + v[k].w*v[k].w;
+        }
+    }
+    if constexpr (block_size > WARP_SIZE) {
+        __syncthreads(); // s_sum is used again
+    }
+    sum = block_reduce<block_reduce_method::SUM, block_size>(sum, s_sum);
+    const float scale2 = rsqrtf(sum / ncols + eps2);
+
+#pragma unroll
+    for (int k = 0; k < vpt; k++) {
+        const int i = threadIdx.x + k*block_size;
+        if (i < ncols4) {
+            const float4 m = w2[i];
+            mul2[offset + i] = make_float4(scale2*v[k].x*m.x, scale2*v[k].y*m.y, scale2*v[k].z*m.z, scale2*v[k].w*m.w);
+        }
+    }
+}
+
+bool ggml_cuda_can_fuse_rms_norm_add_rms_norm(const ggml_tensor * x, const ggml_tensor * w1, const ggml_tensor * a, const ggml_tensor * w2,
+        const ggml_tensor * add, const ggml_tensor * mul2) {
+    if (x->ne[0] % 4 != 0 || x->ne[0] < 1024 || x->ne[0] > 4*4096 || ggml_nrows(x) > INT32_MAX) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, a, add, mul2 }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, x) || !ggml_is_contiguous(t) || (uintptr_t) t->data % 16 != 0) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * w : { w1, w2 }) {
+        if (w->type != GGML_TYPE_F32 || w->ne[0] != x->ne[0] || ggml_nrows(w) != 1 || !ggml_is_contiguous(w) || (uintptr_t) w->data % 16 != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ggml_cuda_op_rms_norm_add_rms_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * w1, const ggml_tensor * a,
+        const ggml_tensor * w2, ggml_tensor * add, ggml_tensor * mul2, float eps1, float eps2) {
+    const int ncols = x->ne[0];
+    const auto launch = [&](auto kernel, const int block_size) {
+        const ggml_cuda_kernel_launch_params launch_params{ dim3(ggml_nrows(x), 1, 1), dim3(block_size, 1, 1), 32*sizeof(float), ctx.stream() };
+        ggml_cuda_kernel_launch(kernel, launch_params, (const float4 *) x->data, (const float4 *) w1->data, (const float4 *) a->data,
+            (const float4 *) w2->data, (float4 *) add->data, (float4 *) mul2->data, ncols, eps1, eps2);
+    };
+    if (ncols <= 4*512) {
+        launch(rms_norm_add_rms_norm_f32<512, 1>, 512);
+    } else if (ncols <= 4*1024) {
+        launch(rms_norm_add_rms_norm_f32<1024, 1>, 1024);
+    } else {
+        launch(rms_norm_add_rms_norm_f32<1024, 4>, 1024);
+    }
+}
+
 void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               dst,
                                      ggml_tensor *               mul_tensor,

@@ -3044,7 +3044,49 @@ static int ggml_cuda_try_fuse_mul_mat_group(ggml_backend_cuda_context * cuda_ctx
     return idxs[n - 1] - i;
 }
 
+// the norm after a block, its residual and the norm before the next block: RMS_NORM -> MUL -> ADD -> RMS_NORM -> MUL
+static bool ggml_cuda_try_fuse_rms_norm_add_rms_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM ||
+            !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i + 2, i + 4 })) {
+        return false;
+    }
+    const ggml_tensor * rms1 = cgraph->nodes[i];
+    const ggml_tensor * mul1 = cgraph->nodes[i + 1];
+    ggml_tensor       * add  = cgraph->nodes[i + 2];
+    const ggml_tensor * rms2 = cgraph->nodes[i + 3];
+    ggml_tensor       * mul2 = cgraph->nodes[i + 4];
+    if (mul1->src[0] != rms1 || (add->src[0] == mul1) == (add->src[1] == mul1) || rms2->src[0] != add || mul2->src[0] != rms2) {
+        return false;
+    }
+    const ggml_tensor * x  = rms1->src[0];
+    const ggml_tensor * w1 = mul1->src[1];
+    const ggml_tensor * a  = add->src[0] == mul1 ? add->src[1] : add->src[0];
+    const ggml_tensor * w2 = mul2->src[1];
+    if (w1->op != GGML_OP_NONE || w2->op != GGML_OP_NONE || !ggml_cuda_can_fuse_rms_norm_add_rms_norm(x, w1, a, w2, add, mul2)) {
+        return false;
+    }
+    // a row may be written in place, but not over another row
+    for (const ggml_tensor * dst : { add, mul2 }) {
+        for (const ggml_tensor * src : { x, a }) {
+            if (dst->data != src->data && ggml_cuda_tensors_overlap(dst, src)) {
+                return false;
+            }
+        }
+        if (ggml_cuda_tensors_overlap(dst, w1) || ggml_cuda_tensors_overlap(dst, w2)) {
+            return false;
+        }
+    }
+    if (ggml_cuda_tensors_overlap(add, mul2)) {
+        return false;
+    }
+    ggml_cuda_op_rms_norm_add_rms_norm(*cuda_ctx, x, w1, a, w2, add, mul2, ggml_get_op_params_f32(rms1, 0), ggml_get_op_params_f32(rms2, 0));
+    return true;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_try_fuse_rms_norm_add_rms_norm(cuda_ctx, cgraph, i)) {
+        return 4;
+    }
     if (int n = ggml_cuda_try_fuse_mul_mat_group(cuda_ctx, cgraph, i)) {
         return n;
     }

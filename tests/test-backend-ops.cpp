@@ -4910,6 +4910,49 @@ struct test_situ : public test_case {
 };
 
 // MUL_MAT nodes with the same src1, e.g. the Q, K, V and gate projections of an attention layer
+// norm after a block, its residual and the norm before the next block
+struct test_rms_norm_add_rms_norm : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool residual_first;
+    const bool inplace; // add over the residual
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_ADD_RMS_NORM";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, residual_first, inplace);
+    }
+
+    test_rms_norm_add_rms_norm(std::array<int64_t, 4> ne, bool residual_first, bool inplace) : ne(ne), residual_first(residual_first), inplace(inplace) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * a  = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(x, "x");
+        ggml_set_name(a, "a");
+        ggml_tensor * cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), w1);
+        ggml_tensor * add = residual_first ? (inplace ? ggml_add_inplace(ctx, a, cur) : ggml_add(ctx, a, cur)) : ggml_add(ctx, cur, a);
+        ggml_tensor * mul = ggml_mul(ctx, ggml_rms_norm(ctx, add, 1e-2f), w2);
+        verify = { add, mul };
+        if (gf) {
+            // no other node between the two norms
+            ggml_build_forward_expand(gf, mul);
+        }
+        ggml_tensor * out = ggml_add(ctx, ggml_sum(ctx, add), ggml_sum(ctx, mul));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_mul_mat_group : public test_case {
     const ggml_type type;
     const int64_t   k;
@@ -12868,6 +12911,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_Q4_K, k, n, { 4999, 5000,   0,    0 }));
             test_cases.emplace_back(new test_mul_mat_group(GGML_TYPE_Q4_K, k, n, { 6144, 6100,  20,    0 }));
         }
+    }
+
+    for (int64_t n : { 64, 1024, 2048, 2052, 4096, 6656, 6658, 16384, 16388 }) {
+        test_cases.emplace_back(new test_rms_norm_add_rms_norm({ n, 16, 1, 1 }, false, false));
+        test_cases.emplace_back(new test_rms_norm_add_rms_norm({ n, 3, 5, 2 }, true, false));
+        test_cases.emplace_back(new test_rms_norm_add_rms_norm({ n, 7, 1, 1 }, true, true));
     }
 
     for (bool with_w : { false, true }) {
