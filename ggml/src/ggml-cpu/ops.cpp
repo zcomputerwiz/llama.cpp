@@ -12423,13 +12423,22 @@ static void ggml_compute_forward_causal_mask(const ggml_compute_params * params,
     const int64_t nk = dst->ne[0];
     GGML_ASSERT(ggml_is_vector(pos) && ggml_is_contiguous(pos) && pos->type == GGML_TYPE_I32);
     GGML_ASSERT(ggml_is_matrix(dst) && ggml_is_contiguous(dst) && dst->type == GGML_TYPE_F16);
-    GGML_ASSERT(pos->ne[0] == nk + dst->ne[1]);
+    const int64_t nq = dst->ne[1];
+    const int32_t n_swa = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS);
+    const bool has_tree = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1) != 0;
+    GGML_ASSERT(pos->ne[0] == nk + (has_tree ? 2 : 1)*nq);
     const auto * p = static_cast<const int32_t *>(pos->data);
     auto * mask = static_cast<ggml_fp16_t *>(dst->data);
     const auto drop = ggml_fp32_to_fp16(-INFINITY);
-    for (int64_t q = params->ith; q < dst->ne[1]; q += params->nth) {
+    for (int64_t q = params->ith; q < nq; q += params->nth) {
+        const int32_t  p_q  = p[nk+q];
+        const uint32_t tree = has_tree ? (uint32_t) p[nk+nq+q] : 0;
         for (int64_t k = 0; k < nk; ++k) {
-            mask[q*nk+k] = p[k] >= 0 && p[k] <= p[nk+q] ? 0 : drop;
+            // -1 is an empty cell, -(2 + j) is node j of a draft tree
+            const int32_t key = p[k];
+            const bool valid = key >= 0 ? key <= p_q && (n_swa <= 0 || p_q - key < n_swa) :
+                key <= -2 && key >= -33 && ((tree >> (-2 - key)) & 1);
+            mask[q*nk+k] = valid ? 0 : drop;
         }
     }
 }

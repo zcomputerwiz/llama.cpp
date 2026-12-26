@@ -985,6 +985,12 @@ struct server_slot {
 
         spec_is_replay = false;
 
+        // a request that stops during verification leaves its tree behind, the next prompt is not a tree
+        if (spec_tree.n_nodes > 1) {
+            llama_set_verify_tree(ctx_tgt, nullptr, 0);
+            spec_tree.n_nodes = 0;
+        }
+
         last_nl_pos    = 0;
         generated      = {};
         has_new_line   = false;
@@ -1831,6 +1837,8 @@ private:
         load_progress_data load_progress_spec  (this, "spec_model");
 
         const bool is_resume = sleeping;
+
+        init_gpu_failure_check();
 
         params_base = params;
         const auto output_limits = server_output_limits(params_base);
@@ -4094,6 +4102,7 @@ private:
                     SLT_ERR(slot, "got exception: %s\n", e.what());
                     send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
                     slot.release();
+                    slot.prompt_clear(); // the state after a failure cannot be trusted
                 }
             }
         }
@@ -4107,6 +4116,7 @@ private:
                 SLT_ERR(*slot, "got exception: %s\n", e.what());
                 send_error(*slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
                 slot->release();
+                slot->prompt_clear();
             }
         }
     }
@@ -4121,6 +4131,30 @@ private:
                 slot.prompt_clear();
             }
         }
+    }
+
+    int (*cuda_ar_poll_failures)() = nullptr;
+    int n_cuda_ar_poll_failures = 0;
+
+    void init_gpu_failure_check() {
+        auto * reg = ggml_backend_reg_by_name("CUDA");
+        cuda_ar_poll_failures = reg ? (int (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_ar_poll_failures") : nullptr;
+        n_cuda_ar_poll_failures = cuda_ar_poll_failures ? cuda_ar_poll_failures() : 0;
+    }
+
+    // throws if a GPU gave up waiting for the other one, everything computed since the last check can be wrong
+    void check_gpu_failure() {
+        const int n_failures = cuda_ar_poll_failures ? cuda_ar_poll_failures() : 0;
+        if (n_failures == n_cuda_ar_poll_failures) {
+            return;
+        }
+        n_cuda_ar_poll_failures = n_failures;
+        for (auto & slot : slots) {
+            if (!slot.is_processing()) {
+                slot.prompt_clear();
+            }
+        }
+        throw std::runtime_error("a GPU did not respond in time, please try again");
     }
 
     // @ngxson : for debugging only
@@ -4229,6 +4263,13 @@ private:
         }
 #endif
 
+        try {
+            check_gpu_failure();
+        } catch (const std::exception & e) {
+            SRV_ERR("%s\n", e.what());
+            abort_all_slots(e.what());
+        }
+
         // check if all slots are idle
         // a realtime slot waiting for audio has no work, the next audio control task wakes the loop
         {
@@ -4315,12 +4356,8 @@ private:
 
                 batch.render(off, n_tokens);
                 if (draft_async_active && off == 0) {
-                    static const bool draft_tree_env = [] {
-                        const char * value = std::getenv("LLAMA_MUSE_DRAFT_TREE");
-                        return value && std::atoi(value) != 0;
-                    }();
                     if (n_tokens == batch.size() && batch.size() == draft_async_n + 1) {
-                        if (draft_tree_env && draft_async_n == 15) {
+                        if (common_speculative_draft_async_is_tree(spec.get()) && draft_async_n == 15) {
                             static const int32_t dummy_parents[16] = { -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
                             llama_set_verify_tree(ctx_tgt, dummy_parents, 16);
                         }
@@ -4352,6 +4389,11 @@ private:
                             batch.tokens[1 + i].token   = slot.spec_draft[i];
                             batch.view.tokens[1 + i].id = slot.spec_draft[i];
                         }
+                    }
+                    if (!draft_async_prepared) {
+                        // the normal decode builds the masks, so it needs the real tree
+                        llama_set_verify_tree(ctx_tgt, draft_async_is_tree ? slot.spec_tree.parents : nullptr,
+                                draft_async_is_tree ? slot.spec_tree.n_nodes : 0);
                     }
                     if (draft_async_prepared) {
                         draft_async_tokens.resize(n_tokens);
@@ -5521,7 +5563,8 @@ private:
             {
                 std::string err;
 
-                if (n_batch == 1 && ret == 1) {
+                // a tree cannot be split into smaller batches
+                if ((n_batch == 1 || is_tree_batch) && ret == 1) {
                     // TODO: try to terminate only the largest active slot/sequence and continue with the rest
                     //       need to remove the tokens from the current batch too
                     err = "Context size has been exceeded.";
@@ -5540,6 +5583,10 @@ private:
 
                 if (!err.empty()) {
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
+
+                    if (is_tree_batch) {
+                        llama_set_verify_tree(ctx_tgt, nullptr, 0);
+                    }
 
                     for (auto & slot : slots) {
                         if (slot.is_processing()) {
@@ -5654,6 +5701,11 @@ private:
             }
 
             if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                if (!slot.task->need_sampling()) {
+                    llama_synchronize(ctx_tgt);
+                    check_gpu_failure();
+                }
+
                 if (slot.task->type == SERVER_TASK_TYPE_EMBEDDING) {
                     // prompt evaluated for embedding
                     send_embedding(slot, batch.view);
@@ -5704,6 +5756,7 @@ private:
             } else {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                check_gpu_failure();
             }
 
             slot.i_batch = -1;
@@ -5816,8 +5869,12 @@ private:
                     }
                     common_speculative_record_tree_result(spec.get(), tree_accept_mask, tree_target_next, slot.spec_tree.n_nodes);
                     // the GPU waits for this one, so it comes before the cleanup of the rejected cells
-                    common_speculative_process_tree(spec.get(), slot.id, accepted_rows, accepted_pos, n_accepted_nodes);
+                    const bool ok = common_speculative_process_tree(spec.get(), slot.id, accepted_rows, accepted_pos, n_accepted_nodes);
                     llama_commit_verify_tree(slot.ctx_tgt, slot.id, tree_accept_mask);
+                    if (!ok) {
+                        // the draft context would miss the accepted tokens
+                        throw std::runtime_error("failed to process the draft tree");
+                    }
                 } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
@@ -5830,6 +5887,8 @@ private:
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
+
+                check_gpu_failure();
 
                 GGML_ASSERT(accepted.size() >= 1);
 

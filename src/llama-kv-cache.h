@@ -142,6 +142,7 @@ public:
     void copy_layer_state(int32_t src_il, int32_t dst_il) override;
     void set_qwen4_kv_options(uint32_t bucket_size, int8_t lookahead) override;
     void set_verify_tree(const int32_t * parents, int32_t n_nodes);
+    bool has_verify_tree() const { return tree_n > 0; }
     void update_verify_tree(llama_seq_id seq_id, const llama_pos * pos, const int32_t * parents, int32_t n_nodes);
     void commit_verify_tree(llama_seq_id seq_id, uint32_t accept_mask);
     void seq_keep(llama_seq_id seq_id)                                                          override;

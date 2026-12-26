@@ -1284,6 +1284,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // block-internal attention
     bool causal_attn = false;
+    bool muse_tree = false; // verify a draft tree, set for Muse targets only
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
@@ -1332,6 +1333,13 @@ protected:
         n_embd_dec    = llama_model_n_embd(model_dft);
         n_embd_enc    = (int32_t) target_layer_ids_n * n_embd_tgt;
 
+        {
+            const char * value = std::getenv("LLAMA_MUSE_DRAFT_TREE");
+            char arch[32] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            muse_tree = value && std::atoi(value) != 0 && std::strcmp(arch, "muse-glimmer") == 0;
+        }
+
         // read the trained block size from the dflash.block_size metadata key
         block_size = 16;
         {
@@ -1376,10 +1384,11 @@ protected:
             }
         }
 
-        const int32_t n_draft_max = opt.n_draft_max;
+        // a block is decoded in one batch
+        const int32_t n_draft_max = std::max(1, std::min<int32_t>(opt.n_draft_max, (int32_t) llama_n_batch(ctx_dft) - 1));
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
-            LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
-                    __func__, this->params.n_max, this->params.n_min, block_size, n_draft_max);
+            LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d or the batch size %d -- clamping to %d\n",
+                    __func__, this->params.n_max, this->params.n_min, block_size, (int) llama_n_batch(ctx_dft), n_draft_max);
             this->params.n_max = std::min(this->params.n_max, n_draft_max);
             this->params.n_min = std::min(this->params.n_min, n_draft_max);
         }
@@ -2151,12 +2160,28 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         std::fwrite(&conf_rec_cur, sizeof(conf_rec_cur), 1, f);
     }
 
-    static bool draft_tree_enabled() {
-        static const bool enabled = [] {
-            const char * value = std::getenv("LLAMA_MUSE_DRAFT_TREE");
-            return value && std::atoi(value) != 0;
-        }();
-        return enabled;
+    // Models with recurrent state cannot verify a tree, only Muse is tested.
+    // The accepted path is copied to the draft context from the device features.
+    bool draft_tree_enabled() const {
+        return muse_tree && use_dev_features && n_seq == 1 && params.n_max == 15 && params.p_min <= 0.0f && fits_one_ubatch();
+    }
+
+    // the target verifies the block and the draft context decodes it in one ubatch
+    bool fits_one_ubatch() const {
+        const uint32_t n = params.n_max + 1;
+        return llama_n_batch(params.ctx_tgt) >= n && llama_n_ubatch(params.ctx_tgt) >= n &&
+               llama_n_batch(params.ctx_dft) >= n && llama_n_ubatch(params.ctx_dft) >= n;
+    }
+
+    // Backend penalties count the tokens of the rows before, so they need the final tokens of a linear draft.
+    static bool has_penalties(const common_speculative_draft_params & dp) {
+        return dp.penalty_last_n != 0 && (dp.penalty_repeat != 1.0f || dp.penalty_freq != 0.0f || dp.penalty_present != 0.0f);
+    }
+
+    // a cut tree is not a valid linear draft
+    bool use_tree(const common_speculative_draft_params & dp) const {
+        return draft_tree_enabled() && !(params.probabilistic && dp.result_q) && (dp.n_max <= 0 || dp.n_max >= params.n_max) &&
+               !has_penalties(dp);
     }
 
     // Best-first probability-maximizing 16-node tree from DFlash2's top-16 x 15 lattice.
@@ -2507,7 +2532,7 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         } else {
             const float * lattice = llama_get_embeddings_nextn(params.ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
-            if (draft_tree_enabled() && n_seq == 1 && !sample && params.p_min <= 0.0f && params.n_max == 15) {
+            if (use_tree(dp)) {
                 build_draft_tree_from_lattice(lattice, beg, n_block_tokens, dp);
             } else {
                 walk_lattice(seq_id, lattice, beg, 1, n_tok, 0, dp);
@@ -2535,9 +2560,9 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         bool selected;
         int32_t n_selected = params.n_max;
         const bool sample_dft = params.probabilistic && dparams[0].result_q;
-        const bool use_tree = draft_tree_enabled() && n_seq == 1 && !sample_dft && params.p_min <= 0.0f && params.n_max == 15;
+        const bool tree = use_tree(dparams[0]);
         draft_tree.n_nodes = 0;
-        const int ret = decode_lattice(params.n_max, sample_dft || use_tree, ids, selected,
+        const int ret = decode_lattice(params.n_max, sample_dft || tree, ids, selected,
                 params.n_min <= 7 ? &n_selected : nullptr);
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -2563,11 +2588,11 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || n_seq != 1 || !dparams[0].drafting ||
                 (dparams[0].n_max > 0 && dparams[0].n_max < params.n_max) ||
                 selector_top_k != 16 || params.p_min > 0.0f ||
-                params.n_max <= 0 || params.n_max > 15 || sample_dft) {
+                params.n_max <= 0 || params.n_max > 15 || sample_dft || has_penalties(dparams[0]) || !fits_one_ubatch()) {
             return COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED;
         }
-        const bool use_tree = draft_tree_enabled() && params.n_max == 15;
-        if (!use_tree && !dflash_gpu_greedy_enabled()) {
+        const bool tree = use_tree(dparams[0]);
+        if (!tree && !dflash_gpu_greedy_enabled()) {
             return COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED;
         }
 
@@ -2582,7 +2607,7 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
         }
 
-        if (use_tree) {
+        if (tree) {
             const int32_t ret = llama_decode_dflash_lattice_start(params.ctx_dft, batch.get());
             if (ret != 0) {
                 LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
@@ -5113,19 +5138,24 @@ enum common_speculative_draft_async_status common_speculative_draft_async_start(
 
     const int64_t t_start_us = ggml_time_us();
     const auto status = dflash2->draft_async_start(dparams, n_draft_expected);
+    if (status != COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED && !dflash2->gen_perf) {
+        dflash2->t_draft_us += ggml_time_us() - t_start_us;
+    }
     if (status == COMMON_SPECULATIVE_DRAFT_ASYNC_LAUNCHED) {
         dflash2->n_call_draft++;
         return status;
     }
     if (status == COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED) {
-        if (!dflash2->gen_perf) {
-            dflash2->t_draft_us += ggml_time_us() - t_start_us;
-        }
         dflash2->n_call_draft++;
         common_speculative_finalize_draft(spec, dflash2, 0, dparams[0]);
         dparams[0].drafting = false;
     }
     return status;
+}
+
+bool common_speculative_draft_async_is_tree(const common_speculative * spec) {
+    auto * dflash2 = common_speculative_single_dflash2(const_cast<common_speculative *>(spec));
+    return dflash2 && dflash2->async_is_tree;
 }
 
 void common_speculative_draft_async_finish(common_speculative * spec) {
@@ -5152,7 +5182,11 @@ bool common_speculative_process_tree(
         const llama_pos * pos,
         int32_t n_rows) {
     auto * dflash2 = common_speculative_single_dflash2(spec);
-    return dflash2 ? dflash2->process_tree(seq_id, rows, pos, n_rows) : false;
+    if (!dflash2) {
+        return false;
+    }
+    common_time_meas tm(dflash2->t_accept_us, !dflash2->gen_perf);
+    return dflash2->process_tree(seq_id, rows, pos, n_rows);
 }
 
 void common_speculative_record_tree_result(

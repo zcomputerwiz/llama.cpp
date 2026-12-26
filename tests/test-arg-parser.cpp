@@ -212,6 +212,11 @@ static void test(void) {
         const auto old_early = common_get_env("LLAMA_DMTP_DEVICE_STATE_EARLY");
         const auto old_p2p = common_get_env("GGML_CUDA_P2P");
         const auto old_queues = common_get_env("CUDA_SCALE_LAUNCH_QUEUES");
+        std::vector<std::pair<const char *, std::string>> old_speed;
+        for (const char * key : {"LLAMA_MUSE_CAUSAL_MASK", "LLAMA_MUSE_DRAFT_TREE", "LLAMA_MUSE_TREE_MLP", "GGML_CUDA_AR_PEER_POLL"}) {
+            old_speed.emplace_back(key, common_get_env(key));
+            common_set_env(key, "");
+        }
         common_set_env("LLAMA_DFLASH_STATE_PREFIX", "");
         argv = {"binary_name", "-m", "model.gguf", "-ngl", "999", "--host", "--no-dflash-state-prefix",
                 "--spec-type", "draft-dflash2", "-sm", "tensor"};
@@ -219,6 +224,9 @@ static void test(void) {
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), automatic, LLAMA_EXAMPLE_SERVER));
         assert(automatic.sampling.backend_sampling && automatic.meta_mtp_cache);
         assert(automatic.dflash_meta_async_copy && automatic.qwen4_indexer_indirect);
+        assert(automatic.cuda_ar_peer_slots && automatic.cuda_ar_fuse_add == true && automatic.kv_swa_f16);
+        assert(automatic.speculative.draft.n_max == 15 && automatic.n_parallel == 1);
+        assert(common_get_env("LLAMA_MUSE_DRAFT_TREE") == "1" && common_get_env("GGML_CUDA_AR_PEER_POLL") == "25");
         assert(common_get_env("LLAMA_DFLASH_STATE_PREFIX") == "1");
         assert(automatic.hostnames.at(0) == "--no-dflash-state-prefix");
 
@@ -227,17 +235,23 @@ static void test(void) {
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), legacy, LLAMA_EXAMPLE_SERVER));
         assert(!legacy.sampling.backend_sampling && !legacy.dflash_meta_async_copy);
         assert(!legacy.qwen4_indexer_indirect && legacy.cuda_moe_grouped_min == -1);
+        assert(!legacy.cuda_ar_peer_slots && !legacy.cuda_ar_fuse_add.has_value() && !legacy.kv_swa_f16);
+        assert(legacy.speculative.draft.n_max == 3 && legacy.n_parallel == -1);
         assert(legacy.startup_env.empty());
         argv.pop_back();
 
         argv.insert(argv.end(), {"--no-backend-sampling", "--no-meta-mtp-cache", "--no-dflash-meta-async-copy",
                                  "--no-qwen4-indexer-indirect", "--cuda-moe-grouped-min", "0",
-                                 "--no-dflash-state-prefix", "--no-dmtp-device-state-early"});
+                                 "--no-dflash-state-prefix", "--no-dmtp-device-state-early",
+                                 "--no-cuda-ar-peer-slots", "--no-cuda-ar-fuse-add", "--no-kv-swa-f16",
+                                 "--spec-draft-n-max", "7", "-np", "2"});
         common_params disabled;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), disabled, LLAMA_EXAMPLE_SERVER));
         assert(!disabled.sampling.backend_sampling && !disabled.meta_mtp_cache);
         assert(!disabled.dflash_meta_async_copy && !disabled.qwen4_indexer_indirect);
         assert(disabled.cuda_moe_grouped_min == 0);
+        assert(!disabled.cuda_ar_peer_slots && disabled.cuda_ar_fuse_add == false && !disabled.kv_swa_f16);
+        assert(disabled.speculative.draft.n_max == 7 && disabled.n_parallel == 2);
         assert(common_get_env("LLAMA_DFLASH_STATE_PREFIX") == "0");
         assert(common_get_env("LLAMA_DMTP_DEVICE_STATE_EARLY") == "0");
 
@@ -245,6 +259,9 @@ static void test(void) {
         common_set_env("LLAMA_DMTP_DEVICE_STATE_EARLY", old_early);
         common_set_env("GGML_CUDA_P2P", old_p2p);
         common_set_env("CUDA_SCALE_LAUNCH_QUEUES", old_queues);
+        for (const auto & [key, value] : old_speed) {
+            common_set_env(key, value);
+        }
     }
 
     {

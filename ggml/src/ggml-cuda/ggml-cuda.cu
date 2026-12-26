@@ -4383,6 +4383,14 @@ static bool ggml_backend_cuda_comm_graph_compute(
     if (event_graph && comm_ctx->event_graph_failed) {
         return false;
     }
+    if (ggml_cuda_ar_drop_poll(comm_ctx->ar_pipeline)) {
+        for (auto * backend : comm_ctx->backends) {
+            auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+            ggml_cuda_set_device(ctx->device);
+            CUDA_CHECK(cudaStreamSynchronize(ctx->stream()));
+            ++ctx->cuda_graph_invalidation_gen;
+        }
+    }
     const auto preparing = [](const auto & entry) {
         return entry.preparation.valid() &&
             entry.preparation.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
@@ -6444,6 +6452,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_set_ar_peer_slots") == 0) {
         return (void *)ggml_cuda_ar_set_peer_slots;
+    }
+    if (strcmp(name, "ggml_backend_cuda_ar_poll_failures") == 0) {
+        return (void *)ggml_cuda_ar_poll_failures;
     }
     return nullptr;
 }

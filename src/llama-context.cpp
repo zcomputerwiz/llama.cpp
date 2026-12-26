@@ -6023,6 +6023,25 @@ bool llama_context::decode_prepare(const llama_batch_ext & batch_inp) {
         return false;
     }
 
+    auto * t_causal     = ggml_graph_get_tensor(res->get_gf(), "muse_causal_positions");
+    auto * t_causal_swa = ggml_graph_get_tensor(res->get_gf(), "muse_causal_positions_swa");
+
+    // decode_launch can only patch the tree into the masks that are built from the positions
+    const auto * iswa = dynamic_cast<const llama_kv_cache_iswa *>(memory.get());
+    const auto * kv   = dynamic_cast<const llama_kv_cache *>(memory.get());
+    if ((iswa && iswa->get_base()->has_verify_tree()) || (kv && kv->has_verify_tree())) {
+        const auto has_tree_tail = [&](const ggml_tensor * t, const llama_kv_cache_context * cache) {
+            return t && t->ne[0] == (int64_t) cache->get_n_kv() + 2*(int64_t) ubatch.n_tokens;
+        };
+        const auto * ictx = dynamic_cast<const llama_kv_cache_iswa_context *>(mctx.get());
+        if (!ictx || !has_tree_tail(t_causal, ictx->get_base()) || !has_tree_tail(t_causal_swa, ictx->get_swa())) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                memory->seq_rm(ubatch.seq_id[i][0], ubatch.pos[i], -1);
+            }
+            return false;
+        }
+    }
+
     verify_prep.valid         = true;
     verify_prep.n_tokens_all  = n_tokens_all;
     verify_prep.n_outputs_all = n_outputs_all;
@@ -6030,8 +6049,8 @@ bool llama_context::decode_prepare(const llama_batch_ext & batch_inp) {
     verify_prep.ubatch        = ubatch;
     verify_prep.res           = res;
     verify_prep.t_pos         = ggml_graph_get_tensor(res->get_gf(), "inp_pos");
-    verify_prep.t_causal[0]   = ggml_graph_get_tensor(res->get_gf(), "muse_causal_positions");
-    verify_prep.t_causal[1]   = ggml_graph_get_tensor(res->get_gf(), "muse_causal_positions_swa");
+    verify_prep.t_causal[0]   = t_causal;
+    verify_prep.t_causal[1]   = t_causal_swa;
     return true;
 }
 

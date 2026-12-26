@@ -938,6 +938,21 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (!configured.count("LLAMA_ARG_QWEN4_INDEXER_INDIRECT")) {
             params.qwen4_indexer_indirect = true;
         }
+        if (!configured.count("LLAMA_ARG_CUDA_AR_PEER_SLOTS")) {
+            params.cuda_ar_peer_slots = true;
+        }
+        if (!params.cuda_ar_fuse_add.has_value() && !std::getenv("GGML_CUDA_AR_FUSE_ADD")) {
+            params.cuda_ar_fuse_add = true;
+        }
+        if (!configured.count("LLAMA_ARG_KV_SWA_F16")) {
+            params.kv_swa_f16 = true;
+        }
+        if (!configured.count("LLAMA_ARG_SPEC_DRAFT_N_MAX")) {
+            params.speculative.draft.n_max = 15; // clamped to the block size of the draft model
+        }
+        if (params.n_parallel < 0) {
+            params.n_parallel = 1; // the overlapped draft and the draft tree need a single sequence
+        }
         if (params.cuda_moe_grouped_min < 0 && !std::getenv("GGML_CUDA_MOE_GROUPED_MIN")) {
             params.cuda_moe_grouped_min = 4;
         }
@@ -952,6 +967,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         set_default("LLAMA_DFLASH_STATE_PREFIX", "1");
         set_default("LLAMA_DFLASH_GPU_GREEDY", "1");
         set_default("LLAMA_DMTP_DEVICE_STATE_EARLY", "1");
+        set_default("LLAMA_MUSE_CAUSAL_MASK", "1");
+        set_default("LLAMA_MUSE_DRAFT_TREE", "1");
+        set_default("LLAMA_MUSE_TREE_MLP", "1");
+        set_default("GGML_CUDA_AR_PEER_POLL", "25");
         set_default("GGML_CUDA_P2P", "1");
         set_default("CUDA_SCALE_LAUNCH_QUEUES", "4x");
     }
@@ -3210,7 +3229,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_startup());
     add_opt(common_arg(
         {"--muse-causal-mask"}, {"--no-muse-causal-mask"},
-        "expand Muse single-sequence dense attention masks from KV positions on the backend (experimental, default: off)",
+        "expand Muse single-sequence dense attention masks from KV positions on the backend (default on for tensor-split DFlash2)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_CAUSAL_MASK"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
@@ -3429,7 +3448,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cuda-ar-peer-slots"},
         {"--no-cuda-ar-peer-slots"},
-        "use alternating outbound buffers for 32 and 208 KiB CUDA peer reductions",
+        "use alternating outbound buffers for small CUDA peer reductions (default on for tensor-split DFlash2)",
         [](common_params & params, bool value) {
             params.cuda_ar_peer_slots = value;
         }
@@ -3493,7 +3512,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cuda-ar-fuse-add"},
         {"--no-cuda-ar-fuse-add"},
-        "fuse eligible residual and Qwen4 hyper-connection ops into captured CUDA P2P AllReduce",
+        "fuse eligible residual and Qwen4 hyper-connection ops into captured CUDA P2P AllReduce (default on for tensor-split DFlash2)",
         [](common_params & params, bool value) {
             params.cuda_ar_fuse_add = value;
         }

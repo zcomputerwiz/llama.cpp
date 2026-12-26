@@ -40,7 +40,7 @@ On Windows, standalone `llama-server` requests Above Normal process priority at 
 
 ### Tensor-split DFlash2 defaults
 
-Using `-sm tensor --spec-type draft-dflash2` selects the dual-GPU defaults. Use `--no-tensor-dflash-defaults` to skip the additions in this table. This preserves explicit settings and existing backend defaults. The positive form `--tensor-dflash-defaults` forces the profile. Select loop depth, prefill tail, context size, cache types, and draft depth separately.
+Using `-sm tensor --spec-type draft-dflash2` selects the dual-GPU defaults. Use `--no-tensor-dflash-defaults` to skip the additions in this table. This preserves explicit settings and existing backend defaults. The positive form `--tensor-dflash-defaults` forces the profile. Select loop depth, prefill tail, context size, and cache types separately. The draft depth defaults to 15 and is limited to the block size of the draft model.
 
 | Automatic setting | Disable |
 | --- | --- |
@@ -49,6 +49,14 @@ Using `-sm tensor --spec-type draft-dflash2` selects the dual-GPU defaults. Use 
 | Bounded hidden-state copies and early device updates | `--no-dflash-state-prefix`, `--no-dmtp-device-state-early` |
 | Grouped MoE down and gate/up kernels from four tokens | `--cuda-moe-grouped-min 0`, `--cuda-moe-grouped-glu-min 0` |
 | Peer access and 4x CUDA launch queues | `--no-cuda-p2p`, `--no-cuda-launch-queues` |
+| One slot, required for the overlapped draft | `-np N` |
+| Small peer reductions through alternating buffers, with GPU polling for 25 of 26 of them | `--no-cuda-ar-peer-slots`, `GGML_CUDA_AR_PEER_POLL=0` |
+| Residual adds fused into the reductions | `--no-cuda-ar-fuse-add` |
+| F16 cache for sliding window layers | `--no-kv-swa-f16` |
+| Muse: attention masks built on the GPU | `--no-muse-causal-mask` |
+| Muse: 16-node draft tree with a learned acceptance model | `LLAMA_MUSE_DRAFT_TREE=0`, `LLAMA_MUSE_TREE_MLP=0` |
+
+If a GPU does not answer the other one within about a second, for example because another program blocks it, the server fails the current requests, turns GPU polling off, and keeps running.
 
 CUDA runtime and graph environment switches apply to the process at startup. Restart the server to change them. Existing environment settings take precedence over automatic values. Explicit command-line switches override those settings. Peer access for model buffers and direct AllReduce transfers are separate options.
 

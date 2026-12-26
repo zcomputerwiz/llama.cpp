@@ -44,6 +44,12 @@ bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * pipeline);
 void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2], int from, bool boundary);
 // Abort if a device-side peer wait timed out, since its results are invalid.
 void ggml_cuda_ar_check_poll();
+
+// Number of peer wait timeouts, each one means invalid results. After the first call a timeout no longer aborts.
+int ggml_cuda_ar_poll_failures();
+
+// True once per pipeline after a timeout, the captured graphs then have to be rebuilt without polling.
+bool ggml_cuda_ar_drop_poll(ggml_cuda_ar_pipeline * pipeline);
 void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2]);
 cudaError_t ggml_cuda_ar_graph_reduce(
     ggml_cuda_ar_pipeline * pipeline,

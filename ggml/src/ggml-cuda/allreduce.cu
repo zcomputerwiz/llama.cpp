@@ -538,8 +538,12 @@ static __global__ void ggml_cuda_ar_add_post_kernel(
 // explicit before we overwrite host_buf[slot] for the new AR.
 static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
 
-// Set by the device when a peer wait times out. Kept until the process exits.
+// Set by the device when a peer wait times out. The buffer is kept until the process exits.
 static int * ggml_cuda_ar_poll_failed = nullptr;
+
+static std::atomic<bool> ggml_cuda_ar_poll_recover{false};  // the application checks ggml_cuda_ar_poll_failures()
+static std::atomic<bool> ggml_cuda_ar_poll_disabled{false}; // set by the first timeout
+static std::atomic<int>  ggml_cuda_ar_poll_n_failures{0};
 
 // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
 // Larger tensors are reduced by issuing multiple chunked launches.
@@ -1664,8 +1668,28 @@ bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * p) {
 
 void ggml_cuda_ar_check_poll() {
     if (ggml_cuda_ar_poll_failed && *(volatile int *) ggml_cuda_ar_poll_failed != 0) {
-        GGML_ABORT("timed out waiting for the peer GPU, unset GGML_CUDA_AR_PEER_POLL");
+        if (!ggml_cuda_ar_poll_recover) {
+            GGML_ABORT("timed out waiting for the peer GPU, unset GGML_CUDA_AR_PEER_POLL");
+        }
+        *(volatile int *) ggml_cuda_ar_poll_failed = 0;
+        if (!ggml_cuda_ar_poll_disabled.exchange(true)) {
+            GGML_LOG_ERROR("timed out waiting for the peer GPU, the results are invalid. GPU polling is now off\n");
+        }
+        ++ggml_cuda_ar_poll_n_failures;
     }
+}
+
+int ggml_cuda_ar_poll_failures() {
+    ggml_cuda_ar_poll_recover = true;
+    return ggml_cuda_ar_poll_n_failures;
+}
+
+bool ggml_cuda_ar_drop_poll(ggml_cuda_ar_pipeline * p) {
+    if (!ggml_cuda_ar_poll_disabled || p->graph_peer_poll == 0) {
+        return false;
+    }
+    p->graph_peer_poll = 0;
+    return true;
 }
 
 void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline * p, const cudaStream_t streams[2], int from, bool boundary) {
@@ -1976,6 +2000,12 @@ void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline *, const cudaStream_t[2], int
     GGML_ABORT("event graph is unavailable");
 }
 void ggml_cuda_ar_check_poll() {
+}
+int ggml_cuda_ar_poll_failures() {
+    return 0;
+}
+bool ggml_cuda_ar_drop_poll(ggml_cuda_ar_pipeline *) {
+    return false;
 }
 void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline *, const cudaStream_t[2]) {
     GGML_ABORT("event graph is unavailable");

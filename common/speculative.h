@@ -138,6 +138,9 @@ enum common_speculative_draft_async_status {
 enum common_speculative_draft_async_status common_speculative_draft_async_start(
         common_speculative * spec, int32_t & n_draft_expected);
 
+// True if the launched draft will be a tree. Valid until common_speculative_draft_async_finish.
+bool common_speculative_draft_async_is_tree(const common_speculative * spec);
+
 // Wait for an asynchronously launched DFlash2 draft and write its tokens into the registered draft vector.
 void common_speculative_draft_async_finish(common_speculative * spec);
 
