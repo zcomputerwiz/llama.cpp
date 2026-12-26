@@ -176,3 +176,11 @@ Related smaller ideas: run draft KV absorption inside the verify graph (no host 
 3. **`--cuda-ar-peer-slots` (pull) vs push mode (`bench_ar_modes.py`, 3 greedy coding prompts):** Essentially tied (`120.1` vs `120.6 t/s`, exact same `1,100` rounds / `4.19` mean len).
 4. **Other earlier reverted/rejected experiments (do not repeat):** `SLOTS=24` / `WIDE=0/1`, `temp=0.6` sampled-calibrated Model 1B MLP (`AUROC 0.9010` vs `0.9181`), weighted BCE variants (`AUROC 0.9179` tied), `LLAMA_MUSE_TREE_NGRAM_BOOST`, `LLAMA_DFLASH_GRAPH_CACHE_SLOTS=18` without fusion, relaxing `get_kv_bucket_size()` `<128K` cap on `c=16384`.
 5. **Optional zero-code-change flag for 116K+:** `LLAMA_QWEN4_KV_BUCKET=2048` hit `118.30 t/s` (`1,774` rds) vs `1024` at `110.64 t/s` (`1,886` rds). Keep `bucket=256` on `c=16384`.
+
+## Update (2026-12-26): draft lattice readback and GPU tree builder
+
+Not worth building on the current code (`bbb9feb99`, dual 3090, c=16384, 14 prompts).
+
+- The 425,984 byte lattice readback takes about 12 us of a 23-25 ms round, so a compact readback cannot give a visible gain.
+- Building the tree takes about 55 us on the CPU. Setting the last inputs and launching the verify takes about 200 us, which a GPU tree builder alone does not remove.
+- Adding 200 / 400 us between draft and verify made rounds 169 [122, 211] / 299 [252, 342] us longer (paired by round). So this time does count, but removing all of it would give about 1 %, and only if the verify is queued before the draft ends and the tree kernel and the copies to both GPUs cost nothing.
