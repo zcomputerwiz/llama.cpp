@@ -41,6 +41,9 @@ layout (binding = 0) readonly buffer A_WORDS {uint data_a_words[];};
 #define FOR(i, n) [[unroll]] for (uint i = 0; i < (n); ++i)
 #define FOR_COLS FOR(c, NUM_COLS)
 
+// The weights have the order that ggml_vk_reorder_weights makes: 4 words of each of 32 rows side by side, and each field starts a word.
+layout (constant_id = 4) const bool REORDERED = false;
+
 uint w[NUM_WORDS]; // the weight block
 uint odd;          // 1 if the block starts in the middle of the first word
 uint ib;           // the activation block
@@ -48,7 +51,31 @@ uint ib;           // the activation block
 int32_t t[NUM_COLS]; // sums of products
 int32_t m[NUM_COLS]; // sums of mins
 
+void load_block(const uint row, const uint block, const uint num_blocks) {
+    if (REORDERED) {
+        const uint r = row % 32, base = (row / 32 * num_blocks + block) * (8 * BLOCK_BYTES), full = BLOCK_BYTES / 4;
+        FOR(j, full) w[j] = data_a_words[base + (j / 4 < full / 4 ? j / 4 * 128 + r * 4 + j % 4 : j * 32 + r)];
+        if (NUM_WORDS > full) w[NUM_WORDS - 1] = data_a_words[base + full * 32 + r / 2];
+        odd = 0;
+    } else {
+        const uint ia = (row * num_blocks + block) * (BLOCK_BYTES / 2); // in 16-bit units
+        odd = (block * (BLOCK_BYTES / 2)) % 2; // the number of blocks in a row is even
+        FOR(j, NUM_WORDS) w[j] = data_a_words[ia / 2 + j];
+    }
+}
+
+// the scale of a block with an odd number of 16-bit words
+float half_word_scale() {
+#if defined(DATA_A_Q3_K)
+    const uint i = 27;
+#else
+    const uint i = REORDERED ? NUM_WORDS - 1 : 0;
+#endif
+    return unpackHalf2x16(w[i] >> (16 * (REORDERED ? gl_SubgroupInvocationID % 2 : odd))).x;
+}
+
 uint field(const uint i) {
+    if (REORDERED) return w[i];
     return uint(((uint64_t(w[i + 1]) << 32) | w[i]) >> (FIELD_SHIFT + 16 * odd));
 }
 

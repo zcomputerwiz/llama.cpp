@@ -4505,7 +4505,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         device->subgroup_min_size <= 32 && device->subgroup_max_size >= 64 && device->subgroup_arithmetic && device->subgroup_ballot && device->subgroup_clustered) {
         const struct {
             ggml_type type;
-            const vk_mat_vec_shader (&variants)[3];
+            const vk_mat_vec_shader (&variants)[5];
         } shaders[] = {
             {GGML_TYPE_Q2_K,    arr_dmmv_q2_k_q8_x8},
             {GGML_TYPE_Q3_K,    arr_dmmv_q3_k_q8_x8},
@@ -4521,17 +4521,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             {GGML_TYPE_IQ3_S,   arr_dmmv_iq3_s_q8_x8},
         };
         for (const auto & shader : shaders) {
-            for (uint32_t i = 0; i < 3; ++i) {
-                const vk_mat_vec_shader & v = shader.variants[i];
-                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_row[shader.type][i], v.name, v.len, v.data, "main", mul_mat_vec_num_bindings,
-                                        sizeof(vk_mat_vec_push_constants), {32, 1, 1}, {128, 32, 2 * i + 4}, 1, true, true, 32);
+            for (uint32_t i = 0; i < 10; ++i) {
+                const vk_mat_vec_shader & v = shader.variants[i % 5];
+                const uint32_t reordered = i / 5, cols = std::max(1u, 2 * (i % 5));
+                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_row[shader.type][reordered][i % 5], v.name, v.len, v.data, "main", mul_mat_vec_num_bindings,
+                                        sizeof(vk_mat_vec_push_constants), {32, 1, 1}, {128, 32, cols, 0, reordered}, 1, true, true, 32);
             }
         }
 
         // a workgroup computes 16 columns, the dispatch computes all rows of 64 columns before it starts the next columns
 #define CREATE_MAT_VEC_COLS(TYPE, NAME) \
-        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_cols[TYPE], "mul_mat_vec_" #NAME "_q8_x8_cols", mul_mat_vec_ ## NAME ## _q8_x8_cols_len, mul_mat_vec_ ## NAME ## _q8_x8_cols_data, \
-                                "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {32, 16, 1}, {128, 32, 16, 64 / 16}, 1, true, true, 32);
+        for (uint32_t reordered : { 0, 1 }) \
+        ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_cols[TYPE][reordered], "mul_mat_vec_" #NAME "_q8_x8_cols", mul_mat_vec_ ## NAME ## _q8_x8_cols_len, mul_mat_vec_ ## NAME ## _q8_x8_cols_data, \
+                                "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {32, 16, 1}, {128, 32, 16, 64 / 16, reordered}, 1, true, true, 32);
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q2_0,    q2_0)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q2_K,    q2_k)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q3_K,    q3_k)
@@ -5726,6 +5728,7 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         const char* GGML_VK_DISABLE_GRAPH_OPTIMIZE = getenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
         device->disable_graph_optimize = GGML_VK_DISABLE_GRAPH_OPTIMIZE != nullptr;
+        device->disable_weight_reorder = getenv("GGML_VK_DISABLE_WEIGHT_REORDER") != nullptr;
         device->disable_narrow_mul_mat = getenv("GGML_VK_DISABLE_NARROW_MUL_MAT") != nullptr;
 
         bool fp16_storage = false;
@@ -9137,7 +9140,14 @@ static ggml_type ggml_vk_mat_vec_y_type(const ggml_tensor * b, bool indexed) {
     return widen ? GGML_TYPE_F32 : b->type;
 }
 
-// RDNA2 has separate shaders for 4 or more columns. They read pairs of weight blocks and interleaved columns of activations.
+static const char ggml_vk_reordered_tag = 0;
+
+// The weights of a reordered tensor have the order of load_block() in mul_mat_vecq_block.glsl. Only products that ggml_vk_can_use_reordered accepts can read it.
+static bool ggml_vk_is_reordered(const ggml_tensor * t) {
+    return (t->view_src ? t->view_src : t)->extra == &ggml_vk_reordered_tag;
+}
+
+// RDNA2 has separate shaders for 2 or more columns. They read pairs of weight blocks and interleaved columns of activations.
 static bool ggml_vk_mat_vec_supports_q8_x8(const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * dst) {
     return a->ne[0] % 512 == 0 && ggml_nrows(a) == a->ne[1] && ggml_nrows(b) == b->ne[1] && b->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 }
@@ -9146,7 +9156,7 @@ static bool ggml_vk_mat_vec_supports_q8_x8(const ggml_tensor * a, const ggml_ten
 static vk_pipeline ggml_vk_mat_vec_cols_pipeline(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * a = dst->src[0];
     const ggml_tensor * b = dst->src[1];
-    const vk_pipeline & pipeline = device->pipeline_mul_mat_vec_cols[a->type];
+    const vk_pipeline & pipeline = device->pipeline_mul_mat_vec_cols[a->type][ggml_vk_is_reordered(a)];
     if (!pipeline || b->ne[1] <= (a->type == GGML_TYPE_IQ4_XS ? 4 : mul_mat_vec_row_max_cols) || b->ne[1] > device->properties.limits.maxComputeWorkGroupCount[1] ||
         !ggml_vk_mat_vec_supports_q8_x8(a, b, dst) || !ggml_is_contiguous(b) || !ggml_vk_src1_prec_allows_q8(dst) ||
         !ggml_vk_should_use_mmvq(device, a->ne[1], b->ne[1], a->ne[0], a->type) ||
@@ -9158,7 +9168,7 @@ static vk_pipeline ggml_vk_mat_vec_cols_pipeline(const vk_device & device, const
 
 // The index in pipeline_mul_mat_vec_row for this number of columns.
 static uint32_t ggml_vk_mat_vec_row_index(int64_t cols) {
-    return (std::min<uint32_t>(cols, mul_mat_vec_max_cols) - 3) / 2;
+    return cols == 1 ? 0 : (std::min<uint32_t>(cols, mul_mat_vec_max_cols) + 1) / 2;
 }
 
 // Loads the code of the row shader that the next product will use, because the instruction cache does not hold all shaders of
@@ -9184,13 +9194,24 @@ static void ggml_vk_preload_row_pipeline(ggml_backend_vk_context * ctx, vk_conte
 }
 
 static vk_pipeline ggml_vk_mat_vec_row_pipeline(const vk_device & device, const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * dst) {
-    if (b->ne[1] < 4 || !ggml_vk_mat_vec_supports_q8_x8(a, b, dst)) {
+    // For one column the other shaders are a little faster, but products of the same input need the same format of the activations.
+    const bool has_reordered = device->weight_order_version != 0;
+    if ((b->ne[1] == 1 && !has_reordered) || !ggml_vk_mat_vec_supports_q8_x8(a, b, dst)) {
         return nullptr;
     }
     if (CEIL_DIV(a->ne[1], 32) * CEIL_DIV(b->ne[1], mul_mat_vec_max_cols) > device->properties.limits.maxComputeWorkGroupCount[0]) {
         return nullptr;
     }
-    return device->pipeline_mul_mat_vec_row[a->type][ggml_vk_mat_vec_row_index(b->ne[1])];
+    return device->pipeline_mul_mat_vec_row[a->type][ggml_vk_is_reordered(a)][ggml_vk_mat_vec_row_index(b->ne[1])];
+}
+
+static bool ggml_vk_can_use_reordered(const vk_device & device, const ggml_tensor * dst) {
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    if (dst->op != GGML_OP_MUL_MAT || a->view_src != nullptr || !ggml_vk_mat_vec_supports_q8_x8(a, b, dst) || !ggml_is_contiguous(b) || !ggml_vk_src1_prec_allows_q8(dst)) {
+        return false;
+    }
+    return b->ne[1] <= mul_mat_vec_row_max_cols ? ggml_vk_mat_vec_row_pipeline(device, a, b, dst) != nullptr : ggml_vk_mat_vec_cols_pipeline(device, dst) != nullptr;
 }
 
 // quantize_y is the pipeline that quantizes the activations, or null if the shader reads them directly
@@ -17647,7 +17668,116 @@ enum ggml_status ggml_backend_vk_buffer_init_tensor(ggml_backend_buffer_t buffer
     if (tensor->view_src != nullptr) {
         GGML_ASSERT(tensor->view_src->buffer->buft == buffer->buft);
     }
+    tensor->extra = nullptr;
     return GGML_STATUS_SUCCESS;
+}
+
+// Converts between the normal order and the order of load_block() in mul_mat_vecq_block.glsl.
+static void ggml_vk_reorder_weights(const ggml_tensor * t, const uint8_t * src, uint8_t * dst, bool restore) {
+    const size_t block_size = ggml_row_size(t->type, 256), num_blocks = t->ne[0] / 256, full = block_size / 4;
+    // these types start with a 16-bit scale, it goes to the end
+    const bool scale_first = block_size % 4 != 0 && t->type != GGML_TYPE_Q3_K;
+    ggml_vk_parallel_for(t->ne[1] / 32, [&](size_t group) {
+        for (size_t i = 0; i < 32 * num_blocks; i++) {
+            const size_t row = i / num_blocks, block = i % num_blocks;
+            const size_t normal = ((group * 32 + row) * num_blocks + block) * block_size, reordered = (group * num_blocks + block) * 32 * block_size;
+            const auto copy = [&](size_t a, size_t b, size_t size) {
+                memcpy(dst + (restore ? normal + a : reordered + b), src + (restore ? reordered + b : normal + a), size);
+            };
+            for (size_t j = 0; j < full; j++) {
+                copy(4 * j + (scale_first ? 2 : 0), 4 * (j / 4 < full / 4 ? j / 4 * 128 + row * 4 + j % 4 : j * 32 + row), 4);
+            }
+            if (block_size % 4 != 0) {
+                copy(scale_first ? 0 : 4 * full, 128 * full + 2 * row, 2);
+            }
+        }
+    });
+}
+
+static bool ggml_vk_should_reorder(const vk_device & device, const ggml_tensor * t) {
+    switch (t->type) {
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+            break;
+        default:
+            // the others are slower with 8 columns, or they have no shader for many columns
+            return false;
+    }
+    return !device->disable_weight_reorder && device->pipeline_mul_mat_vec_row[t->type][1][0] && ggml_vk_mmvq_type_ok(device, t->type) && ggml_vk_should_use_mmvq(device, t->ne[1], 1, t->ne[0], t->type) &&
+           t->view_src == nullptr && ggml_is_matrix(t) && ggml_is_contiguous(t) && t->ne[0] >= 1024 && t->ne[0] % 512 == 0 && t->ne[1] >= 32 && t->ne[1] % 32 == 0 &&
+           ggml_nbytes(t) <= device->properties.limits.maxStorageBufferRange;
+}
+
+static std::vector<uint8_t> ggml_vk_read_reordered(const ggml_tensor * t) {
+    vk_buffer buf = ((ggml_backend_vk_buffer_context *) t->buffer->context)->dev_buffer;
+    std::vector<uint8_t> reordered(ggml_nbytes(t)), normal(ggml_nbytes(t));
+    ggml_vk_buffer_read(buf, vk_tensor_offset(t), reordered.data(), reordered.size());
+    ggml_vk_reorder_weights(t, reordered.data(), normal.data(), true);
+    return normal;
+}
+
+// Reads bytes in the normal order. The caller holds weight_order_mutex.
+void ggml_vk_tensor_read(const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (ggml_vk_is_reordered(tensor)) {
+        const std::vector<uint8_t> normal = ggml_vk_read_reordered(tensor->view_src ? tensor->view_src : tensor);
+        memcpy(data, normal.data() + tensor->view_offs + offset, size);
+        return;
+    }
+    vk_buffer buf = ((ggml_backend_vk_buffer_context *) tensor->buffer->context)->dev_buffer;
+    ggml_vk_buffer_read(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
+}
+
+// For writes to a part of a tensor and for operations that need the normal order.
+static void ggml_vk_restore_weight_order(const ggml_tensor * tensor) {
+    if (!ggml_vk_is_reordered(tensor)) {
+        return;
+    }
+    ggml_tensor * t = const_cast<ggml_tensor *>(tensor->view_src ? tensor->view_src : tensor);
+    vk_buffer buf = ((ggml_backend_vk_buffer_context *) t->buffer->context)->dev_buffer;
+    const vk_device & device = buf->device;
+    std::unique_lock<std::shared_mutex> guard(device->weight_order_mutex);
+    if (!ggml_vk_is_reordered(t)) {
+        return;
+    }
+    // the fence also waits for all work that any context submitted before
+    vk::Fence fence = device->device.createFence({});
+    device->compute_queue->handle->submit({}, fence);
+    VK_CHECK(device->device.waitForFences({ fence }, true, UINT64_MAX), "restore_weight_order waitForFences", device);
+    device->device.destroyFence(fence);
+
+    const std::vector<uint8_t> normal = ggml_vk_read_reordered(t);
+    ggml_vk_buffer_write(buf, vk_tensor_offset(t), normal.data(), normal.size());
+    t->extra = nullptr;
+    device->weight_order_version++;
+}
+
+// A reordered source that its node cannot read, or null.
+static const ggml_tensor * ggml_vk_find_unreadable_weights(const vk_device & device, const ggml_cgraph * cgraph) {
+    if (device->weight_order_version == 0) {
+        return nullptr;
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_op_is_empty(node->op)) {
+            continue;
+        }
+        if (ggml_vk_is_reordered(node)) {
+            return node;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (node->src[j] && ggml_vk_is_reordered(node->src[j]) && (j != 0 || !ggml_vk_can_use_reordered(device, node))) {
+                return node->src[j];
+            }
+        }
+    }
+    return nullptr;
 }
 
 void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
@@ -17659,6 +17789,7 @@ void ggml_backend_vk_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_ten
         return;
     }
 
+    ggml_vk_restore_weight_order(tensor);
     uint32_t val32 = (uint32_t)value * 0x01010101;
     ggml_vk_buffer_memset(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, val32, size);
 }
@@ -17672,6 +17803,19 @@ void ggml_backend_vk_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor
         return;
     }
 
+    if (offset == 0 && size == ggml_nbytes(tensor) && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && ggml_vk_should_reorder(buf->device, tensor)) {
+        std::vector<uint8_t> reordered(size);
+        ggml_vk_reorder_weights(tensor, (const uint8_t *) data, reordered.data(), false);
+        ggml_vk_buffer_write(buf, vk_tensor_offset(tensor), reordered.data(), size);
+        if (!ggml_vk_is_reordered(tensor)) {
+            std::unique_lock<std::shared_mutex> guard(buf->device->weight_order_mutex);
+            tensor->extra = const_cast<char *>(&ggml_vk_reordered_tag);
+            buf->device->weight_order_version++;
+        }
+        return;
+    }
+
+    ggml_vk_restore_weight_order(tensor);
     ggml_vk_buffer_write(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
 }
 
@@ -17686,6 +17830,7 @@ void ggml_backend_vk_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_ten
         return;
     }
 
+    ggml_vk_restore_weight_order(tensor);
     ggml_vk_buffer_write_2d(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, stride_data, stride_tensor, size, n_copies);
 }
 
@@ -17699,7 +17844,8 @@ void ggml_backend_vk_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_
 
     vk_buffer buf = buf_ctx->dev_buffer;
 
-    ggml_vk_buffer_read(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, size);
+    std::shared_lock<std::shared_mutex> guard(buf->device->weight_order_mutex);
+    ggml_vk_tensor_read(tensor, data, offset, size);
 }
 
 void ggml_backend_vk_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset,
@@ -17714,6 +17860,14 @@ void ggml_backend_vk_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const gg
 
     vk_buffer buf = buf_ctx->dev_buffer;
 
+    std::shared_lock<std::shared_mutex> guard(buf->device->weight_order_mutex);
+    if (ggml_vk_is_reordered(tensor)) {
+        const std::vector<uint8_t> normal = ggml_vk_read_reordered(tensor->view_src ? tensor->view_src : tensor);
+        for (size_t i = 0; i < n_copies; i++) {
+            memcpy((uint8_t *) data + i * stride_data, normal.data() + tensor->view_offs + offset + i * stride_tensor, size);
+        }
+        return;
+    }
     ggml_vk_buffer_read_2d(buf, vk_tensor_offset(tensor) + tensor->view_offs + offset, data, stride_tensor, stride_data, size, n_copies);
 }
 
@@ -17722,7 +17876,7 @@ bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_
         return true;
     }
 
-    if (ggml_backend_buffer_is_vk(src->buffer)) {
+    if (ggml_backend_buffer_is_vk(src->buffer) && !ggml_vk_is_reordered(src) && !ggml_vk_is_reordered(dst)) {
         ggml_backend_vk_buffer_context * src_buf_ctx = (ggml_backend_vk_buffer_context *)src->buffer->context;
         ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
 
@@ -17748,6 +17902,7 @@ void ggml_backend_vk_buffer_set_tensor_n(ggml_backend_buffer_t buffer, ggml_tens
     VK_LOG_DEBUG("ggml_backend_vk_buffer_set_tensor_n(" << buffer << ", " << n_tensors << ")");
     std::vector<vk_buffer_region> regions(n_tensors);
     for (size_t i = 0; i < n_tensors; i++) {
+        ggml_vk_restore_weight_order(tensors[i]);
         regions[i] = { ggml_vk_tensor_dev_buffer(tensors[i]), vk_tensor_offset(tensors[i]) + tensors[i]->view_offs + offsets[i], const_cast<void *>(data[i]), sizes[i] };
     }
     ggml_vk_buffer_write_n(regions.data(), n_tensors);
@@ -17760,6 +17915,12 @@ void ggml_backend_vk_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const ggm
     VK_LOG_DEBUG("ggml_backend_vk_buffer_get_tensor_n(" << buffer << ", " << n_tensors << ")");
     std::vector<vk_buffer_region> regions(n_tensors);
     for (size_t i = 0; i < n_tensors; i++) {
+        if (ggml_vk_is_reordered(tensors[i])) {
+            for (size_t j = 0; j < n_tensors; j++) {
+                ggml_backend_vk_buffer_get_tensor(buffer, tensors[j], data[j], offsets[j], sizes[j]);
+            }
+            return;
+        }
         regions[i] = { ggml_vk_tensor_dev_buffer(tensors[i]), vk_tensor_offset(tensors[i]) + tensors[i]->view_offs + offsets[i], data[i], sizes[i] };
     }
     ggml_vk_buffer_read_n(regions.data(), n_tensors);
@@ -17770,7 +17931,7 @@ void ggml_backend_vk_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const ggm
 bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggml_tensor * const * srcs, ggml_tensor * const * dsts, size_t n_tensors) {
     VK_LOG_DEBUG("ggml_backend_vk_buffer_cpy_tensor_n(" << buffer << ", " << n_tensors << ")");
     for (size_t i = 0; i < n_tensors; i++) {
-        if (!ggml_backend_buffer_is_vk(srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer)) {
+        if (!ggml_backend_buffer_is_vk(srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer) || ggml_vk_is_reordered(srcs[i]) || ggml_vk_is_reordered(dsts[i])) {
             return false;
         }
     }
@@ -17943,6 +18104,11 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
 
+    if (ggml_vk_is_reordered(tensor)) {
+        ggml_vk_synchronize(ctx);
+        ggml_vk_restore_weight_order(tensor);
+    }
+
     vk_context cpy_ctx;
 
     // the transfer queue does not wait for earlier work of the compute queue, which may still read the tensor
@@ -18007,6 +18173,12 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
 
     ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor->buffer->context;
 
+    if (ggml_vk_is_reordered(tensor)) {
+        ggml_vk_synchronize(ctx);
+        ggml_backend_vk_buffer_get_tensor_2d(tensor->buffer, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
+
     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
 
     vk_buffer buf = buf_ctx->dev_buffer;
@@ -18060,7 +18232,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         return true;
     }
 
-    if (dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend_dst)) {
+    if (dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend_dst) || ggml_vk_is_reordered(src) || ggml_vk_is_reordered(dst)) {
         return false;
     }
 
@@ -19134,7 +19306,9 @@ static vk_cached_graph * ggml_vk_graph_get(ggml_backend_vk_context * ctx, const 
 }
 
 static bool ggml_vk_graph_update_required(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, vk_cached_graph * graph) {
-    const bool fusion_changed = graph->disable_fusion != ctx->device->disable_fusion;
+    const uint32_t weight_order_version = ctx->device->weight_order_version;
+    const bool fusion_changed = graph->disable_fusion != ctx->device->disable_fusion || graph->weight_order_version != weight_order_version;
+    graph->weight_order_version = weight_order_version;
     graph->disable_fusion = ctx->device->disable_fusion;
 
     // an unchanged uid means the graph wasn't rebuilt
@@ -19290,6 +19464,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     if (ctx->device->device_lost) {
         return GGML_STATUS_FAILED;
+    }
+
+    std::shared_lock<std::shared_mutex> weight_order_guard(ctx->device->weight_order_mutex);
+    while (const ggml_tensor * weights = ggml_vk_find_unreadable_weights(ctx->device, cgraph)) {
+        weight_order_guard.unlock();
+        ggml_vk_synchronize(ctx);
+        ggml_vk_restore_weight_order(weights);
+        weight_order_guard.lock();
     }
 
     ctx->device->diag_cgraph = nullptr;

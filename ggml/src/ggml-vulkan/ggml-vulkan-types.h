@@ -1000,10 +1000,10 @@ struct vk_device_struct {
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    // [type][4, 6 or 8 columns], null if the device does not use them
-    vk_pipeline pipeline_mul_mat_vec_row[GGML_TYPE_COUNT][3];
+    // [type][reordered weights][1, 2, 4, 6 or 8 columns], null if the device does not use them
+    vk_pipeline pipeline_mul_mat_vec_row[GGML_TYPE_COUNT][2][5];
     // for more columns, null if the device does not use it
-    vk_pipeline pipeline_mul_mat_vec_cols[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_mul_mat_vec_cols[GGML_TYPE_COUNT][2];
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
@@ -1246,6 +1246,10 @@ struct vk_device_struct {
     bool disable_host_visible_vidmem;
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
+    bool disable_weight_reorder;
+    // held exclusively to change the order of a tensor, shared to compute with it or to read it
+    std::shared_mutex weight_order_mutex;
+    std::atomic<uint32_t> weight_order_version { 0 }; // changes when a tensor gets another order, 0 if none ever did
     bool xe_fa_support {};
     bool disable_narrow_mul_mat;
 
@@ -1538,6 +1542,7 @@ struct vk_cached_graph {
     bool capture_aborted = false;
     // the device's fusion setting when the nodes were last compared, since a capture contains the fusion decisions
     bool disable_fusion = false;
+    uint32_t weight_order_version = 0;
     // the context's lookup count at this graph's last lookup, to find the least recently used graph
     uint64_t last_use = 0;
 
@@ -1581,8 +1586,8 @@ struct ggml_backend_vk_context {
     bool prealloc_y_last_k_padded {};
     // The row shaders in the order in which the graphs use them, for each number of columns (see ggml_vk_preload_row_pipeline).
     // row_pos is the next position in the current graph.
-    std::vector<vk_pipeline> row_pipelines[3];
-    std::array<size_t, 3>    row_pos {};
+    std::vector<vk_pipeline> row_pipelines[5];
+    std::array<size_t, 5>    row_pos {};
 
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;

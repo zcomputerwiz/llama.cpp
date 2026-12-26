@@ -159,7 +159,7 @@ void unpack_step(const uint i) {
 }
 
 void unpack_block() {
-    d.x = unpackHalf2x16(w[27] >> (16 * odd)).x;
+    d.x = half_word_scale();
     // 6 bits, the value 32 is zero
     FOR(k, 4) scale_bytes[k] = ((field(24 + k % 2) >> (4 * (k / 2))) & 0x0f0f0f0f) | (((field(26) >> (2 * k)) & 0x03030303) << 4);
     // the weights are 4 too high
@@ -221,7 +221,7 @@ void unpack_step(const uint i) {
 
 void unpack_block() {
 #if defined(DATA_A_IQ1_S)
-    d.x = 0.125 * unpackHalf2x16(w[0] >> (16 * odd)).x;
+    d.x = 0.125 * half_word_scale();
 #else
     d.x = 0.125 * unpackHalf2x16(bits(w[12], 12, 4) | (bits(w[12], 28, 4) << 4) | (bits(w[13], 12, 4) << 8) | (bits(w[13], 28, 4) << 12)).x;
 #endif
@@ -276,7 +276,7 @@ void unpack_step(const uint i) {
 }
 
 void unpack_block() {
-    d.x = unpackHalf2x16(w[0] >> (16 * odd)).x;
+    d.x = half_word_scale();
 #if defined(DATA_A_IQ3_XXS)
     d.x *= 0.25;
 #elif !defined(DATA_A_IQ3_S)
@@ -383,16 +383,12 @@ void main() {
     const uint part = subgroupBroadcastFirst(gl_SubgroupID);
     const uint num_blocks = p.ncols / 256;
 
-    uint ia = (min(row, p.stride_d - 1) * num_blocks + part) * (BLOCK_BYTES / 2); // in 16-bit units
-
     const uint first_col = group * TOTAL_COLS;
     const uint num_cols = min(TOTAL_COLS, p.ne12 - first_col);
     FOR(c, TOTAL_COLS) partial[part][c][gl_SubgroupInvocationID] = 0;
     [[dont_unroll]] for (uint i = part; i < num_blocks; i += SPLIT) {
         ib = first_col / NUM_COLS * num_blocks + i;
-        odd = (i * (BLOCK_BYTES / 2)) % 2; // the number of blocks in a row is even
-        FOR(j, NUM_WORDS) w[j] = data_a_words[ia / 2 + j];
-        ia += SPLIT * (BLOCK_BYTES / 2);
+        load_block(min(row, p.stride_d - 1), i, num_blocks);
         unpack_block();
         start = 0;
         FOR(k, 4) start = dot4(scale_bytes[k], 0x01010101, start);
