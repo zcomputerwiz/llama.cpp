@@ -101,7 +101,7 @@ llama-server -m target.gguf -md DFlash2.gguf \
 `--spec-draft-n-verify N` sends at most `N` draft tokens to the target. The drafted block keeps its size, because a smaller `--spec-draft-n-max` changes the input of the draft model.
 `--spec-draft-p-reach P` ends the draft when the estimated chance that the target accepts it up to the next token falls below `P`. The estimate does not use the token that is drawn, so sampled output stays unbiased.
 `--spec-draft-p-long P` sends the whole drafted block instead of `N` tokens when the estimated chance that the target accepts more than `N` tokens is at least `P`.
-These options save time when a larger verify batch costs more, for example with `--spec-draft-n-max 15 --spec-draft-n-verify 7 --spec-draft-p-reach 0.02 --spec-draft-p-long 0.4` on GPUs without cooperative matrix support.
+These options save time when a larger verify batch costs more, for example with `--spec-draft-n-max 15 --spec-draft-n-verify 7 --spec-draft-p-reach 0.05 --spec-draft-p-long 0.45` on GPUs without cooperative matrix support.
 
 With `--spec-draft-sampling probabilistic`, the draft samples the path with the request's temperature
 and top-p, and the target verifies it by rejection sampling.
