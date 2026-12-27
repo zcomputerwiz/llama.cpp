@@ -292,6 +292,10 @@ static void build_dflash2_selector(
     }
 
     packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
+    if (packed->ne[1] < n_tokens) {
+        // the rows that were not scored, see dflash_n_rows
+        packed = ggml_pad(ctx0, packed, 0, n_tokens - packed->ne[1], 0, 0);
+    }
     g.cb(packed, "dflash2_lattice", -1);
     res->t_h_nextn = packed;
     ggml_build_forward_expand(g.gf, packed);
@@ -323,7 +327,8 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     const int64_t n_blocks = ubatch.n_seqs_unq;
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
-    const int64_t tokens_per_block = n_tokens / n_blocks;
+    // the last layer can leave out the end of the block
+    const int64_t tokens_per_block = cur->ne[1] / n_blocks;
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const bool is_dmtp = hparams.dflash_mtp_prefix_rank > 0;
     int64_t tail_slots = hparams.dflash_tail_slots > 0 ? (int64_t) hparams.dflash_tail_slots : std::max<int64_t>(1, block_size - 2);

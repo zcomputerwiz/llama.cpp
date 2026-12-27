@@ -2228,6 +2228,10 @@ private:
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
+                // the compiled shaders stay in the process after a sleep
+                if (params_base.warmup && !is_resume && !params_base.embedding && llama_model_has_decoder(model_tgt) && !llama_model_has_encoder(model_tgt)) {
+                    common_speculative_warmup(params_base.speculative, ctx_tgt, params_base.n_parallel);
+                }
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
                 SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
@@ -5047,6 +5051,9 @@ private:
 
                         const bool spec_reject = slot.use_spec_rejection();
 
+                        const auto & sampling = slot.task->params.sampling;
+                        const bool use_top_p = sampling.mirostat == 0 && std::count(sampling.samplers.begin(), sampling.samplers.end(), COMMON_SAMPLER_TYPE_TOP_P) > 0;
+
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
                             /* .n_max    = */ n_draft_max,
@@ -5056,14 +5063,14 @@ private:
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp            = */ slot.active_temp,
-                            /* .seed            = */ slot.task->params.sampling.seed,
-                            /* .top_p           = */ slot.task->params.sampling.top_p,
-                            /* .min_p           = */ slot.task->params.sampling.min_p,
-                            /* .top_k           = */ slot.task->params.sampling.top_k,
-                            /* .penalty_last_n  = */ slot.task->params.sampling.penalty_last_n,
-                            /* .penalty_repeat  = */ slot.task->params.sampling.penalty_repeat,
-                            /* .penalty_freq    = */ slot.task->params.sampling.penalty_freq,
-                            /* .penalty_present = */ slot.task->params.sampling.penalty_present,
+                            /* .seed            = */ sampling.seed,
+                            /* .top_p           = */ use_top_p ? sampling.top_p : 1.0f,
+                            /* .min_p           = */ sampling.min_p,
+                            /* .top_k           = */ sampling.top_k,
+                            /* .penalty_last_n  = */ sampling.penalty_last_n,
+                            /* .penalty_repeat  = */ sampling.penalty_repeat,
+                            /* .penalty_freq    = */ sampling.penalty_freq,
+                            /* .penalty_present = */ sampling.penalty_present,
                         };
 
                         drafting.push_back(&slot);
@@ -6001,6 +6008,8 @@ private:
         int ret = 0;
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        bool spec_ok   = true;
+        bool spec_done = false;
         queue_tasks.yield_to_queue([&]() {
             if (reclaim_before_prefill && slots.size() == 1 && batch.view.size() > 16 &&
                     (slots.front().state == SLOT_STATE_PROCESSING_PROMPT || slots.front().state == SLOT_STATE_DONE_PROMPT)) {
@@ -6018,10 +6027,17 @@ private:
             } else {
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             }
+            if (ret == 0 && has_output && queue_device_state) {
+                device_state = common_speculative_queue_device_state(spec.get(), batch.view);
+            }
+            // before the sync, so that the drafter can queue its work behind the target
+            // the other drafters can share the compute buffers of the target
+            if (ret == 0 && spec && !is_tree_batch && !device_state && ctx_dft && !params_base.speculative.draft.ctx_mtp &&
+                    llama_model_dflash_variant(llama_get_model(ctx_dft)) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+                spec_ok   = common_speculative_process(spec.get(), batch.view);
+                spec_done = true;
+            }
             if (ret == 0 && has_output) {
-                if (queue_device_state) {
-                    device_state = common_speculative_queue_device_state(spec.get(), batch.view);
-                }
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -6099,20 +6115,19 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec && !is_tree_batch) {
-            bool ok = true;
+        if (spec && !is_tree_batch && !spec_done) {
             queue_tasks.yield_to_queue([&]() {
-                ok = device_state.has_value()
+                spec_ok = device_state.has_value()
                     ? (*device_state && common_speculative_finish_device_state(spec.get(), batch.view))
                     : common_speculative_process(spec.get(), batch.view);
             });
+        }
 
-            if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
+        if (!spec_ok) {
+            SRV_ERR("%s", "failed to process speculative batch\n");
 
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
-            }
+            // TODO: handle error
+            throw std::runtime_error("failed to process speculative batch");
         }
 
         // handle `n_cmpl > 1` tasks - when the main prompt is processed, activate all child tasks too

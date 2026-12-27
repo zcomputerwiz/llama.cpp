@@ -2166,12 +2166,12 @@ static void ggml_cuda_mul_mat_q_few_impl(ggml_backend_cuda_context & ctx, const 
         return;
     }
 
-    if (!ids && !fusion && src0->type == GGML_TYPE_Q4_K && ncg == 2 && ne12 == 1 && ne13 == 1 &&
+    if (!ids && !fusion && src0->type == GGML_TYPE_Q4_K && dst->type == GGML_TYPE_F32 && ncg == 2 && ne12 == 1 && ne13 == 1 &&
             launch_mul_mat_q_few_even_q4_K<1>(ctx, &dst, 1, src1_q_ptr, stream)) {
         return;
     }
 
-    if (!ids && !fusion && src0->type == GGML_TYPE_Q4_K && ncg == 2 && ne12 == 1 && ne13 == 1 && ne01 <= 512 && nunits >= 8 &&
+    if (!ids && !fusion && src0->type == GGML_TYPE_Q4_K && dst->type == GGML_TYPE_F32 && ncg == 2 && ne12 == 1 && ne13 == 1 && ne01 <= 512 && nunits >= 8 &&
             ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_AMPERE_GA10X &&
             mmq_few_split_k_enabled()) {
         const int n_row_tiles = (int) ((ne01 + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS);
@@ -2219,7 +2219,7 @@ static void ggml_cuda_mul_mat_q_few_impl(ggml_backend_cuda_context & ctx, const 
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ4_XS>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
         case GGML_TYPE_MXFP4:
-            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_MXFP4>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_MXFP4>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
         case GGML_TYPE_NVFP4:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_NVFP4>(src0, src1, dst, src1_q_ptr, nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);

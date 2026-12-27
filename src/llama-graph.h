@@ -875,6 +875,15 @@ public:
 
     std::map<llama_seq_id, llama_sampler *> samplers;
     std::map<llama_seq_id, ggml_tensor *> shard_inputs;
+
+    // call after the graph of the samplers is built
+    void save_inputs();
+
+private:
+    // see llama_sampler_backend_get_inputs
+    std::map<llama_seq_id, std::vector<std::vector<ggml_tensor *>>> inputs;
+    std::map<llama_seq_id, std::vector<llama_sampler *>> members; // the samplers of each chain
+    bool inputs_known = true;
 };
 
 //
@@ -1001,7 +1010,8 @@ struct llm_graph_params {
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
         if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset ||
-            cparams.dflash_max_tail != other.cparams.dflash_max_tail) {
+            cparams.dflash_max_tail    != other.cparams.dflash_max_tail ||
+            cparams.dflash_n_rows      != other.cparams.dflash_n_rows) {
             return false;
         }
 

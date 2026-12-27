@@ -1,18 +1,18 @@
 {
   "shaderc": {
-    "url": "https://codeload.github.com/google/shaderc/tar.gz/b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc",
-    "sha256": "b0f73c2f50df5f24e78fae6d04f1e95131c65ea3ea13fd8998a317a5d632a51f"
+    "url": "https://codeload.github.com/google/shaderc/tar.gz/a990be083b48bd2357fe0c2db553ca92ac125494",
+    "sha256": "bd9da3e86f6b36d3ad38daf8571066324fb424e112bf24de137617b0688992cd"
   },
   "glslang": {
-    "url": "https://codeload.github.com/KhronosGroup/glslang/tar.gz/e1b562a8bed273a02f30b59b66a5d499793cede5",
-    "sha256": "907174a24713c6202c146f164bf81783f1fbc79c8cb821a30f18f159eb980312"
+    "url": "https://codeload.github.com/KhronosGroup/glslang/tar.gz/d1af4663be4afac702c852479b233a93272165b9",
+    "sha256": "74806a9792383a064bff66be49fa205aaef241a13b4fb517ccb3a41b0a089413"
   },
   "spirv-tools": {
-    "url": "https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/ef96ed763b43b59b33b31b362f09a02b729fa1c9",
-    "sha256": "82c62146083fd558735a3171cf97cfc47903ca7d368482e87f94bd44883c0f00"
+    "url": "https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/bae21b0eccf2959ae63addd37723403a30eb1070",
+    "sha256": "a8dc95612d2d8f75b3b5a71030043f3bfb72e5038c446d6ca49a997b50482521"
   },
   "spirv-headers": {
-    "url": "https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/04fd3caa1e8267e4d95c806cad901181728e1006",
-    "sha256": "392f4801409aad9c4f1b77745f179952fd6264e4c8bd0fc1bc45dfa6807bf6d0"
+    "url": "https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/fb1379425b16e58dcbdda7be0f8604a7f5cdce78",
+    "sha256": "392a1bdee677e72186fa1bebca50231bc66a3c266ea3288a8aec5f2ff61e0074"
   }
 }

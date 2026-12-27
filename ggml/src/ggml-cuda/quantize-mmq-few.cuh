@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common-math.cuh"
 #include "common-reduce.cuh"
 #include "quantize.cuh"
 

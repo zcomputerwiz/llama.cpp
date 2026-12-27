@@ -252,29 +252,19 @@ static int32_t spec_sample_candidates(
     const float max_s = probs[best_idx];
     float sum = 0.0f;
     for (const int32_t k : sorted_idx) {
-        probs[k] = std::exp((probs[k] - max_s) / temp);
-        sum += probs[k];
+        probs[k] -= max_s;
+        sum += std::exp(probs[k] / temp);
     }
     if (1.0f / sum < p_min) {
         return -1;
-    }
-    const float inv_sum = 1.0f / sum;
-    for (const int32_t k : sorted_idx) {
-        probs[k] *= inv_sum;
     }
 
     if (!sample) {
         return best_idx;
     }
 
-    if (dp.min_p > 0.0f) {
-        const float p_cut = dp.min_p * probs[best_idx];
-        for (const int32_t k : sorted_idx) {
-            if (k != best_idx && probs[k] < p_cut) {
-                probs[k] = 0.0f;
-            }
-        }
-    }
+    // the target never keeps a token outside its top-p and min-p, so to draft one only costs acceptance
+    // both come before the temperature, as in the default sampler chain
     if (dp.top_p < 1.0f) {
         std::sort(sorted_idx.begin(), sorted_idx.end(), [&](int32_t a, int32_t b) {
             if (probs[a] != probs[b]) {
@@ -282,30 +272,35 @@ static int32_t spec_sample_candidates(
             }
             return ids[a] < ids[b];
         });
-        float cum = 0.0f;
-        bool cut = false;
+        float rest = 0.0f;
         for (const int32_t k : sorted_idx) {
-            if (cut || probs[k] <= 0.0f) {
-                probs[k] = 0.0f;
-            } else {
-                cum += probs[k];
-                if (cum >= dp.top_p) {
-                    cut = true;
-                }
+            rest += std::exp(probs[k]);
+        }
+        const float cut = (1.0f - dp.top_p) * rest;
+        for (const int32_t k : sorted_idx) {
+            const float p = std::exp(probs[k]);
+            if (k != best_idx && rest <= cut) {
+                probs[k] = -INFINITY;
+            }
+            rest -= p;
+        }
+    }
+    if (dp.min_p > 0.0f) {
+        const float s_cut = std::log(dp.min_p);
+        for (const int32_t k : sorted_idx) {
+            if (k != best_idx && probs[k] < s_cut) {
+                probs[k] = -INFINITY;
             }
         }
     }
-    if (dp.min_p > 0.0f || dp.top_p < 1.0f) {
-        float kept_sum = 0.0f;
-        for (const int32_t k : sorted_idx) {
-            kept_sum += probs[k];
-        }
-        if (kept_sum > 0.0f) {
-            const float inv = 1.0f / kept_sum;
-            for (const int32_t k : sorted_idx) {
-                probs[k] *= inv;
-            }
-        }
+
+    sum = 0.0f;
+    for (const int32_t k : sorted_idx) {
+        probs[k] = std::exp(probs[k] / temp);
+        sum += probs[k];
+    }
+    for (const int32_t k : sorted_idx) {
+        probs[k] /= sum;
     }
 
     // walk candidates by token id so a seed's draft stays independent of unordered top-k order
@@ -2036,6 +2031,15 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ false,
         });
+
+        if (this->params.n_verify > 0) {
+            this->params.n_verify = std::min(this->params.n_verify, this->params.n_max);
+            this->params.n_min    = std::min(this->params.n_min,    this->params.n_verify);
+            if (this->params.p_long <= 0.0f) {
+                this->n_max = this->params.n_verify;
+                llama_set_dflash_n_rows(this->params.ctx_dft, this->params.n_verify + 1);
+            }
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -2068,7 +2072,7 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             const char * value = std::getenv("LLAMA_DFLASH_DEVICE_SHADOW");
             return value && std::atoi(value) != 0;
         }();
-        if ((enabled || (shadow && steps == 6)) && n_seq == 1 && selector_top_k == 16 && !sample && params.p_min <= 0.0f && steps > 0 && steps <= 15) {
+        if ((enabled || (shadow && steps == 6)) && n_seq == 1 && selector_top_k == 16 && !sample && !has_draft_limits() && params.p_min <= 0.0f && steps > 0 && steps <= 15) {
             const int ret = llama_decode_dflash_greedy_n(params.ctx_dft, batch.get(), steps, ids, selected, n_selected);
             if (selected && !logged_gpu_greedy) {
                 SPC_INF("GPU greedy lattice active (%d steps)\n", steps);
@@ -2207,10 +2211,15 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         std::fwrite(&conf_rec_cur, sizeof(conf_rec_cur), 1, f);
     }
 
+    // the length of the draft depends on the scores, so the host has to walk the lattice
+    bool has_draft_limits() const {
+        return params.n_verify > 0 || params.p_reach > 0.0f || params.p_long > 0.0f;
+    }
+
     // Models with recurrent state cannot verify a tree, only Muse is tested.
     // The accepted path is copied to the draft context from the device features.
     bool draft_tree_enabled() const {
-        return muse_tree && use_dev_features && n_seq == 1 && params.n_max == 15 && params.p_min <= 0.0f && fits_one_ubatch();
+        return muse_tree && !has_draft_limits() && use_dev_features && n_seq == 1 && params.n_max == 15 && params.p_min <= 0.0f && fits_one_ubatch();
     }
 
     // the target verifies the block and the draft context decodes it in one ubatch
@@ -2508,11 +2517,37 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             dflash2_pen_win.enabled = false;
         }
 
+        // the block keeps its size, a shorter one changes what the draft model sees
+        const int32_t n_short = params.n_verify > 0 ? std::min(i_end, params.n_verify + 1) : i_end;
+        const int32_t n_walk  = params.p_long > 0.0f ? i_end : n_short;
+
+        // chance that the target accepts all tokens before position i
+        float reach = 1.0f;
+
         int32_t predecessor = initial_predecessor;
-        for (int32_t i = i_start; i < i_end; ++i) {
+        for (int32_t i = i_start; i < n_walk; ++i) {
             const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
             const int32_t top_k = selector_top_k;
             const float * scores = row + top_k + (size_t) predecessor * top_k;
+
+            if (params.p_reach > 0.0f || n_walk > n_short) {
+                // greedy keeps temperature 1, sampling uses the target's
+                const float temp  = sample ? std::max(dp.temp, 1e-6f) : 1.0f;
+                const float s_max = *std::max_element(scores, scores + top_k);
+                float sum  = 0.0f;
+                float sum2 = 0.0f;
+                for (int32_t k = 0; k < top_k; ++k) {
+                    const float p = std::exp((scores[k] - s_max) / temp);
+                    sum  += p;
+                    sum2 += p*p;
+                }
+                // must not depend on the token drawn below, that would bias the sampled output
+                reach *= sum2 / (sum*sum);
+                // the first token of a longer verify batch costs the most, so past n_verify it is all or nothing
+                if (i <= n_short && reach < (i < n_short ? params.p_reach : std::max(params.p_reach, params.p_long))) {
+                    break;
+                }
+            }
 
             dflash2_cand_ids.resize(top_k);
             for (int32_t k = 0; k < top_k; ++k) {
@@ -2586,11 +2621,9 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             }
         }
 
-        if (result.size() < (size_t) params.n_min) {
+        // the length of a sampled draft depends on its tokens, so dropping short ones would bias the output
+        if (!sample && result.size() < (size_t) params.n_min) {
             result.clear();
-            if (sample) {
-                dp.result_q->clear();
-            }
         }
     }
 
@@ -2634,7 +2667,7 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         const bool sample_dft = params.probabilistic && dparams[0].result_q;
         if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || n_seq != 1 || !dparams[0].drafting ||
                 (dparams[0].n_max > 0 && dparams[0].n_max < params.n_max) ||
-                selector_top_k != 16 || params.p_min > 0.0f ||
+                selector_top_k != 16 || params.p_min > 0.0f || has_draft_limits() ||
                 params.n_max <= 0 || params.n_max > 15 || sample_dft || has_penalties(dparams[0]) || !fits_one_ubatch()) {
             return COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED;
         }
@@ -3798,6 +3831,13 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
 
         const int32_t max_dmtp = std::min<int32_t>(block_size - 1, 1 + (int32_t) tail_slots);
         this->params.n_max = std::min(this->params.n_max, max_dmtp);
+        if (this->params.n_verify > 0) {
+            // the block keeps its size here, only fewer tail slots are scored
+            this->params.n_max    = std::min(this->params.n_max, this->params.n_verify);
+            this->params.n_verify = 0;
+            llama_set_dflash_n_rows(this->params.ctx_dft, 0);
+        }
+        this->params.p_long = 0.0f;
         this->params.n_min = std::min(this->params.n_min, this->params.n_max);
         this->n_max        = this->params.n_max;
 
@@ -4555,9 +4595,11 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
-            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
+                break;
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+                n_max = std::max(n_max, std::max(0, spec->draft.n_verify > 0 && spec->draft.p_long <= 0.0f ? std::min(spec->draft.n_max, spec->draft.n_verify) : spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
                 n_max = std::max(n_max, (int32_t) spec->ngram_simple.size_m);
@@ -5101,6 +5143,170 @@ void common_speculative_free(common_speculative * spec) {
     }
 
     delete spec;
+}
+
+void common_speculative_warmup(const common_params_speculative & params, llama_context * ctx_tgt, uint32_t n_seq) {
+    // the n-gram drafters use no shaders and would remember the dummy tokens
+    common_params_speculative params_dft = params;
+    params_dft.synth_len = -1.0;
+    params_dft.synth_rates.clear();
+    params_dft.types.clear();
+    for (const auto type : params.types) {
+        if (type != COMMON_SPECULATIVE_TYPE_NONE && type < COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) {
+            params_dft.types.push_back(type);
+        }
+    }
+    // draft the full length, whatever the dummy tokens are
+    params_dft.draft.n_min   = 0;
+    params_dft.draft.p_min   = 0.0f;
+    params_dft.draft.p_reach = 0.0f;
+
+    llama_context * ctx_dft = params_dft.types.empty() ? nullptr : params.draft.ctx_dft;
+
+    // only Vulkan compiles its shaders on first use
+    bool has_vulkan = false;
+    for (const auto * ctx : { ctx_tgt, ctx_dft }) {
+        const llama_model * model = ctx ? llama_get_model(ctx) : nullptr;
+        for (int32_t i = 0; model && i < llama_model_n_devices(model); ++i) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(llama_model_get_device(model, i));
+            has_vulkan = has_vulkan || (reg && std::strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0);
+        }
+    }
+    if (!has_vulkan) {
+        return;
+    }
+
+    const int32_t n_ctx    = (int32_t) llama_n_ctx_seq(ctx_tgt);
+    const int32_t n_prompt = 12;
+    if (n_ctx < 128 || llama_n_batch(ctx_tgt) < 64) {
+        LOG_WRN("%s: the context is too small, skipping\n", __func__);
+        return;
+    }
+
+    LOG_INF("%s: compiling shaders for the prompt and draft batch sizes, slow on the first run (--no-warmup to disable)\n", __func__);
+
+    const int64_t t_start_us = ggml_time_us();
+
+    // a temporary drafter, so that the real one does not see the dummy tokens
+    common_speculative_ptr spec;
+
+    const llama_seq_id seq_id = 0;
+
+    llama_token id = llama_vocab_bos(llama_model_get_vocab(llama_get_model(ctx_tgt)));
+    if (id == LLAMA_TOKEN_NULL) {
+        id = 0;
+    }
+
+    common_batch batch(ctx_tgt);
+    llama_tokens past;
+
+    // like the server, at most this many outputs for one sequence
+    const int32_t n_out_max = 1 + common_speculative_n_max(&params);
+
+    const auto eval = [&](int32_t n, int32_t n_out) {
+        batch.clear();
+        for (int32_t i = 0; i < n; ++i) {
+            batch.add(id, (llama_pos) past.size() + i, seq_id, i >= n - n_out);
+        }
+        return llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0 && common_speculative_process(spec.get(), batch);
+    };
+
+    const auto clear = [&]() {
+        for (auto * ctx : { ctx_tgt, ctx_dft }) {
+            if (ctx) {
+                llama_synchronize(ctx);
+                llama_memory_clear(llama_get_memory(ctx), true);
+            }
+        }
+        past.clear();
+    };
+
+    const auto eval_prompt = [&](int32_t n, int32_t n_out) {
+        clear();
+        const bool ok = eval(n, n_out);
+        past.assign(n, id);
+        common_speculative_begin(spec.get(), seq_id, past);
+        return ok;
+    };
+
+    const auto draft_and_verify = [&](int32_t n) {
+        const llama_pos pos0 = (llama_pos) past.size();
+
+        if (spec) {
+            llama_tokens draft;
+            std::vector<std::vector<llama_token_data>> draft_q;
+
+            auto & dp = common_speculative_get_draft_params(spec.get(), seq_id);
+            dp = {};
+            dp.drafting = true;
+            dp.pos0     = pos0;
+            dp.id_last  = id;
+            dp.prompt   = &past;
+            dp.result   = &draft;
+            dp.result_q = params.draft.probabilistic ? &draft_q : nullptr;
+            common_speculative_draft(spec.get());
+            dp = {};
+        }
+
+        if (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, pos0, -1)) {
+            llama_memory_clear(llama_get_memory(ctx_dft), false);
+        }
+
+        // verify n - 1 dummy tokens and reject them all
+        if (!eval(n, n_out_max)) {
+            return false;
+        }
+        if (spec) {
+            common_speculative_accept(spec.get(), seq_id, 0);
+        }
+        past.push_back(id);
+
+        for (auto * ctx : { ctx_tgt, ctx_dft }) {
+            if (ctx && !llama_memory_seq_rm(llama_get_memory(ctx), seq_id, pos0 + 1, -1)) {
+                return eval_prompt(n_prompt, 1);
+            }
+        }
+        return true;
+    };
+
+    bool ok = true;
+    try {
+        if (!params_dft.types.empty()) {
+            spec.reset(common_speculative_init(params_dft, n_seq));
+        }
+
+        // matmul shaders have a variant for up to 16, up to 32, up to 64 and more tokens
+        const int32_t n_batch_max = std::min({ (int32_t) llama_n_batch(ctx_tgt), (int32_t) llama_n_ubatch(ctx_tgt), n_ctx / 2 });
+        for (const int32_t n : { 128, 64, 24, n_prompt }) {
+            ok = ok && eval_prompt(std::min(n, n_batch_max), 1);
+        }
+
+        // mat-vec shaders have a variant for each batch size up to 8, the end of a prompt can have any of them
+        for (int32_t n = 8; ok && n > 0; --n) {
+            ok = draft_and_verify(n);
+        }
+
+        // long drafts also use the matmul shaders for the output matrix
+        for (const int32_t n : { 128, 64, 24, n_prompt }) {
+            ok = ok && (n_out_max <= 8 || eval_prompt(std::min(n, n_batch_max), n_out_max));
+        }
+    } catch (const std::exception & e) {
+        LOG_WRN("%s: %s\n", __func__, e.what());
+        ok = false;
+    }
+
+    clear();
+    for (auto * ctx : { ctx_tgt, ctx_dft }) {
+        if (ctx) {
+            llama_perf_context_reset(ctx);
+        }
+    }
+
+    if (ok) {
+        LOG_INF("%s: done in %.2f s\n", __func__, (ggml_time_us() - t_start_us) / 1e6);
+    } else {
+        LOG_WRN("%s: failed, shaders may compile during the first requests\n", __func__);
+    }
 }
 
 common_speculative_draft_params & common_speculative_get_draft_params(

@@ -463,6 +463,8 @@ struct vk_queue {
 };
 
 static constexpr uint32_t mul_mat_vec_max_cols = 8;
+// products with more columns use pipeline_mul_mat_vec_cols
+static constexpr uint32_t mul_mat_vec_row_max_cols = 24;
 
 static constexpr uint32_t p021_max_gqa_ratio = 8;
 
@@ -512,6 +514,7 @@ enum dmmv_wg_sizes {
 
 enum FaCodePath {
     FA_SCALAR,
+    FA_SCALAR_BCAST, // flash_attn_bcast.comp
     FA_COOPMAT1,
     FA_COOPMAT2,
 };
@@ -683,6 +686,8 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_qsa_edges {
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_mul_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_pattern     { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
+// post-norm, residual add and the next pre-norm. Both the ADD and the last MUL are outputs.
+static constexpr std::initializer_list<ggml_op> rms_norm_mul_add_norm_mul_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
 
 static constexpr std::initializer_list<ggml_op> rms_norm_mul_rope_view_set_rows_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS };
 
@@ -781,6 +786,7 @@ enum rms_norm_mode {
     RMS_NORM_MUL,
     RMS_NORM_MUL_ADD,
     RMS_NORM_MUL_ADD_MUL,
+    RMS_NORM_MUL_ADD_NORM_MUL,
     RMS_NORM_MUL_ROPE,
     RMS_NORM_MUL_ROPE_VIEW_SET_ROWS,
     RMS_NORM_VIEW_SET_ROWS,
@@ -884,6 +890,7 @@ struct vk_device_struct {
     // Which 4x8 bit packed integer dot products are accelerated
     bool integer_dot_signed {};
     bool integer_dot_mixed {};
+    bool integer_dot_accumulate {};
     bool integer_dot_unsigned {};
     // 0: default, 1: force mmvq, -1: disable mmvq
     int32_t mmvq_mode;
@@ -991,6 +998,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;
     vk_pipeline pipeline_quantize_q8_1_bf16_x4; // bf16 activations input
+    vk_pipeline pipeline_quantize_q8_x8; // for pipeline_mul_mat_vec_row and pipeline_mul_mat_vec_cols
+    vk_pipeline pipeline_quantize_q8_x8_mul, pipeline_quantize_q8_x8_swiglu; // with the operation that computes the activations
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
@@ -1001,6 +1010,10 @@ struct vk_device_struct {
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    // [type][reordered weights][1, 2, 4, 6 or 8 columns], null if the device does not use them
+    vk_pipeline pipeline_mul_mat_vec_row[GGML_TYPE_COUNT][2][5];
+    // for more columns, null if the device does not use it
+    vk_pipeline pipeline_mul_mat_vec_cols[GGML_TYPE_COUNT][2];
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
@@ -1067,6 +1080,8 @@ struct vk_device_struct {
     std::array<vk_pipeline, 3> pipeline_rms_norm[2][2];
     // [src/dst 0=fp32,1=bf16][residual 0=fp32,1=bf16][post mul]
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_add[2][2][2];
+    vk_pipeline pipeline_rms_norm_mul_add_norm_mul_f32; // RDNA2 only
+    vk_pipeline pipeline_prefetch; // discrete RDNA2 only
     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
@@ -1219,7 +1234,7 @@ struct vk_device_struct {
     std::mutex generated_pipelines_mutex;
     std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines;
     std::unordered_map<const vk_pipeline_struct *, std::unordered_map<std::string, vk_pipeline>> generated_pipelines_by_signature;
-    size_t generated_pipeline_count {};
+    std::atomic<size_t> generated_pipeline_count {};
 
     vk::Fence fence;
     vk_buffer sync_staging;
@@ -1241,6 +1256,10 @@ struct vk_device_struct {
     bool disable_host_visible_vidmem;
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
+    bool disable_weight_reorder;
+    // held exclusively to change the order of a tensor, shared to compute with it or to read it
+    std::shared_mutex weight_order_mutex;
+    std::atomic<uint32_t> weight_order_version { 0 }; // changes when a tensor gets another order, 0 if none ever did
     bool xe_fa_support {};
     bool disable_narrow_mul_mat;
 
@@ -1533,6 +1552,7 @@ struct vk_cached_graph {
     bool capture_aborted = false;
     // the device's fusion setting when the nodes were last compared, since a capture contains the fusion decisions
     bool disable_fusion = false;
+    uint32_t weight_order_version = 0;
     // the context's lookup count at this graph's last lookup, to find the least recently used graph
     uint64_t last_use = 0;
 
@@ -1559,6 +1579,10 @@ struct ggml_backend_vk_context {
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
+    // set instead of submit_pending if the last submit was an event record
+    // the wait for event_semaphore does not include later work of other contexts in the same queue, a fence does
+    bool event_pending {};
+    vk_semaphore event_semaphore {};
     bool almost_ready_fence_pending {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
@@ -1574,6 +1598,10 @@ struct ggml_backend_vk_context {
     const ggml_tensor * prealloc_y_last_ids {};
     // True when the K dimension in prealloc_y is padded.
     bool prealloc_y_last_k_padded {};
+    // The row shaders in the order in which the graphs use them, for each number of columns (see ggml_vk_preload_row_pipeline).
+    // row_pos is the next position in the current graph.
+    std::vector<vk_pipeline> row_pipelines[5];
+    std::array<size_t, 5>    row_pos {};
 
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;
@@ -1608,6 +1636,10 @@ struct ggml_backend_vk_context {
     std::unordered_map<const void *, std::unique_ptr<vk_cached_graph>> vk_graphs;
     uint64_t vk_graph_lookup_count = 0;
     vk_cached_graph * active_capture_graph = nullptr;
+
+    // copies of small uploads, reused after a synchronize
+    vk_buffer upload_staging;
+    size_t    upload_staging_used = 0;
     // pools of dropped captures, freed after the next synchronize
     std::vector<vk_graph_resources> vk_graphs_retired;
 
@@ -1632,6 +1664,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+    vk_pipeline fused_quantize; // the pipeline that also computes the activations of the fused MUL_MAT
     vk_moe_fusion fused_moe {VK_MOE_NONE};
 
     // for GGML_VK_PERF_LOGGER

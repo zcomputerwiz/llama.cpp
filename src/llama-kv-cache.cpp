@@ -1558,6 +1558,10 @@ uint32_t llama_kv_cache::get_kv_bucket_size() const {
         // every new extent rebuilds all cached graphs of the drafter
         return n_seq_max == 1 ? 1024 : 256;
     }
+    if (model.arch == LLM_ARCH_MUSE_GLIMMER && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        // each step builds the graphs of all batch sizes again, larger steps cost less than that
+        return n_seq_max == 1 ? 1024 : 256;
+    }
     if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_MUSE_GLIMMER) || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
         return 256;
     }

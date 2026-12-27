@@ -87,13 +87,24 @@ bool is_k_quant(const std::string& type_name) {
     return string_ends_with(type_name, "_k");
 }
 
-bool has_mmvq_shader(const std::string& type_name) {
-    return is_legacy_quant(type_name) || is_k_quant(type_name) || type_name == "mxfp4" ||
-           type_name == "iq1_s" || type_name == "iq1_m" || type_name == "iq4_xs";
-}
-
 bool is_iq_quant(const std::string& type_name) {
     return string_starts_with(type_name, "iq");
+}
+
+bool has_mmvq_shader(const std::string& type_name) {
+    return is_legacy_quant(type_name) || is_k_quant(type_name) || is_iq_quant(type_name) || type_name == "mxfp4";
+}
+
+// types and column counts of mul_mat_vecq_row.comp
+bool has_mat_vec_row_shader(const std::string& type_name) {
+    return type_name == "q2_k" || type_name == "q3_k" || type_name == "q4_k" || type_name == "q2_0" || type_name == "q8_0" || type_name == "iq1_s" || type_name == "iq1_m" ||
+           type_name == "iq2_xxs" || type_name == "iq2_xs" || type_name == "iq2_s" || type_name == "iq3_xxs" || type_name == "iq3_s";
+}
+const std::vector<std::string> mat_vec_row_cols = {"1", "2", "4", "6", "8"};
+
+// types of mul_mat_vecq_cols.comp
+bool has_mat_vec_cols_shader(const std::string& type_name) {
+    return (has_mat_vec_row_shader(type_name) && type_name != "q8_0") || type_name == "iq4_xs";
 }
 
 bool is_lut_quant(const std::string& type_name) {
@@ -602,6 +613,18 @@ void process_shaders() {
             }
         }
 
+        if (has_mat_vec_row_shader(tname)) {
+            // a specialization constant for the columns gives slower code on AMD
+            for (const auto& cols : mat_vec_row_cols) {
+                string_to_spv("mul_mat_vec_" + tname + "_q8_x8_" + cols, "mul_mat_vecq_row.comp",
+                              merge_maps(base_dict, {{data_a_key, "1"}, {"NUM_COLS", cols}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+            }
+        }
+        if (has_mat_vec_cols_shader(tname)) {
+            string_to_spv("mul_mat_vec_" + tname + "_q8_x8_cols", "mul_mat_vecq_cols.comp",
+                          merge_maps(base_dict, {{data_a_key, "1"}, {"NUM_COLS", "8"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+
         // Dequant shaders
         if (tname != "f16" && tname != "bf16") {
             string_to_spv("dequant_" + tname, "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
@@ -653,6 +676,7 @@ void process_shaders() {
         string_to_spv("rms_norm_f32" + suffix, "rms_norm.comp", rms_dict);
         string_to_spv("rms_norm_bf16" + suffix, "rms_norm.comp", rms_bf16_dict);
         string_to_spv("rms_norm_mul_add_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_ADD_FUSION", "1"}}));
+        string_to_spv("rms_norm_mul_add_norm_mul_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_ADD_FUSION", "1"}, {"RMS_NORM_NEXT_NORM", "1"}}));
         string_to_spv("rms_norm_mul_add_bf16_f32" + suffix, "rms_norm.comp", merge_maps(rms_bf16_dict, {{"RMS_NORM_ADD_FUSION", "1"}}));
         string_to_spv("rms_norm_mul_add_bf16_bf16" + suffix, "rms_norm.comp", merge_maps({{"C_TYPE", "uint16_t"}, {"DATA_C_BF16", "1"}, {"RMS_NORM_ADD_FUSION", "1"}}, rms_bf16_dict));
         string_to_spv("rms_norm_set_rows_f32_f32" + suffix, "rms_norm.comp", merge_maps(rms_dict, {{"RMS_NORM_SET_ROWS_FUSION", "1"}}));
@@ -757,6 +781,8 @@ void process_shaders() {
     string_to_spv("stream_k_fixup_bf16", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "uint16_t"}});
     string_to_spv("split_k_reduce_bf16_native", "mul_mat_split_k_reduce.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
     string_to_spv("stream_k_fixup_bf16_native", "mul_mat_stream_k_fixup.comp", {{"DATA_D_BF16", "1"}, {"D_TYPE", "bfloat16_t"}, {"USE_NATIVE_BF16", "1"}});
+    string_to_spv("flash_attn_bcast", "flash_attn_bcast.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}});
+    string_to_spv("prefetch", "prefetch.comp", {});
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});
 
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
@@ -775,6 +801,9 @@ void process_shaders() {
     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
 
+    string_to_spv("quantize_q8_x8", "quantize_q8_x8.comp", {});
+    string_to_spv("quantize_q8_x8_mul", "quantize_q8_x8.comp", {{"MUL", "1"}});
+    string_to_spv("quantize_q8_x8_swiglu", "quantize_q8_x8.comp", {{"SWIGLU", "1"}});
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
 
@@ -1162,6 +1191,16 @@ void write_output_files(const char * header, const char * source) {
         if (has_mmvq_shader(tname)) {
             write_mat_vec_shaders(tname, "q8_1", false, "");
             write_mat_vec_shaders(tname, "q8_1", true, "");
+        }
+        if (has_mat_vec_row_shader(tname)) {
+            const std::string decl = "const vk_mat_vec_shader arr_dmmv_" + tname + "_q8_x8[" + std::to_string(mat_vec_row_cols.size()) + "]";
+            hdr << "extern " << decl << ";\n";
+            src << decl << " = {\n";
+            for (const auto & cols : mat_vec_row_cols) {
+                const std::string name = "mul_mat_vec_" + tname + "_q8_x8_" + cols;
+                src << "    {\"" << name << "\", " << name << "_len, " << name << "_data, nullptr},\n";
+            }
+            src << "};\n";
         }
         if (tname == "mxfp4" || tname == "nvfp4") {
             write_mat_vec_shaders(tname, "f32", false, "_ocp");

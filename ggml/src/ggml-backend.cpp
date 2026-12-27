@@ -1306,7 +1306,8 @@ struct ggml_backend_sched {
     bool                 prefetch_tried [GGML_SCHED_MAX_BACKENDS];
 
     // backends that take host inputs with set_tensor_async, see ggml_backend_dev_caps
-    bool fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
+    bool   fast_async_host_input[GGML_SCHED_MAX_BACKENDS];
+    size_t async_set_copy_max   [GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor * prefetched[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
@@ -2354,7 +2355,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         const size_t nbytes = ggml_nbytes(input);
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, nbytes);
         // Small host inputs (<= 256 KiB) are staged synchronously into pinned host buffers by CUDA backends.
-        return !(nbytes <= 256 * 1024 && is_cuda_like(split_backend));
+        return nbytes > sched->async_set_copy_max[split_backend_id] && !(nbytes <= 256 * 1024 && is_cuda_like(split_backend));
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
@@ -2674,6 +2675,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
         struct ggml_backend_dev_props props;
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL;
+        sched->async_set_copy_max[b]    = props.caps.async_set_copy_max;
 
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {

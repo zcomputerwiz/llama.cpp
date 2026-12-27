@@ -1,0 +1,28 @@
+#version 450
+
+// Loads one word of each cache line, so that the buffer is in the cache when the next shader reads it. Each workgroup loads 64 KB.
+
+#extension GL_EXT_control_flow_attributes : require
+
+layout (push_constant) uniform parameter
+{
+    uint lines;
+} p;
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) buffer A {uint data_a[];};
+
+const uint LINE_WORDS = 32;
+
+void main() {
+    uint sum = 0;
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const uint line = (gl_WorkGroupID.x * 8 + i) * 64 + gl_LocalInvocationID.x;
+        sum |= data_a[min(line, p.lines - 1) * LINE_WORDS];
+    }
+    // Never true. The test of the sum keeps the loads: without it, the compiler removes them or moves them into the branch.
+    if (sum == 0x12345 && p.lines == 0) {
+        data_a[0] = sum;
+    }
+}

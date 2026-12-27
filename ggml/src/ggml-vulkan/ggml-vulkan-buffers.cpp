@@ -408,6 +408,23 @@ void ggml_vk_ensure_sync_staging_buffer(ggml_backend_vk_context * ctx, size_t si
     }
 }
 
+size_t ggml_vk_alloc_upload(ggml_backend_vk_context * ctx, size_t size) {
+    const size_t capacity = 8 * vk_upload_copy_max;
+    GGML_ASSERT(size <= vk_upload_copy_max);
+
+    if (ctx->upload_staging == nullptr) {
+        ctx->upload_staging = ggml_vk_create_buffer_check(ctx->device, capacity,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+    }
+    if (ctx->upload_staging_used + size > capacity) {
+        ggml_vk_synchronize(ctx);
+    }
+    const size_t offset = ctx->upload_staging_used;
+    ctx->upload_staging_used += GGML_PAD(size, 64);
+    return offset;
+}
+
 static vk_context ggml_vk_begin_sync_ctx(vk_device & device, vk_command_pool & pool) {
     vk_context subctx = ggml_vk_create_temporary_context(pool);
     ggml_vk_ctx_begin(device, subctx);

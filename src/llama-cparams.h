@@ -34,7 +34,8 @@ struct llama_cparams {
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
-    int32_t  dflash_max_tail    = 0;
+    int32_t  dflash_max_tail    = 0; // DMTP: number of tail slots to score (0 = all)
+    int32_t  dflash_n_rows      = 0; // DFlash2: number of block positions to score (0 = all)
 
     float rope_freq_base;
     float rope_freq_scale;

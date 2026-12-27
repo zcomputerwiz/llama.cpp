@@ -148,6 +148,7 @@ struct llama_context {
     void set_nextn_layer_offset(int32_t offset);
     void set_dflash_max_tail(int32_t max_tail);
     void set_embeddings_mtp_head(bool value);
+    void set_dflash_n_rows(int32_t n_rows);
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -327,6 +328,12 @@ private:
     void gf_cache_reset();
 
     llm_graph_result * get_gf_res_prev();
+
+    // make the graph slot for this batch size and input type the one in use
+    void graph_slot_select(uint32_t n_tokens, bool embd);
+
+    // the previous graphs can no longer be reused
+    void graph_res_reset();
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -554,6 +561,21 @@ private:
     bool                          muse_fixed_eight = false;
     bool                          muse_draft_prefix = false;
 
+    // Small batches of different sizes alternate in speculative decoding. Each size keeps its scheduler and graphs, so that a switch needs no rebuild.
+    // The slot in use is swapped with the members above. The schedulers share the compute buffers.
+    struct graph_slot {
+        uint32_t n_tokens = 0; // 0 = larger batches, more than 32 = embeddings
+        uint64_t last_use = 0;
+
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result *                  gf_res_prev_active = nullptr;
+    };
+
+    std::vector<graph_slot> graph_slots; // the slots not in use
+    uint32_t graph_slot_n_tokens = 0;    // the slot in use
+    uint64_t graph_slot_use      = 0;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -570,6 +592,7 @@ private:
     ggml_backend_event_ptr ev_layer_inp_written;
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
+    int64_t n_tokens_layer_inp = 0; // size of the batch that wrote the rows
 
     // device buffer with the h_nextn rows, F32 [n_embd_nextn, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s

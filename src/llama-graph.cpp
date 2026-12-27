@@ -1625,18 +1625,39 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
             continue;
         }
 
-        llama_sampler_backend_set_graph_input(
-                samplers.at(seq_id), shard_inputs.at(seq_id), toks.data(), (int32_t) toks.size());
+        auto & sampler = samplers.at(seq_id);
+
+        if (inputs_known) {
+            llama_sampler_backend_set_inputs(sampler, inputs.at(seq_id));
+        }
+
+        llama_sampler_backend_set_graph_input(sampler, shard_inputs.at(seq_id), toks.data(), (int32_t) toks.size());
+    }
+}
+
+static std::vector<llama_sampler *> sampler_chain_members(llama_sampler * chain) {
+    std::vector<llama_sampler *> res;
+    for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+        res.push_back(llama_sampler_chain_get(chain, i));
+    }
+    return res;
+}
+
+void llm_graph_input_sampling::save_inputs() {
+    for (const auto & [seq_id, sampler] : samplers) {
+        inputs_known = llama_sampler_backend_get_inputs(sampler, inputs[seq_id]) && inputs_known;
+        members[seq_id] = sampler_chain_members(sampler);
     }
 }
 
 bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
-    if (samplers.size() != params.samplers.size()) {
+    if (!inputs_known || samplers.size() != params.samplers.size()) {
         return false;
     }
 
     for (const auto & [seq_id, sampler] : params.samplers) {
-        if (samplers[seq_id] != sampler) {
+        // the samplers of the chain can change after the graph was built
+        if (samplers[seq_id] != sampler || members[seq_id] != sampler_chain_members(sampler)) {
             return false;
         }
     }
@@ -5096,7 +5117,7 @@ void llm_graph_context::build_sampling() const {
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
 
-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    auto * inp_sampling = static_cast<llm_graph_input_sampling *>(res->add_input(std::make_unique<llm_graph_input_sampling>(samplers)));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
     uint32_t n_rows = 0;
@@ -5116,6 +5137,7 @@ void llm_graph_context::build_sampling() const {
 
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+    ggml_build_forward_expand(gf, logits_t);
 
     for (const auto & entry : samplers) {
         if (entry.second->iface->backend_reset) {
@@ -5162,7 +5184,12 @@ void llm_graph_context::build_sampling() const {
             continue;
         }
 
+        const int first_node = ggml_graph_n_nodes(gf);
+        int       n_steps    = 0;
+        bool      same_steps = true;
+
         for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
+            const int chain_node = ggml_graph_n_nodes(gf);
             const bool     active = i < rows.size();
             const uint32_t row    = active ? rows[i] : 0;
             const int      i_out  = active ? 1       : 0;
@@ -5220,10 +5247,24 @@ void llm_graph_context::build_sampling() const {
                 outs[1] = data.candidates;
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
             }
+
+            const int n = ggml_graph_n_nodes(gf) - chain_node;
+            same_steps  = same_steps && (i == 0 || n == n_steps);
+            n_steps     = n;
+        }
+
+        // put the same step of all chains side by side, so a backend can run them at the same time
+        if (same_steps) {
+            ggml_tensor ** nodes = ggml_graph_nodes(gf) + first_node;
+            const std::vector<ggml_tensor *> chains(nodes, nodes + ggml_graph_n_nodes(gf) - first_node);
+            for (size_t j = 0; j < chains.size(); ++j) {
+                nodes[j % n_steps * cparams.n_outputs_max_per_seq + j / n_steps] = chains[j];
+            }
         }
         inp_sampling->shard_inputs.emplace(seq_id, llama_sampler_backend_get_shard_input(sampler));
     }
-    res->add_input(std::move(inp_sampling));
+
+    inp_sampling->save_inputs();
 
     // TODO: Call backend_accept after all samplers have been applied.
     /*

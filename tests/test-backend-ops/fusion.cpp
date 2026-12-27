@@ -700,10 +700,11 @@ struct test_add_rms_norm : public test_case {
     }
 };
 
-// GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL (fused operation)
+// GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL (fused operation), optionally after the RMS_NORM + MUL of a post-norm
 struct test_add_rms_norm_mul : public test_case {
     const std::array<int64_t, 4> ne;
     const float                  eps;
+    const bool                   post_norm;
 
     ggml_tensor * sum = nullptr;
     ggml_tensor * out = nullptr;
@@ -717,9 +718,9 @@ struct test_add_rms_norm_mul : public test_case {
 
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { sum, out }; }
 
-    std::string vars() override { return VARS_TO_STR2(ne, eps); }
+    std::string vars() override { return VARS_TO_STR3(ne, eps, post_norm); }
 
-    test_add_rms_norm_mul(std::array<int64_t, 4> ne = { 4096, 1, 1, 1 }, float eps = 1e-6f) : ne(ne), eps(eps) {}
+    test_add_rms_norm_mul(std::array<int64_t, 4> ne = { 4096, 1, 1, 1 }, float eps = 1e-6f, bool post_norm = false) : ne(ne), eps(eps), post_norm(post_norm) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
@@ -729,6 +730,11 @@ struct test_add_rms_norm_mul : public test_case {
         ggml_set_name(b, "b");
         ggml_set_name(w, "w");
 
+        if (post_norm) {
+            ggml_tensor * wp = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+            ggml_set_name(wp, "wp");
+            a = ggml_mul(ctx, ggml_rms_norm(ctx, a, 0.5f), wp); // not the epsilon of the next norm
+        }
         sum = ggml_add(ctx, a, b);
         ggml_set_name(sum, "sum");
         ggml_tensor * normed = ggml_mul(ctx, ggml_rms_norm(ctx, sum, eps), w);
@@ -743,6 +749,52 @@ struct test_add_rms_norm_mul : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             init_tensor_uniform(t, -10.f, 10.f);
         }
+    }
+};
+
+// GGML_OP_MUL or GGML_OP_GLU + GGML_OP_MUL_MAT + GGML_OP_RMS_NORM (the conversion of the activations computes the first operation)
+struct test_activations_mul_mat : public test_case {
+    const ggml_op op;
+    const ggml_type type;
+    const int64_t cols;
+    const bool reuse; // the activations have a second user, so they must be stored
+
+    ggml_tensor * prod = nullptr;
+    ggml_tensor * out  = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ACTIVATIONS_MUL_MAT";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { prod, out }; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    std::string vars() override { return VARS_TO_STR4(op, type, cols, reuse); }
+
+    test_activations_mul_mat(ggml_op op, ggml_type type, int64_t cols, bool reuse = false) : op(op), type(type), cols(cols), reuse(reuse) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, cols);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, cols);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, type, 1024, 1024);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_set_name(w, "w");
+
+        ggml_tensor * act = op == GGML_OP_MUL ? ggml_mul(ctx, a, b) : ggml_swiglu_split(ctx, a, b);
+        ggml_set_name(act, "act");
+        prod = ggml_mul_mat(ctx, w, act);
+        ggml_set_name(prod, "prod");
+        out = ggml_add(ctx, ggml_rms_norm(ctx, prod, 1e-6f), prod); // the norm alone hides a wrong scale
+        if (reuse) {
+            out = ggml_add(ctx, out, act);
+        }
+        ggml_set_name(out, "out");
+        return out;
     }
 };
 
@@ -4821,6 +4873,22 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
+    // post-norm, residual add and the next pre-norm. 8192 is the longest row that the Vulkan backend fuses.
+    for (int64_t n : { 64, 257, 1025, 6656, 8192, 8193 }) {
+        for (float eps : { 1e-6f, 1.0f }) {
+            test_cases.emplace_back(new test_add_rms_norm_mul({ n, 5, 4, 3 }, eps, true));
+        }
+    }
+    test_cases.emplace_back(new test_add_rms_norm_mul({ 6656, 1, 1, 1 }, 1e-6f, true));
+    for (ggml_op op : { GGML_OP_MUL, GGML_OP_GLU }) {
+        for (ggml_type type : { GGML_TYPE_Q2_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ3_XXS }) {
+            for (int64_t cols : { 1, 5, 8, 16, 40 }) {
+                test_cases.emplace_back(new test_activations_mul_mat(op, type, cols));
+            }
+        }
+        test_cases.emplace_back(new test_activations_mul_mat(op, GGML_TYPE_Q2_K, 8, true));
+    }
+
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 1.0f }) {
         for (uint32_t n : { 64, 1025 }) {
             test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, { n, 5, 4, 3 }, eps, false));
@@ -5030,6 +5098,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_F16, n, pattern));
             test_cases.emplace_back(new test_mul_mat_branches(GGML_TYPE_Q4_K, n, pattern));
         }
+    }
+    // the Vulkan mat-vec shader for many columns
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_IQ3_XXS}) {
+        test_cases.emplace_back(new test_mul_mat_add(type_a, 1000, 70, 1024, MUL_MAT_ADD_MM_RES));
+        test_cases.emplace_back(new test_mul_mat_epilogue(type_a, 1000, 70, 1024, {"add", "sigmoid", "mul"}));
     }
     // fusable ops after an outer product
     for (bool query : {false, true}) {

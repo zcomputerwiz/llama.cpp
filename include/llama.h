@@ -1229,6 +1229,10 @@ extern "C" {
     // Output the normalized MTP head input (before lm_head) in h_nextn instead of the post-layer HC residual
     LLAMA_API void llama_set_embeddings_mtp_head(struct llama_context * ctx, bool value);
 
+    // DFlash2: score only the first n_rows positions of a block, the lattice of the other rows is zero (0 = all rows).
+    // Applies to batches with one sequence.
+    LLAMA_API void llama_set_dflash_n_rows(struct llama_context * ctx, int32_t n_rows);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 

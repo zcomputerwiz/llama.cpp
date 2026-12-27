@@ -76,6 +76,9 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
+    // with a tensor split the sigmoid of the gate stays behind the attention, where CUDA fuses it
+    const bool tensor_split = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR;
+
     for (int il = 0; il < n_layer; ++il) {
         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
         res->t_layer_inp[il] = inpL;
@@ -96,7 +99,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             // Small batches: keep the projections of attn_inp together, CUDA can compute them in one launch.
             // The last layer computes the gate only for the output rows.
             ggml_tensor * gate = nullptr;
-            if (n_tokens <= 16 && !(il == n_layer - 1 && inp_out_ids)) {
+            if (tensor_split && n_tokens <= 16 && !(il == n_layer - 1 && inp_out_ids)) {
                 gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
                 ggml_build_forward_expand(gf, Qcur);
                 ggml_build_forward_expand(gf, Kcur);
@@ -117,6 +120,16 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             Kcur = build_rope(Kcur, inp_pos, il);
             cb(Kcur, "Kcur_rope", il);
 
+            if (!tensor_split) {
+                // the gate runs together with the Q, K and V projections
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                cb(gate, "attn_gate_proj", il);
+
+                gate = ggml_sigmoid(ctx0, gate);
+                cb(gate, "attn_gate_sig", il);
+                ggml_build_forward_expand(gf, gate);
+            }
+
             // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
             cur = build_attn(inp_attn,
                     NULL, NULL,
@@ -125,7 +138,11 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
             if (il == n_layer - 1 && inp_out_ids) {
                 cur      = ggml_get_rows(ctx0, cur,      inp_out_ids);
-                attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
+                if (gate) {
+                    gate     = ggml_get_rows(ctx0, gate,     inp_out_ids);
+                } else {
+                    attn_inp = ggml_get_rows(ctx0, attn_inp, inp_out_ids);
+                }
                 inpSA    = ggml_get_rows(ctx0, inpSA,    inp_out_ids);
             }
 
@@ -133,10 +150,11 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             if (!gate) {
                 gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
             }
-            cb(gate, "attn_gate_proj", il);
-
-            gate = ggml_sigmoid(ctx0, gate);
-            cb(gate, "attn_gate_sig", il);
+            if (tensor_split) {
+                cb(gate, "attn_gate_proj", il);
+                gate = ggml_sigmoid(ctx0, gate);
+                cb(gate, "attn_gate_sig", il);
+            }
             cur = ggml_mul(ctx0, cur, gate);
             cb(cur, "attn_gated", il);
 
