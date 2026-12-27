@@ -8,6 +8,10 @@ layout (binding = 0) readonly buffer A_WORDS {uint data_a_words[];};
 #define BLOCK_BYTES 110
 #elif defined(DATA_A_Q4_K)
 #define BLOCK_BYTES 144
+#elif defined(DATA_A_Q5_K)
+#define BLOCK_BYTES 176
+#elif defined(DATA_A_Q6_K)
+#define BLOCK_BYTES 210
 #elif defined(DATA_A_IQ1_S)
 #define BLOCK_BYTES 50
 #elif defined(DATA_A_IQ1_M)
@@ -26,6 +30,8 @@ layout (binding = 0) readonly buffer A_WORDS {uint data_a_words[];};
 #define BLOCK_BYTES 72 // 4 blocks of 64 weights
 #elif defined(DATA_A_Q8_0)
 #define BLOCK_BYTES 272 // 8 blocks of 32 weights
+#elif defined(DATA_A_Q4_0) || defined(DATA_A_IQ4_NL)
+#define BLOCK_BYTES 144 // 8 blocks of 32 weights
 #else
 #error unimplemented
 #endif
