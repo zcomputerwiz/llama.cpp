@@ -425,7 +425,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         // head size 64 so GPU flash attention supports -sm tensor
         n_embd  = 256;
         n_head  = 4;
-        n_ff    = 256;
+        n_ff    = 32;
         n_layer = 3;
     }
 

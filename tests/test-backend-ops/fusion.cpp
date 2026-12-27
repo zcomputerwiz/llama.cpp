@@ -2777,6 +2777,9 @@ struct test_qwen4_hc_pre_projection : public test_case {
 
     explicit test_qwen4_hc_pre_projection(int64_t n_tokens) : n_tokens(n_tokens) {}
 
+    // the output op is DSV4_HC_PRE
+    test_group group(ggml_tensor *) override { return TEST_GROUP_FUSION; }
+
     std::string op_desc(ggml_tensor *) override { return "QWEN4_HC_PRE_PROJECTION"; }
     std::string vars() override { return VARS_TO_STR1(n_tokens); }
     double max_nmse_err() override { return 5e-4; }
