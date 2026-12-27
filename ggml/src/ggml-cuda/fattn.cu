@@ -13,6 +13,11 @@
 static constexpr int sparse_mask_chunk = 4096;
 #endif
 
+static bool use_mask_bits(size_t n_lists) {
+    static const bool enabled = getenv("GGML_CUDA_FA_MASK_BITS") && atoi(getenv("GGML_CUDA_FA_MASK_BITS"));
+    return enabled && n_lists == 1;
+}
+
 size_t ggml_cuda_flash_attn_ext_compact_mask_scratch(int cc, int64_t n_kv, size_t n_lists) {
     static const bool enabled = [] {
         const char * env = getenv("GGML_CUDA_FA_LONG_MASK_TILES");
@@ -20,7 +25,8 @@ size_t ggml_cuda_flash_attn_ext_compact_mask_scratch(int cc, int64_t n_kv, size_
     }();
     if (enabled && cc == GGML_CUDA_CC_AMPERE_GA10X && n_kv >= 32768 && n_lists <= 16) {
 #if !defined(GGML_USE_MUSA)
-        return ((n_kv + sparse_mask_chunk - 1)/sparse_mask_chunk)*n_lists;
+        const size_t chunks = (n_kv + sparse_mask_chunk - 1)/sparse_mask_chunk;
+        return chunks*n_lists + (use_mask_bits(n_lists) ? chunks*(sparse_mask_chunk/32) : 0);
 #else
         return 0;
 #endif
@@ -207,7 +213,7 @@ static constexpr __host__ __device__ int flash_attn_mask_to_sparse_indices_cpt(c
     return ncols1 == 1 ? 64 : 16;
 }
 
-template <int ncols1, bool oob, bool count_only = false>
+template <int ncols1, bool oob, bool count_only = false, bool cache_bits = false>
 __launch_bounds__(256, 1)
 static __global__ void flash_attn_mask_to_sparse_indices_tiled(
         const half * mask_ptr, int32_t * indices_ptr, int32_t * counts_ptr, int32_t * scratch, const int ne30, const int n_queries,
@@ -253,6 +259,12 @@ static __global__ void flash_attn_mask_to_sparse_indices_tiled(
 #pragma unroll
         for (int item = 0; item < values_per_lane; ++item) {
             const int i = i0 + (warp*values_per_lane + item)*warp_size + lane;
+            // A single wide list stores one ballot per warp after the chunk counts.
+            if constexpr (cache_bits && !count_only) {
+                selected_warp[item] = (uint32_t) scratch[gridDim.z + i/32];
+                warp_count += ggml_cuda_popc(selected_warp[item]);
+                continue;
+            }
             bool selected = false;
             if (i < end) {
 #pragma unroll
@@ -261,6 +273,11 @@ static __global__ void flash_attn_mask_to_sparse_indices_tiled(
                 }
             }
             selected_warp[item] = ggml_cuda_ballot((int) selected);
+            if constexpr (cache_bits && count_only) {
+                if (lane == 0) {
+                    scratch[gridDim.z + i/32] = (int32_t) selected_warp[item];
+                }
+            }
             warp_count += ggml_cuda_popc(selected_warp[item]);
         }
 
@@ -495,6 +512,18 @@ void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
         const auto mask_data = (const half *) mask->data;
         const int n_kv = mask->ne[0];
+        if (ncols1 == 8 && use_mask_bits(size_t(blocks_num.x)*blocks_num.y)) {
+            static const bool log_path = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
+            if (log_path) {
+                GGML_LOG_INFO("%s: cached mask ballots, kv=%d queries=%d\n", __func__, n_kv, n_queries);
+            }
+            ggml_cuda_kernel_launch(flash_attn_mask_to_sparse_indices_tiled<8, true, true, true>, launch_params,
+                mask_data, indices, counts, scratch, n_kv, n_queries, n_kv_max, s31, s33);
+            ggml_cuda_kernel_launch(flash_attn_mask_to_sparse_indices_tiled<8, true, false, true>, launch_params,
+                mask_data, indices, counts, scratch, n_kv, n_queries, n_kv_max, s31, s33);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         const auto count = ncols1 == 1 ? flash_attn_mask_to_sparse_indices_tiled<1, false, true> :
                                          flash_attn_mask_to_sparse_indices_tiled<8, true,  true>;
         ggml_cuda_kernel_launch(count, launch_params,
@@ -753,12 +782,28 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     return ncols2;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+DECL_FATTN_MMA_F16_CASE(128, 128, 4, 16, GGML_TYPE_F16, GGML_TYPE_F16);
+#endif
+
 template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
 
     const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (DKQ == 128 && DV == 128) {
+        static const bool enabled = !getenv("GGML_CUDA_FA_GQA16") || atoi(getenv("GGML_CUDA_FA_GQA16")) != 0;
+        const auto * q = dst->src[0];
+        const auto * k = dst->src[1];
+        if (enabled && cc == GGML_CUDA_CC_AMPERE_GA10X && ncols2 == 8 && q->ne[1] == 16 && q->ne[2] == 16 &&
+                k->ne[2] == 1 && k->ne[1] >= 32768 && !dst->src[5] && !ggml_flash_attn_ext_has_bias(dst)) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 4, 16, type_K, type_V>(ctx, dst);
+            return;
+        }
+    }
+#endif
     switch (ncols2) {
         case 8:
             if constexpr (DKQ == 64 || DKQ == 80 || DKQ == 128 || DKQ == 256 || DKQ == 512) {
@@ -934,6 +979,81 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+template <typename Fn>
+static bool ggml_cuda_flash_attn_ext_mma_f16_visit_native_kv(const ggml_tensor * dst, Fn && fn) {
+    static const bool enabled = !getenv("GGML_CUDA_FA_MMA_QKV") || atoi(getenv("GGML_CUDA_FA_MMA_QKV")) != 0;
+    if (!enabled) {
+        return false;
+    }
+
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    if (Q->ne[0] != 128 || K->ne[0] != 128 || V->ne[0] != 128 || Q->ne[1] > 32) {
+        return false;
+    }
+
+    auto has_block_aligned_strides = [](const ggml_tensor * t) {
+        const size_t t_size = ggml_type_size(t->type);
+        const size_t div = t->type == GGML_TYPE_F16 ? sizeof(half2) : t_size;
+        return t->nb[0] == t_size && t->nb[1] % div == 0 && t->nb[2] % div == 0 && t->nb[3] % div == 0;
+    };
+    if (!has_block_aligned_strides(K) || !has_block_aligned_strides(V)) {
+        return false;
+    }
+
+#if defined(GGML_CUDA_FA_Q4_0_Q4_0) && GGML_CUDA_FA_Q4_0_Q4_0
+    if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{}, std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_Q8_0_Q8_0) && GGML_CUDA_FA_Q8_0_Q8_0
+    if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}, std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_Q4_0_Q8_0) && GGML_CUDA_FA_Q4_0_Q8_0
+    if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q8_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{}, std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_Q8_0_Q4_0) && GGML_CUDA_FA_Q8_0_Q4_0
+    if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q4_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}, std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_Q4_0_F16) && GGML_CUDA_FA_Q4_0_F16
+    if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_F16) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{}, std::integral_constant<ggml_type, GGML_TYPE_F16>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_F16_Q4_0) && GGML_CUDA_FA_F16_Q4_0
+    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_Q4_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_F16>{}, std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_Q8_0_F16) && GGML_CUDA_FA_Q8_0_F16
+    if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_F16) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{}, std::integral_constant<ggml_type, GGML_TYPE_F16>{});
+        return true;
+    }
+#endif
+#if defined(GGML_CUDA_FA_F16_Q8_0) && GGML_CUDA_FA_F16_Q8_0
+    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_Q8_0) {
+        fn(std::integral_constant<ggml_type, GGML_TYPE_F16>{}, std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
+        return true;
+    }
+#endif
+    return false;
+}
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
@@ -943,6 +1063,12 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
             ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
             return;
         }
+    }
+
+    if (ggml_cuda_flash_attn_ext_mma_f16_visit_native_kv(dst, [&](auto tk, auto tv) {
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, decltype(tk)::value, decltype(tv)::value>(ctx, dst);
+        })) {
+        return;
     }
 
     // Fallback: convert K and V to F16.
@@ -1389,8 +1515,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
+            if (!ggml_cuda_flash_attn_ext_mma_f16_visit_native_kv(dst, [](auto, auto) {})) {
+                need_f16_K = true;
+                need_f16_V = true;
+            }
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;

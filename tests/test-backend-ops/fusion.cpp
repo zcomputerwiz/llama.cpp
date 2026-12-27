@@ -2676,6 +2676,236 @@ struct test_mul_mat_group : public test_case {
     }
 };
 
+struct test_hc_norm_pack : public test_case {
+    int nt;
+    int rows;
+    bool post;
+    ggml_tensor * updated = nullptr;
+    ggml_tensor * normalized;
+    ggml_tensor * projected;
+
+    test_hc_norm_pack(int nt, int rows, bool post = false) : nt(nt), rows(rows), post(post) {}
+
+    std::string op_desc(ggml_tensor *) override { return "HC_NORM_PACK"; }
+    std::string vars() override { return VARS_TO_STR3(nt, rows, post); }
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override {
+        if (post) {
+            return { updated, normalized, projected };
+        }
+        return { normalized, projected };
+    }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, nt);
+        auto * gamma = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, 4);
+        auto * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 8192, rows);
+        if (post) {
+            auto * block = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2048, nt);
+            auto * raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows == 260 ? 260 : 4, nt);
+            auto * gate = ggml_view_2d(ctx, raw, 4, nt, raw->nb[1], (raw->ne[0] - 4)*sizeof(float));
+            updated = ggml_dsv4_hc_post(ctx, block, x, ggml_scale(ctx, ggml_sigmoid(ctx, gate), 2.0f), nullptr);
+            ggml_set_output(updated);
+            x = updated;
+        }
+        normalized = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), gamma);
+        ggml_set_output(normalized);
+        auto * flat = ggml_reshape_2d(ctx, normalized, 8192, nt);
+        if (rows == 256) {
+            ggml_build_forward_expand(gf, ggml_reshape_3d(ctx, flat, 2048, 4, nt));
+        }
+        projected = ggml_mul_mat(ctx, weights, flat);
+        return projected;
+    }
+};
+
+struct test_qwen4_hc_pre_projection : public test_case {
+    const int64_t n_tokens;
+
+    explicit test_qwen4_hc_pre_projection(int64_t n_tokens) : n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor *) override { return "QWEN4_HC_PRE_PROJECTION"; }
+    std::string vars() override { return VARS_TO_STR1(n_tokens); }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2048, 4, n_tokens);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 8192);
+        ggml_tensor * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, n_tokens);
+        ggml_tensor * gate = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w, lo), 2048, 4, n_tokens);
+        return ggml_dsv4_hc_pre_gated(ctx, x, gate, 0.25f);
+    }
+};
+
+// norm after a block, its residual and the norm before the next block
+struct test_rms_norm_add_rms_norm : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool residual_first;
+    const bool inplace; // add over the residual
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_ADD_RMS_NORM";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, residual_first, inplace);
+    }
+
+    test_rms_norm_add_rms_norm(std::array<int64_t, 4> ne, bool residual_first, bool inplace) : ne(ne), residual_first(residual_first), inplace(inplace) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x  = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * a  = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(x, "x");
+        ggml_set_name(a, "a");
+        ggml_tensor * cur = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), w1);
+        ggml_tensor * add = residual_first ? (inplace ? ggml_add_inplace(ctx, a, cur) : ggml_add(ctx, a, cur)) : ggml_add(ctx, cur, a);
+        ggml_tensor * mul = ggml_mul(ctx, ggml_rms_norm(ctx, add, 1e-2f), w2);
+        verify = { add, mul };
+        if (gf) {
+            // no other node between the two norms
+            ggml_build_forward_expand(gf, mul);
+        }
+        ggml_tensor * out = ggml_add(ctx, ggml_sum(ctx, add), ggml_sum(ctx, mul));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// a mul_mat right after the nodes that compute its src1, the CUDA backend can quantize src1 in the same kernel
+struct test_mul_mat_src1_pack : public test_case {
+    const std::string producer; // norm, silu, sigmoid, swiglu or gated attention: attn, attn_mask, attn_mask_q (quantized K and V)
+    const int64_t     k;
+    const int64_t     n;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SRC1_PACK";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(producer, k, n);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_src1_pack(std::string producer, int64_t k, int64_t n) : producer(producer), k(k), n(n) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(x, "x");
+        ggml_set_name(a, "a");
+        ggml_tensor * src1;
+        if (producer == "norm") {
+            ggml_tensor * w1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+            ggml_tensor * w2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+            src1 = ggml_add(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), w1), a);
+            src1 = ggml_mul(ctx, ggml_rms_norm(ctx, src1, 1e-5f), w2);
+        } else if (producer == "swiglu") {
+            src1 = ggml_swiglu_split(ctx, x, a);
+        } else if (producer == "attn" || producer == "attn_mask" || producer == "attn_mask_q") {
+            const bool    quantized = producer == "attn_mask_q";
+            const int64_t n_head    = k/128;
+            const int64_t n_kv      = quantized ? 2048 : producer == "attn_mask" ? 1024 : 64; // 64: too short to split a tile
+            int64_t n_head_kv = n_head;
+            while (n_head_kv % 2 == 0 && n_head/n_head_kv < 8) {
+                n_head_kv /= 2;
+            }
+            ggml_tensor * q = ggml_permute(ctx, ggml_reshape_3d(ctx, x, 128, n_head, n), 0, 2, 1, 3);
+            ggml_tensor * kc = ggml_new_tensor_3d(ctx, quantized ? GGML_TYPE_Q4_0 : GGML_TYPE_F16, 128, n_kv, n_head_kv);
+            ggml_tensor * vc = ggml_new_tensor_3d(ctx, quantized ? GGML_TYPE_Q8_0 : GGML_TYPE_F16, 128, n_kv, n_head_kv);
+            // CUDA only computes several heads of a K/V head together if there is a mask
+            ggml_tensor * mask = producer == "attn" ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n);
+            src1 = ggml_flash_attn_ext(ctx, q, kc, vc, mask, 1.0f/sqrtf(128.0f), 0.0f, 0.0f);
+            ggml_prec_set_acc(src1, GGML_PREC_F32);
+            src1 = ggml_mul(ctx, ggml_reshape_2d(ctx, src1, k, n), ggml_sigmoid(ctx, a));
+        } else {
+            src1 = ggml_mul(ctx, producer == "silu" ? ggml_silu(ctx, x) : ggml_sigmoid(ctx, x), a);
+        }
+        // the second mul_mat uses the same quantized src1
+        ggml_tensor * mm0 = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, 128), src1);
+        ggml_tensor * mm1 = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, k, 512), src1);
+        verify = { src1, mm0, mm1 };
+        if (gf) {
+            ggml_build_forward_expand(gf, mm0);
+            ggml_build_forward_expand(gf, mm1);
+        }
+        ggml_tensor * out = ggml_add(ctx, ggml_sum(ctx, mm0), ggml_sum(ctx, mm1));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// MUL_MAT nodes of the same type with the same src1, e.g. the Q, K, V and gate projections of an attention layer at a few columns
+struct test_mul_mat_few_group : public test_case {
+    const ggml_type type;
+    const int64_t   k;
+    const int64_t   n;
+    const std::array<int64_t, 4> rows; // 0: unused
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_FEW_GROUP";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, k, n, rows);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_few_group(ggml_type type, int64_t k, int64_t n, std::array<int64_t, 4> rows) : type(type), k(k), n(n), rows(rows) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_set_name(b, "b");
+        ggml_tensor * out = nullptr;
+        for (int64_t m : rows) {
+            if (m > 0) {
+                ggml_tensor * mm = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type, k, m), b);
+                verify.push_back(mm);
+            }
+        }
+        if (gf) {
+            // expand the products in a row
+            for (ggml_tensor * mm : verify) {
+                ggml_build_forward_expand(gf, mm);
+            }
+        }
+        for (ggml_tensor * mm : verify) {
+            ggml_tensor * sum = ggml_sum(ctx, mm);
+            out = out ? ggml_add(ctx, out, sum) : sum;
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // top_k over rows like log-probabilities: distinct negative values, fewer
 // than k +inf (none for k = 1, so the expected indices are unique) and many
 // -inf (masked tokens)
@@ -4347,6 +4577,45 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
     }
     test_cases.emplace_back(new test_situ({64, 2, 5}, 2.0f, 10.0f));
+    for (ggml_type type : { GGML_TYPE_Q4_K, GGML_TYPE_Q8_0 }) {
+        for (int64_t n : { 1, 8, 9, 16, 17 }) {
+            test_cases.emplace_back(new test_mul_mat_few_group(type, 2048, n, { 1024, 64, 64, 1024 }));
+        }
+    }
+    for (int64_t k : { 256, 2048, 6656 }) {
+        for (int64_t n : { 10, 16 }) {
+            test_cases.emplace_back(new test_mul_mat_few_group(GGML_TYPE_Q4_K, k, n, { 2048,  128, 128, 2048 }));
+            test_cases.emplace_back(new test_mul_mat_few_group(GGML_TYPE_Q4_K, k, n, {  128,  128,   0,    0 }));
+            test_cases.emplace_back(new test_mul_mat_few_group(GGML_TYPE_Q4_K, k, n, {   33, 1000,   7,    0 }));
+            test_cases.emplace_back(new test_mul_mat_few_group(GGML_TYPE_Q4_K, k, n, { 4999, 5000,   0,    0 }));
+            test_cases.emplace_back(new test_mul_mat_few_group(GGML_TYPE_Q4_K, k, n, { 6144, 6100,  20,    0 }));
+        }
+    }
+
+    for (const char * producer : { "norm", "silu", "sigmoid", "swiglu", "attn", "attn_mask", "attn_mask_q" }) {
+        for (int64_t k : { 2048, 4096, 6656, 9984 }) {
+            for (int64_t n : { 1, 8, 9, 13, 16, 17 }) {
+                test_cases.emplace_back(new test_mul_mat_src1_pack(producer, k, n));
+            }
+        }
+    }
+
+    for (int64_t n : { 64, 1024, 2048, 2052, 4096, 6656, 6658, 16384, 16388 }) {
+        test_cases.emplace_back(new test_rms_norm_add_rms_norm({ n, 16, 1, 1 }, false, false));
+        test_cases.emplace_back(new test_rms_norm_add_rms_norm({ n, 3, 5, 2 }, true, false));
+        test_cases.emplace_back(new test_rms_norm_add_rms_norm({ n, 7, 1, 1 }, true, true));
+    }
+
+    for (int64_t n_tokens : {4, 5, 6, 7, 8, 9}) {
+        test_cases.emplace_back(new test_qwen4_hc_pre_projection(n_tokens));
+    }
+    for (int nt : {4, 5, 6, 7, 8, 9}) {
+        test_cases.emplace_back(new test_hc_norm_pack(nt, 256));
+        test_cases.emplace_back(new test_hc_norm_pack(nt, 260));
+        test_cases.emplace_back(new test_hc_norm_pack(nt, 256, true));
+        test_cases.emplace_back(new test_hc_norm_pack(nt, 260, true));
+    }
+
     for (bool with_w : { false, true }) {
         for (bool with_f : { false, true }) {
             for (std::array<int64_t, 4> ne : std::initializer_list<std::array<int64_t, 4>>{ {128, 24, 1, 1}, {128, 4, 7, 1}, {16, 24, 3, 1}, {1500, 2, 3, 2} }) {
@@ -4990,6 +5259,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,         9,   128, 2048, false, 1, 1, false, false, true, false, { 1, 1 }));
     // on DGX Spark also the expert gate and up matmuls at 8 tokens, instead of the fused MMVQ path
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K,   GGML_GLU_OP_SWIGLU,         8,   128, 2048, true, 16, 4, true));
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        for (bool skip : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 8, 256, 2048, true, 16, 8, true, false, true, false, {1, 1}, skip));
+        }
+    }
+    for (ggml_type type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU_CLAMP, 5, 256, 2048, true, 82, 8, true));
+    }
     // NVFP4 gate and up with weight scales at 8-24 tokens: few-row MMQ, where enabled, takes each matmul with its weight scale
     for (int64_t m : {8, 13, 24}) {
         test_cases.emplace_back(new test_mul_mat_fusion         (GGML_TYPE_NVFP4, GGML_GLU_OP_SWIGLU, m, 1000, 4096, false, 1, 1, false, false, true, true, { 1, 1 }));

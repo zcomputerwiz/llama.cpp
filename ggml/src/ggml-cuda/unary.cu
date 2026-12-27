@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
+#include "quantize-mmq-few.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -780,6 +781,49 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
     }
+}
+
+// Each thread computes and quantizes 4 values of one column, columns beyond ncols are stored as zeros in packed only.
+template <float (*op)(float)>
+static __global__ void gated_pack_kernel(const float4 * x, const float4 * g, float4 * dst, int4 * packed, const int n4, const int ncols) {
+    ggml_cuda_pdl_lc();
+    const int i   = blockDim.x*blockIdx.y + threadIdx.x;
+    const int col = blockIdx.x;
+    if (i >= n4) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    float4 r = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (col < ncols) {
+        const int64_t j = int64_t(col)*n4 + i;
+        const float4 a = x[j];
+        const float4 b = g[j];
+        r = make_float4(op(a.x)*b.x, op(a.y)*b.y, op(a.z)*b.z, op(a.w)*b.w);
+        dst[j] = r;
+    }
+    quantize_mmq_few_store_q4_K(r, packed, i, col, gridDim.x/MMQ_FEW_NCOLS);
+}
+
+bool ggml_cuda_can_gated_pack(const ggml_unary_op op, const ggml_tensor * x, const ggml_tensor * g, const ggml_tensor * dst) {
+    if (op != GGML_UNARY_OP_SILU && op != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, g, dst }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(t, dst) || !ggml_is_contiguous(t) || (uintptr_t) t->data % 16 != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ggml_cuda_op_gated_pack(ggml_backend_cuda_context & ctx, const ggml_unary_op op, const ggml_tensor * x, const ggml_tensor * g, ggml_tensor * dst, int4 * packed) {
+    const int n4    = dst->ne[0]/4;
+    const int ncols = dst->ne[1];
+    constexpr int threads = 128;
+    const ggml_cuda_kernel_launch_params launch_params{ dim3(GGML_PAD(ncols, MMQ_FEW_NCOLS), (n4 + threads - 1)/threads, 1), dim3(threads, 1, 1), 0, ctx.stream() };
+    const auto kernel = op == GGML_UNARY_OP_SILU ? gated_pack_kernel<op_silu> : gated_pack_kernel<op_sigmoid>;
+    ggml_cuda_kernel_launch(kernel, launch_params, (const float4 *) x->data, (const float4 *) g->data, (float4 *) dst->data, packed, n4, ncols);
 }
 
 /* fused relu + sqr */

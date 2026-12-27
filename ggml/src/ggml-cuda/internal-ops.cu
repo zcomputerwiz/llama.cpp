@@ -1316,6 +1316,43 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
+static __global__ void causal_mask_f16(const int32_t * pos, uint16_t * mask, int64_t nk, int32_t n_swa, int32_t has_tree) {
+    const int64_t k = int64_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (k < nk) {
+        const int32_t key = pos[k];
+        const int32_t q   = pos[nk + blockIdx.y];
+        bool valid;
+        if (key >= 0) {
+            valid = key <= q && (n_swa <= 0 || q - key < n_swa);
+        } else if (has_tree && key <= -2) {
+            const int32_t j = -2 - key;
+            const int32_t tree_mask = pos[nk + gridDim.y + blockIdx.y];
+            valid = j < 32 && ((tree_mask >> j) & 1);
+        } else {
+            valid = false;
+        }
+        mask[blockIdx.y*nk + k] = valid ? 0 : 0xfc00;
+    }
+}
+
+static bool causal_mask_supported(const ggml_tensor * op) {
+    const auto * pos = op->src[0];
+    return pos && pos->type == GGML_TYPE_I32 && ggml_is_vector(pos) && ggml_is_contiguous(pos) &&
+           op->type == GGML_TYPE_F16 && ggml_is_matrix(op) && ggml_is_contiguous(op) &&
+           op->ne[1] <= 65535 &&
+           (pos->ne[0] == op->ne[0] + op->ne[1] || pos->ne[0] == op->ne[0] + 2*op->ne[1]);
+}
+
+static void causal_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    int32_t n_swa = 0;
+    int32_t has_tree = 0;
+    memcpy(&n_swa, &dst->op_params[GGML_INTERNAL_OP_PARAMS], sizeof(n_swa));
+    memcpy(&has_tree, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 1], sizeof(has_tree));
+    const dim3 grid((dst->ne[0] + 255)/256, dst->ne[1]);
+    causal_mask_f16<<<grid, 256, 0, ctx.stream()>>>(
+            (const int32_t *) dst->src[0]->data, (uint16_t *) dst->data, dst->ne[0], n_swa, has_tree);
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -1323,6 +1360,7 @@ struct ggml_cuda_internal_op {
 };
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+    { "ggml_internal_causal_mask",  causal_mask_supported,                     causal_mask_cuda                },
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS

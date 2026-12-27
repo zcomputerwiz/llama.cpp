@@ -6,13 +6,10 @@
 #include "common-float.cuh"
 #include "common-math.cuh"
 #include "quantize.cuh"
+#include "quantize-mmq-few.cuh"
 #include "mmq-few.cuh"
 #include "convert.cuh"
 #include <cstdint>
-
-// HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
-struct alignas(4) mmq_i8x4 { int8_t x, y, z, w; };
-static_assert(sizeof(mmq_i8x4) == 4);
 
 static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
@@ -756,54 +753,9 @@ void quantize_mmq_q8_1_cuda(
     });
 }
 
-// Stores the 4 values xi of a thread, values [iu, iu + 4) of column g in a unit of 256 values, in the column group yg of the unit, see quantize.cuh for the layouts.
-template <mmq_q8_1_ds_layout ds_layout, bool wmma>
-static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, int4 * yg, const int iu, const int g) {
-    // the 32 values of a sub-block are held by 8 threads
-    float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
-    amax = warp_reduce_max<8>(amax);
-
-    const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
-    mmq_i8x4 q;
-    q.x = roundf(xi.x*d_inv);
-    q.y = roundf(xi.y*d_inv);
-    q.z = roundf(xi.z*d_inv);
-    q.w = roundf(xi.w*d_inv);
-    const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
-
-    [[maybe_unused]] float sum = 0.0f;
-    if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = d*warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
-    }
-
-    const int s = iu / QK8_1; // sub-block
-    const int k = iu % QK8_1; // first value in sub-block
-
-    if constexpr (wmma) {
-        ggml_cuda_memcpy_1<4>((int *) yg + (s*MMQ_FEW_WMMA_NCOLS + g)*8 + k/4, &q);
-        if (k == 0) {
-            int * ds = (int *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2) + (s*2 + g % 2)*8 + g/2;
-            if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-                *(float *) ds = d;
-            } else {
-                *(half2 *) ds = make_half2(d, sum);
-            }
-        }
-        return;
-    }
-
-    ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
-    if (k == 0) {
-        int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
-        if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-            ((float *) ds)[2*(s % 2) + g % 2] = d;
-        } else {
-            ((half2 *) ds)[2*(s % 2) + g % 2] = make_half2(d, sum);
-        }
-    }
-}
-
-static __global__ void hc_norm_pack(const float4 * x, const float4 * gamma, float4 * dst, int4 * packed, int nt, float eps) {
+template <bool post>
+static __global__ void hc_norm_pack(float4 * x, const float4 * gamma, float4 * dst, int4 * packed, int nt, float eps,
+        const float4 * block, const float4 * residual, const float * gate, int64_t stride) {
     constexpr int threads = 512;
     const int token = blockIdx.y;
     const int i = blockIdx.x*threads + threadIdx.x;
@@ -811,7 +763,16 @@ static __global__ void hc_norm_pack(const float4 * x, const float4 * gamma, floa
     float4 r = make_float4(0, 0, 0, 0);
     if (token < nt) {
         __shared__ float sums[threads/WARP_SIZE];
-        const float4 v = x[j];
+        float4 v;
+        if constexpr (post) {
+            const float p = 2.0f * (1.0f / (1.0f + expf(-gate[token*stride + blockIdx.x])));
+            const float4 b = block[token*threads + threadIdx.x];
+            const float4 a = residual[j];
+            v = make_float4(b.x*p + a.x, b.y*p + a.y, b.z*p + a.z, b.w*p + a.w);
+            x[j] = v; // The next residual update still needs the unnormalized streams.
+        } else {
+            v = x[j];
+        }
         const float4 m = gamma[i];
         const float ss = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
         const float scale = rsqrtf(block_reduce<block_reduce_method::SUM, threads>(ss, sums)/2048 + eps);
@@ -822,11 +783,16 @@ static __global__ void hc_norm_pack(const float4 * x, const float4 * gamma, floa
     quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_D4, false>(r, yg, 4*i % QK_K, token);
 }
 
-void ggml_cuda_hc_norm_pack(const ggml_tensor * mul, int4 * packed, cudaStream_t stream) {
+void ggml_cuda_hc_norm_pack(const ggml_tensor * mul, int4 * packed, cudaStream_t stream, bool post) {
     const ggml_tensor * norm = mul->src[0];
     const ggml_cuda_kernel_launch_params params(dim3(4, MMQ_FEW_NCOLS), dim3(512), 0, stream);
-    ggml_cuda_kernel_launch(hc_norm_pack, params, (const float4 *) norm->src[0]->data, (const float4 *) mul->src[1]->data,
-            (float4 *) mul->data, packed, (int) mul->ne[2], ggml_get_op_params_f32(norm, 0));
+    const ggml_tensor * x = norm->src[0];
+    const ggml_tensor * gate = post ? x->src[2]->src[0]->src[0] : nullptr;
+    auto kernel = post ? hc_norm_pack<true> : hc_norm_pack<false>;
+    ggml_cuda_kernel_launch(kernel, params, (float4 *) x->data, (const float4 *) mul->src[1]->data,
+            (float4 *) mul->data, packed, (int) mul->ne[2], ggml_get_op_params_f32(norm, 0),
+            post ? (const float4 *) x->src[0]->data : nullptr, post ? (const float4 *) x->src[1]->data : nullptr,
+            gate ? (const float *) gate->data : nullptr, gate ? int64_t(gate->nb[1]/sizeof(float)) : int64_t(0));
 }
 
 // Each thread quantizes 4 values of one column, see quantize.cuh for the layouts.
@@ -879,7 +845,7 @@ static __global__ void quantize_mmq_few_q8_1(
 template <typename src_t, mmq_q8_1_ds_layout ds_layout, ggml_type type_dst>
 static __global__ void quantize_mmq_few_id_q8_1(
         const src_t * x_ptr, const int32_t * ids, void * vy_ptr, int * pairs, const int64_t ne00, const int64_t s11, const int64_t s12,
-        const int ne11, const int n_experts, const int n_expert_used, const int64_t si1, const int npairs_max,
+        const int ne11, const int n_experts, const int n_expert_used, const int64_t si1, const int npairs_max, const bool reuse,
         ggml_cuda_float_type_t<type_dst> * dst, const int nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
 
@@ -894,7 +860,7 @@ static __global__ void quantize_mmq_few_id_q8_1(
     int4        * GGML_CUDA_RESTRICT vy = (int4 *) vy_ptr;
     ggml_cuda_pdl_sync();
 
-    const int nentries = gridDim.x;
+    const int nentries = reuse ? gridDim.x*n_expert_used : gridDim.x;
     auto expert_of = [&](const int i) {
         const int e = ids[(i / n_expert_used)*si1 + i % n_expert_used];
         return e >= 0 && e < n_experts ? e : -1; // other ids skip the slot
@@ -951,6 +917,30 @@ static __global__ void quantize_mmq_few_id_q8_1(
         for (int p = npairs + threadIdx.x; p < npairs_max; p += blockDim.x) {
             pairs[p*MMQ_FEW_PAIR_INTS + 1] = 0;
         }
+    }
+
+    if (reuse) {
+        // Gate and up use one activation per token. Down uses a different row per expert.
+        const int token = blockIdx.x;
+        const int64_t first = ((int64_t) blockDim.x*blockIdx.y + threadIdx.x)*4;
+        const auto pack = quantize_mmq_few_pack<ds_layout>(quantize_load4(x + token*s12 + first, 0));
+        for (int slot = 0; slot < n_expert_used; ++slot) {
+            const int entry = token*n_expert_used + slot;
+            const int expert = expert_of(entry);
+            if (expert < 0) {
+                if (blockIdx.y == 0 && dst) {
+                    dst_t * row = dst + token*stride_col_dst + slot*stride_channel_dst;
+                    for (int i = threadIdx.x; i < nrows_dst; i += blockDim.x) {
+                        row[i] = ggml_cuda_cast<dst_t>(0.0f);
+                    }
+                }
+                continue;
+            }
+            const int r = rank(entry, expert);
+            int4 * out = vy + (int64_t(pair0[expert] + r/MMQ_FEW_NCOLS)*(ne00/QK_K) + first/QK_K)*MMQ_FEW_Q8_1_INT4;
+            quantize_mmq_few_write<ds_layout, false>(pack, out, first % QK_K, r % MMQ_FEW_NCOLS);
+        }
+        return;
     }
 
     const int     e  = expert_of(blockIdx.x);
@@ -1314,10 +1304,16 @@ static void quantize_mmq_few_id_q8_1_cuda(
 
     const int64_t nentries    = n_tokens*n_expert_used;
     const int64_t block_num_y = (ne00 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
-    const dim3 num_blocks(nentries, block_num_y, 1);
-    const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
+    static const bool enabled = getenv("GGML_CUDA_EXPERT_PACK") && atoi(getenv("GGML_CUDA_EXPERT_PACK"));
+    const bool reuse = enabled && ne11 == 1 && n_expert_used == 8 && n_tokens <= 8 && ne00 == 2048;
+    static const bool log_path = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
+    if (reuse && log_path) {
+        GGML_LOG_INFO("%s: using expert pack for %lld tokens\n", __func__, (long long) n_tokens);
+    }
+    const dim3 num_blocks(reuse ? n_tokens : nentries, reuse ? ne00/QK_K : block_num_y, 1);
+    const dim3 block_size(reuse ? QK_K/4 : CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
 
-    if (quantize_mmq_few_id_use_hash(n_experts, n_expert_used, n_tokens)) {
+    if (!reuse && quantize_mmq_few_id_use_hash(n_experts, n_expert_used, n_tokens)) {
         // at least 2 hash table slots per entry
         int table_bits = 1;
         while ((int64_t(1) << table_bits) < 2*nentries) {
@@ -1351,12 +1347,12 @@ static void quantize_mmq_few_id_q8_1_cuda(
     switch (ds_layout) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D4, type_dst>, launch_params,
-                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max,
+                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max, reuse,
                 dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, type_dst>, launch_params,
-                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max,
+                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max, reuse,
                 dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
             break;
         default:

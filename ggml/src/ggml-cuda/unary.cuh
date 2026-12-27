@@ -93,6 +93,10 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
 
+// dst = op(x)*g with SILU or SIGMOID, also stores dst quantized for the few-row MMQ, packed: see ggml_cuda_mmq_few_src1_dst
+bool ggml_cuda_can_gated_pack(ggml_unary_op op, const ggml_tensor * x, const ggml_tensor * g, const ggml_tensor * dst);
+void ggml_cuda_op_gated_pack(ggml_backend_cuda_context & ctx, ggml_unary_op op, const ggml_tensor * x, const ggml_tensor * g, ggml_tensor * dst, int4 * packed);
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
 void ggml_cuda_op_gdn_beta_gate(

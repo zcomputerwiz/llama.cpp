@@ -2,6 +2,238 @@
 
 ## 0. Current State & Handoff Summary
 
+### Muse DFlash2 GPU greedy/adaptive selection with tensor-split draft
+
+When `--muse-draft-tp` (`ffn` or `full`) places `t_h_nextn` on a `Meta` backend, looking up `ggml_backend_cuda_dflash_greedy` or `ggml_backend_cuda_dflash_adaptive` on the `Meta` registry previously returned null and fell back to the host lattice walk. Added `ggml_backend_meta_mirrored_output` in `ggml/include/ggml-backend-meta-graph.h` and `ggml/src/ggml-backend-meta.cpp`, and wired `src/llama-context.cpp` to unwrap mirrored CUDA `Meta` outputs to rank 0 for `LLM_ARCH_MUSE_GLIMMER` targets.
+
+Verified with `test-backend-sched.exe` (`473/473` passing, including new `test_meta_mirrored_output` covering invalid/split rejection plus CUDA greedy and adaptive execution) and `test-dflash-greedy.exe`, then benchmarked on the `116,428` prompt / `2,048` generated token Muse F16-KV setup (`-ub 1024`, `--cuda-ar-peer-slots`, `--dflash-gpu-greedy`) in `D:/DeepThought/llama-p2p/muse-adaptive/prefix/`:
+
+- `095919` (`Review-a60ff1d81`, `--muse-verifier 8 --muse-draft-tp ffn`): host fallback (`GPU greedy lattice active` absent), `91.41 t/s` decode (`3,104.2 ms` draft over 638 rounds, `1,409/4,466` accepted, `8bf158aa`).
+- `100118` (local, `--muse-verifier 8 --muse-draft-tp ffn`): `GPU greedy lattice active (15 steps)`, `93.20 t/s` decode (`2,987.6 ms` draft over 638 rounds, `1,409/4,466` accepted, exact `8bf158aa` match).
+- `100317` (local, `--muse-verifier 8 --muse-draft-tp full`): `GPU greedy lattice active (15 steps)`, `92.14 t/s` decode (`3,086.6 ms` draft over 637 rounds, `1,410/4,459` accepted, exact `8bf158aa` match).
+- `100515` (local, `--muse-verifier adaptive --muse-draft-tp ffn`): `Muse verifier graph cache enabled` and `GPU greedy lattice active (15 steps)`, `87.41 t/s` decode (`2,913.4 ms` draft over 638 rounds, `1,409/7,198` accepted, all three validation labels intact).
+
+### Muse DFlash2 shared CUDA streams and peer reductions
+
+The verifier and tensor-split draft have different Meta device identities because their weight split callbacks use different model data. Reuse the draft backend when its ordered CUDA ranks match the verifier buffer. Wait for writes on each consumer stream and record the reader completion there. Preserve the existing unwrapped single-device path, and use the existing fallback for incompatible devices. This removes a host event wait and avoids recording completion on an auxiliary backend. No new switch is needed for the ordering fix.
+
+Same Muse setup as below, 116428 prompt and 2048 generated, 1M allocation. Nsight Systems on Windows, 5 s mid-decode captures. Local artifacts in D:/DeepThought/llama-p2p/muse-adaptive/prefix/.
+
+- 220948 vs 221841 before the stream change: with --muse-draft-tp ffn, adding --cuda-ar-peer-slots reduced the median sum of five GPU 0 intervals from conversion end to reduction add end from 715 to 450 us. First convolution projection through vocabulary projection start fell from 3372 to 3123 us. This uses the existing 208 KiB BF16 peer reads.
+- 222133: removing explicit peer-slot consumer events gave 493 us for those five intervals and 3158 us to projection. Reverted. The 222344 run overlapped compilation and is excluded from throughput conclusions.
+- 223015: full draft split matched short code/math/code token hashes d06044f2, 6aa77f26 and d06044f2. The scheduler test now covers five 208 KiB reductions, recapture and six queued shared inputs across distinct compatible Meta devices.
+- 221841 vs 223043: both use --muse-draft-tp ffn --cuda-ar-peer-slots. Comparing 133 and 136 complete verifier-to-state transitions, median cudaEventSynchronize calls between graph launches went from 2 to 0. Median time from the last verifier kernel on either device to the first state kernel went from 948 to 417 us, or 871 to 340 us excluding recorded copies. The original 13.33 ms host wait mostly overlapped verification. Time from verifier kernel end through state kernel completion fell from 1306 to 700 us. Traced decode reached 86.17 vs 88.07 t/s at 81.3% vs 72.2% CPU load. Both accepted 1418/4396 and matched all tokens.
+- Remaining median gaps in 223043: state kernels to draft kernels 1160 us, draft kernels to verification kernels 1512 us. These intervals include copies and host preparation. First draft kernel skew remains 156 us. The Windows event graph already uses one cross-device cudaGraphLaunch.
+- Untraced final build, 223251 vs 223452: FFN with peer slots 91.91 t/s (61.8% decode CPU, draft 3025 ms across 629 rounds, 1418/4396 accepted). Single-GPU draft 92.19 t/s (51.1% CPU, draft 3342 ms across 632 rounds, 1415/4417 accepted). Identical token hash prefix ea3ec54d and all three validation codes. No demonstrated throughput advantage. Keep sharding opt-in. Full 1M prompt remains untested for this change.
+
+### Muse Glimmer 1.5 30B, experimental DFlash2 tensor split
+
+Use --muse-draft-tp off (default), ffn or full with -sm tensor and --spec-type draft-dflash2. Leave the target settings and --muse-verifier 8 unchanged. LLAMA_MUSE_DRAFT_TP accepts the same values. A single explicitly pinned draft device, mixed speculative stages or a different target do not opt into this path. Look for "Muse draft tensor split" and the second Meta() model buffer at load time.
+
+- ffn splits gate/up output channels and matching down input channels. Replicate attention, KV and convolution to keep FFN inputs local. Five FFN reductions per block.
+- full also splits attention heads and KV. Ten reductions per block. The target vocabulary projection is already sharded in the off control.
+- Tested with the same 116428 prompt, 2048 generated tokens, 1M allocation and dual 3090 settings as the prefix study below. Initial development runs (before final CLI wiring) all gave token hash prefix ea3ec54d and all three validation codes. Draft rounding changed proposal counts. This tests greedy output parity on this workload only.
+
+| Draft | Decode t/s | CPU decode | Accepted | Rounds | Draft ms/round | Draft model MiB on primary | Draft KV MiB on primary |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| off | 98.36 | 17.4% | 1415/4417 | 632 | 5.012 | 1784.23 | 45 |
+| ffn | 93.68 | 47.5% | 1418/4396 | 629 | 4.802 | 1249.51 | 45 |
+| full | 95.19 | 35.9% | 1416/4410 | 631 | 4.880 | 1158.10 | 22.5 |
+
+The split reduces primary GPU memory pressure but increases total model memory because some tensors are replicated. CPU load varied. Do not infer a throughput gain from lower cumulative draft time.
+
+Nsight Systems at 116K, earlier prefix control vs --muse-draft-tp ffn. On GPU 0, median summed time of the 15 FFN quantized matrix kernels went from 1705 to 913 us across 143 and 135 complete rounds. Both ranks launched gate/up grids of 312 blocks instead of a single 624-block grid. From first draft convolution projection start to vocabulary projection start the median fell from 3645 to 3372 us. This interval includes the transition to vocabulary scoring. FFN trace decode was 85.43 t/s with 83.1% CPU load. Same token hash and acceptance as the untraced FFN run.
+
+In graph 17 the five 212992-byte reduction copies totaled 34.6 us per round on GPU 0 (median sum). Median summed gaps after conversion before copies and from copy end to add start were 297.4 and 373.2 us respectively. Add kernels totaled 12.8 us. GPU 1 started its first convolution projection 159.5 us later than GPU 0 at median, falling to 4.3 us skew at the first reduction add. This skew overlaps the measured gaps. Check graph launch and stream dependencies before attributing the gaps to any single cause. Local trace: D:/DeepThought/llama-p2p/muse-adaptive/prefix/220948-01-base-n15-half-gpu-width8-trace-ffntp-0-decode.nsys-rep.
+
+Final CLI checks confirmed both split modes loaded their expected Meta() buffers. FFN repeat at 116K matched the earlier FFN tokens and acceptance at 88.49 t/s with 84.4% CPU load. Full split matched the short code/math/code control hashes. No filled 1M prompt test of sharding yet. Keep off for throughput until matched CPU trials show a win.
+
+### Muse Glimmer 1.5 30B, fixed-eight draft projection
+
+Keep --spec-draft-n-max 15 --dflash-gpu-greedy --muse-verifier 8. The draft still runs all 16 noncausal positions. Only the seven usable proposals need output projection and selection. Reducing n-max changes the draft inputs. Use --no-muse-draft-prefix for the previous path. Full (default), adaptive, probabilistic, DMTP and Qwen4 paths are unchanged. A separate graph type protects replay. Both GPU selection and the fallback host walk stop before padded rows.
+
+Dual RTX 3090 NVLink, tensor split, UD-Q4_K_XL target, Q4_K_M draft, 1048576 context, F16 KV, greedy seed 42. Results below use the same prompts and generated token IDs within each group.
+
+- 116428 prompt + 2048 generated, 632 rounds, 1415/4417 accepted. Prefix runs reached 99.23 and 97.11 t/s (CPU 16.6% and 22.2%). Opt-out reached 91.80 (46.5%) and 40bc2c220 reached 93.74 (33.2%).
+- Paired 116K Nsight Systems captures, GPU 0, 140 control and 141 prefix interior rounds. Median output projection fell from 500.1 to 402.4 us. Median elapsed time from projection start through greedy selection fell from 933.1 to 796.3 us (-14.7%). Top-k grid X fell from 15 to 7, gather bytes from 3840 to 1792 and selected ID readback from 60 to 28 bytes. Traced decode was 87.52 vs 86.57 t/s (CPU 61.9% vs 69.8%).
+- 1044480 prompt + 3072 generated, 840 rounds, 2231/5876 accepted. Opt-out vs prefix prefill 614.67 vs 616.37 t/s, decode 70.38 vs 75.26 t/s, cumulative draft 4736 vs 4295 ms, sampled peak 19421 vs 19415 MiB per GPU. CPU 87.5% vs 43.9% limits attribution of throughput gains. Neither output repeated a 32-token sequence. Both reached the generation cap. Code correctness was not evaluated.
+
+Local captures, launch arguments and results are in D:/DeepThought/llama-p2p/muse-adaptive/prefix/.
+
+### Muse Glimmer 1.5 30B, full-depth verifier comparison
+
+Use the earlier Muse FP16 KV command with --dflash-gpu-greedy instead of --no-dflash-gpu-greedy. Keep --spec-draft-n-max 15. Add --muse-verifier 8 for the fastest observed 1M result. It computes all 15 proposals and verifies the anchor plus up to seven. This differs from changing the drafter block size. The default --muse-verifier full preserves the original width. Neither option enables graph caching by default.
+
+--muse-verifier adaptive selects 8 or 16 rows using the product of the first four conditional probabilities (cutoff 0.20), returning the length with the token IDs in one 64-byte readback. It requests --muse-graph-cache automatically. --no-muse-graph-cache explicitly disables that cache and makes adaptive fall back to full. Only single-sequence Muse greedy CUDA DFlash2 selection with 15 proposals, minimum <= 7 and p_min zero can shorten. Host lattice and probabilistic paths are unchanged.
+
+The cache uses at most two independent Meta scheduler/storage slots. Only 8/16 all-output batches qualify. Other sizes stay on the primary scheduler. New prompts and scheduler reservation clear slots. Input callbacks other than the empty sampler still block caching. A reported graph allocation failure disables caching and retries on the primary scheduler. This is a slot limit, not a hard byte limit. Failure injection was not tested.
+
+Six independent prefills of 1044480 tokens, 3072 outputs each, -c 1048576 -ub 1024 -b 2048, FP16 KV, two NVLink 3090s. One run per cell. Matched replay used a separate experimental binary that samples normally then supplies the full-width reference tokens to acceptance. All three replay hashes matched. Free generation changed continuation by width, retained all three codes and showed no duplicate 32-token subsequences. CPU load varied. No statistical speed guarantee.
+
+| Verifier | Free t/s | Replay t/s | Replay CPU | Replay accepted/drafted | Replay ms/round | Free peak MiB/GPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full | 50.42 | 49.89 | 32.3% | 2127/14148 | 65.21 | 19472 |
+| Adaptive | 54.29 | 54.99 | 18.8% | 2132/10377 | 59.48 | 19633 |
+| Fixed 8 | 73.28 | 63.16 | 14.1% | 2078/6944 | 48.96 | 19449 |
+
+Free prefill 616.05-618.95 t/s. Peak memory is sampled nvidia-smi usage, excluding out-of-range startup samples. Local captures in D:/DeepThought/llama-p2p/muse-adaptive/production and matched. Only production code from the repository belongs in deployment. Never deploy the replay binary. Final API compatibility and sampler guard tidy-up tested separately on short requests.
+
+### Muse adaptive verification trial on dd6290d58
+
+Offline first-slot confidence (top score softmax within 16 candidates) predicted emitted length on 8547 held-out head-v2 decisions. Below 0.5 the mean was 1.99 tokens, above 0.99 it was 8.46. Keep the 15-proposal GPU drafter. In the isolated prototype, multiply the first four selected conditional probabilities in the existing greedy CUDA kernel. If the product is below 0.20, verify 8 rows including the anchor, otherwise 16. The same 60-byte transfer marks unused proposals. No new host wait.
+
+116428 input / 2048 output, 1M allocation, FP16 KV, single sequence. Free generation changed continuation across verifier widths. Matched replay sampled normally then substituted the reference IDs for acceptance. All 15 locked runs reproduced the complete reference token hash. Only runs starting 093226 or later with cache in the name actually enabled the cache at request time. The prior no-op sampler input callback prevented eligibility. The trial exempted only the empty callback and reused the Meta scheduler cache with a three-slot limit. For the same 8/16 policy and token stream, scheduler reallocations including prefill fell from 376 to 133 (fixed 16 cached 126).
+
+| Cached width | Locked tokens/s | Free tokens/s |
+| --- | ---: | ---: |
+| 16 | 66.73 (3 runs) | 66.84 |
+| 8 | 67.88 (1 run) | 77.27 |
+| 8 or 16 | 68.08 (3 runs) | 77.76 |
+
+CPU 99.8-100 percent during cached decode. Adaptive saved about 2 percent vs 16 on this replay, with no compelling lead over fixed 8. A three-width policy scored 67.76 once. Free runs matched the uncached tokens for each respective policy, retrieved all three codes and had no repeated 32-token sequence. No general quality or speed conclusion. At lower CPU load without graph caching, fixed 4/8/16 and adaptive 8/16 replay measured 93.73/92.92/90.08/80.59 tokens/s, respectively, with higher CPU load on adaptive. Avoid dynamic shapes without caching.
+
+Local evidence D:/DeepThought/llama-p2p/muse-adaptive. runs and controlled both contain free generations (controlled used the wrong binary). locked is reference replay, cached-natural is normal sampling. trial.patch and cache2.patch are research prototypes only. Never deploy replay.patch. No production changes. Next compare fixed eight and cached adaptive on distinct reference streams under low CPU load and at actual 1M depth. Validate cache ownership across requests and bound VRAM before shipping.
+
+### Muse DFlash2 first-token head plan
+
+Replay on the 116428-token coding prompt, 2048 output tokens, greedy, 15 proposals. Q4_K_M first-slot top 1/2/4/16 covered 436/530/590/630 of 650 rounds. BF16 covered 446/533/602/656 of 680. These are coverage ceilings on different generation paths. After correcting in-set misses offline, the next conditional row chose the reference second token 82/194 and 81/210 times. Fixed suffix boosts and best-continuation lookahead did not consistently win. Preserve the original scorer as the control.
+
+1. Collect training records offline. Start with a single sequence. At a verifier step starting at position p, retain the draft encoder output for the last committed input at p-1, the newly sampled anchor at p, and the first draft slot gate and candidate IDs/unary scores. Label with the target choice following the anchor at p+1, including rejected proposals. Check row indices against a host replay on first prefill, zero/partial/full acceptance, rollback and SWA wrap. Never use the target activation following the anchor or any rejected suffix as input. Skip missing state. Keep data local and split by prompt family, not by token.
+2. Freeze the draft. First compare existing scoring, unary-only, scalar transition calibration, and a gate + anchor-only correction. For the context variant, reuse the draft fc + hidden_norm output (6656), project with the existing frozen selector matrix (256 x 6656), and reuse the predecessor codebook row (256). Sharing the projection is a hypothesis, not evidence the feature spaces match. RMS-normalize the gate, predecessor and projected context separately. Concatenate and apply a zero-initialized bias-free 768-to-256 residual to the first gate only. Keep unary scores, predecessor multiplication, successor codebook, softcap and later slots unchanged.
+3. Fit only 196608 parameters in FP32 initially. Train candidate cross-entropy on in-set labels, record misses separately, and evaluate unconditional top-1 and accepted prefix length. Compare a learned context projection or final target state only if the small version fails. Check held-out coding, math, retrieval and repetition. Test export to BF16, then Q8 only if useful. Do not train on the evaluation generations.
+4. If offline gains hold, prototype opt-in GPU inference. Verify that the committed encoder row is still available on the selector device before reuse. Retain one row per sequence with ordered lifetime if necessary. Precompute the context and anchor contributions during draft work if profiling supports it. Avoid host readback, another vocabulary pass or a separate full transformer layer. Fall back to the unmodified path without valid state. Keep probabilistic selection off for this prototype until rejection uses the corrected proposal distribution.
+5. Benchmark paired runs at 116K and 1M with CPU load, per-position acceptance, tokens/round, draft and verifier time, and end-to-end tokens/s. Use identical targets and flags. Require improved held-out throughput and no quality or latency regression before enabling. Only then test later-slot conditioning and DSpark-style length selection using actual measured graph costs.
+
+Local prototype in D:/DeepThought/llama-p2p/muse-head-v1 uses meta-models/Muse-Glimmer-1.5-30B-assistant revision f8417c127ef82fd30337acd210ea2a89c9f9f65c. initial.pt stores residual weights only, not a runnable GGUF. Synthetic CPU test with real projection and codebooks reproduced all 512 scores exactly with nonzero gradients on all three inputs to the residual matrix. No trained weights or runtime speed result yet.
+
+### Muse Glimmer 1.5 30B, review of 652e93165
+
+Use the full-context command below with --dflash-gpu-greedy in place of --no-dflash-gpu-greedy. Keep peer slots off. The 4x16 tile and activation cache default on. Use --no-cuda-fa-gqa16 and --no-cuda-mmq-few-cache for controls. The tile requires SM 8.6, 128-wide heads, 16 queries, 16 Q heads per single KV head, aligned dense GQA and at least 32768 KV positions. Indexed KV stays on the original path.
+
+- GPU 0 microbenchmark at 1044480 KV positions, FP16 8x8 / 4x16 / experimental 8x16 took 2288 / 2242 / 2425 us. The 4x16 output matched byte for byte. Dropped 8x16. Q8_0 took 3150 us on the original path.
+- 116428 input and 2048 generated before enabling 4x16, FP16 cache on / off gave 88.60 / 88.52 t/s, identical tokens and 1397/9718 accepted. Q8_0 dense with FP16 SWA gave 81.35 t/s and 1358/10273 accepted.
+- Matched traced 995736fce vs reviewed build with 4x16, 1044480 input and 3072 generated. Prefill 615.01 vs 614.51 t/s, decode 59.65 vs 60.75 t/s. Both accepted 2300/11512, retrieved all three labels and matched token SHA256. System CPU during decode 21.2% vs 40.2%. Single runs, do not infer an untraced throughput gain.
+- Nsight Systems 5116 vs 5127 ms, 969 long dense kernels on GPU 0 took 2210.6 vs 2164.5 ms. Quantization calls fell from 34584 to 17362 and 85.4 to 40.4 ms. Fused RMSNorm/RoPE already active, unchanged at 24.3 ms. New trace includes 75 GPU greedy calls and 74 batched 16 KiB candidate copies on rank 0.
+- Both devices without kernels or copies for 731.8 vs 836.4 ms, of which gaps over 1 ms account for 102.9 vs 228.8 ms. The 208 KiB copy to AllReduce add gap remains 270.6 vs 301.5 ms. Peer slots removed copies in a shorter trace but retained waits. Next isolate the 60-byte greedy readback to 64-byte upload gap (137.5 ms) under matched host load. Local captures in %TEMP%/llama-event-graph-20261207/muse-dense/old.sqlite and muse-review/new.sqlite.
+
+### Muse Glimmer 1.5 30B, full-context trial
+
+Target unsloth UD-Q4_K_XL and matching dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf on two NVLink RTX 3090s. CUDA_SCALE_LAUNCH_QUEUES=4x. Append to the target and draft arguments:
+
+```
+-sm tensor -ngl 999 -fa 1 -c 1048576 -np 1 -ctk f16 -ctv f16 -b 2048 -ub 1024 -t 4 -tb 4 --backend-sampling --spec-type draft-dflash2 --spec-draft-n-max 15 --batch-candidates --cuda-fa-stream-k-shared --cuda-ar-fuse-add --no-cuda-gdn-prepare --no-cuda-expert-pack --no-cuda-mmvq-split-gate --no-cuda-fa-balance --no-dflash-gpu-greedy --muse-causal-mask --reasoning off --seed 42 --no-cache-prompt
+```
+
+- Nsight Systems, 116428 prompt, 1M allocation, Q4_0/Q8_0 KV, ubatch 2048: 5092 ms active trace span, both devices without recorded kernels or copies for 806 ms. GPU 1 spent 1774 ms in mul_mat_q_few, 581 ms in flash_attn_ext_f16 and 241 ms in K/V dequantization. These are kernel sums, not mutually exclusive wall times. FP16 KV avoids that conversion and fit with ubatch 1024. No matched million-token quantized baseline. Target KV per rank: 6656 MiB for 13 dense layers, 58.5 MiB for 39 SWA layers. Next investigate long dense attention throughput, not just launch gaps.
+- --muse-causal-mask (experimental, off by default, --no-muse-causal-mask for control) uploads physical key positions with holes and query positions and constructs the dense FP16 mask on the backend. For 1048576 keys and 1024 queries, about 4 MiB of positions replaces a 2048 MiB host mask per batch. The GPU still materializes the mask. Only single-sequence Muse causal FA, at least 32768 keys and 8 queries, no indexed rows, 2D positions or ALiBi. SWA and DFlash unchanged. Observed Meta() placement. CPU and both GPUs passed test-causal-mask, including 1048576 columns, gaps and reordered keys.
+- Uncached FP16 A/B, 1044480 input tokens plus 3072 generated, no context shift. Standard vs compact: prefill 595.20 vs 614.69 t/s (1754.85 vs 1699.19 seconds), decode 58.74 vs 61.56 t/s. Last ~127K prefill 365.15 vs 384.29 t/s. CPU prefill 8.0 vs 21.6 percent, decode 9.4 vs 16.2 percent. Pinned host compute reserve 2106 vs 62 MiB. Sampled peak 19550 vs 19522 MiB per card. All generated tokens and text identical, 2300/11512 drafts accepted in both. All three synthetic codes at offsets 3000, 522000 and 1038000 occurred in order in the first 350 characters. Completion capped, implementation quality not graded. One pair only. 116428-token check matched all 2048 tokens; prefill 1631 vs 1613, decode 83.40 vs 85.98 t/s.
+- Local evidence under %TEMP%/llama-event-graph-20261207/muse-million (trace), muse-full (FP16 pair) and muse-current (256K depth sweep). Harness muse-mask.py uses a repeated engineering-notes filler, token-ID prompt and local streaming completion with seed 42 and temperature zero. Allow over 30 minutes for the long request on this machine.
+
+### Speculative prompt reuse
+
+--spec-borrow-prompt (default on) / --no-spec-borrow-prompt. Scan for null placeholders with std::find before draft dispatch. The slot lends its existing vector to synchronous drafters until handle_last_sampled_token updates the prompt. Use persistent filtered scratch for media or other null IDs. This removes the per-round allocation and copy on text, but still searches for nulls. Static Windows CPU test-server-component passed all 282 assertions.
+
+- %TEMP%/llama-event-graph-20261207/borrow-prompt. No-loop compact GPU greedy, 122083 prompt, 5064 generation, identical tokens (874e3f89) and 3947/7812 accepted. Copy 175.98 t/s at 41.8 percent CPU, borrow 180.36 at 37.0 percent. One pair with varying CPU load is insufficient to establish a speedup.
+
+### Greedy DFlash2 selector and device handoff work orders, 2026-12-21
+
+WO-G1 (implemented). --dflash-gpu-greedy / --no-dflash-gpu-greedy, default off. Select the tail of a single DFlash2 or DMTP block on the lattice backend. For each position, compute all 16 predecessor choices in parallel with strict first-maximum semantics, then follow the chain from predecessor zero. Only IDs return to the existing host output buffer. The host still synchronizes and assembles the verifier batch. Fall back to the existing lattice for sampling, positive p_min, multiple sequences, unsupported shapes, split batches or an unavailable CUDA extension. The DMTP MTP prefix is unchanged.
+
+- Standalone test-dflash-greedy passed on each RTX 3090. Covers predecessor changes, ties, NaN in slot zero, random padded data, 1/6/15 steps and rejected layouts. Parser test passed. At p_min 0.1 the fallback matched the 256-token control. Muse 15-step math and popcount returned identical chat content and acceptance counts. GPU/CPU rates were 124.36/133.15 and 116.56/128.85 t/s respectively.
+- Qwen4 no loop, seven proposals, balanced FA, mask repeat and PLE prefetch skip. 122083 prompt tokens, 6091 generated, identical token hash and 4738/9464 accepted. GPU selector 189.21 t/s at 17.6 percent CPU, host 181.44 at 30.4 percent. No speedup established. Trace recorded 186 GPU walks averaging 4.38 us. Median selector download 7.68 to 2.50 us (65536 to 24 bytes). Median time from last stream synchronization return to next upload 476 to 469 us. Do not treat the small download as elimination of the CPU dependency. Evidence under %TEMP%/llama-event-graph-20261207/selector-{gap-eos,gap-trace,muse-test,cutoff}.
+
+WO-G2 (implemented, diagnostic only). --dflash-device-shadow / --no-dflash-device-shadow, default off. Shadow takes precedence over compact GPU selection. With one sequence, an eight-token Qwen4 DMTP block and a CUDA0 lattice on a two-device peer-capable tensor setup, the target owns alternating slots. A ready event covers selection and the 32-byte peer copy. Two consumed events guard reuse. The CPU still walks the full lattice and supplies the verifier. At target input setup the diagnostic uses the first row of real KV history and the device IDs to recompute the PLE rows on both GPUs. It checks both sets of IDs and rows against the actual host inputs. A different position, sequence or block size skips the check. This validates separate device buffers, not graph binding or removal of a host wait.
+
+- test-dflash-greedy passed with both devices (including missing history, EOS, discarded slots, negative test and teardown with pending work) and separately on each GPU. test-arg-parser passed.
+- Evidence in %TEMP%/llama-event-graph-20261207/device-shadow. Same no-loop settings as G1, 122083 prompt, identical 5064 generated tokens (874e3f89), 3947/7812 accepted for both runs, no mismatch reported through completion. Last periodic counter 1024 including warmup. Server forcibly terminated by harness after request, no destructor total. Shadow 139.83 t/s at 39.7 percent CPU, compact control 180.01 at 41.6 percent. Leave shadow off for performance. Both differ from the earlier G1 run at token 33, cause unresolved. Do not compare speeds across those different outputs.
+
+Original G2 scope. Add context-owned double-buffered device IDs with per-slot ready and consumed events. Include the anchor and MTP prefix once. Start with one greedy sequence, fixed depth and no penalties. Keep the existing CPU batch authoritative in shadow mode. Compare token IDs, Qwen4 PLE row indices including EOS and previous-token history, and both tensor ranks over repeated graph replays and KV bucket changes. Do not reuse the short-lived CUDA pool allocation as persistent input. No changes to acceptance in this step.
+
+WO-G3a (implemented in shadow mode). Read the anchor's preceding tokens from the target attention cells during draft submission. Queue both PLE hash kernels and pinned readbacks behind selector readiness. Check the pre-draft history against the applied verifier batch as well as IDs and rows. The updated registry entry is versioned because queue and check changed signatures. The two-device test includes a stale-history negative case and abandoned slot reuse. Both single-device tests and test-arg-parser passed.
+
+- %TEMP%/llama-event-graph-20261207/early-shadow. With prompt reuse enabled, same 122083 prompt, 5064 generated tokens (874e3f89), 3947/7812 accepted. 176.96 t/s, 46.1 percent decode CPU. Last periodic count including warmup showed 1024/1024 already ready on both GPUs. No mismatch logged to completion. The earlier late shadow check ran at 139.83 t/s, with different CPU load and prompt copying. This is a diagnostic improvement, not evidence of production speedup.
+- Actual GET_ROWS placement: token_embd.weight on Meta(CUDA0,CUDA1) with Meta indices. per_layer_token_embd.weight (10986 MiB) on CPU with CUDA_Host indices. A device-only binding cannot cover both. Next test one compact pinned readback containing the IDs and PLE rows for the CPU gather, with the ordinary token input handed off on device. Validate the current history and IDs before using staged rows. Readiness here was measured after the CPU lattice walk and host input setup, not before either. Keep CPU authority for stale, mixed or truncated batches.
+
+WO-G3b (pending, verifier submission). Prepare position-only metadata while the selector runs. Bind the persistent IDs and PLE inputs to the existing event-linked two-rank graph. Queue the verifier behind readiness without a device spin loop. Defer host token history updates until IDs are available. Fall back before submission for short blocks, mixed batches, prompts, cancellation or unsupported samplers. Check for stale reads on graph recapture and measure the selector-to-verifier gap and end-to-end time at matched CPU load.
+
+WO-G4 (after G3, acceptance). Compare device greedy prefix and replacement token with the server sampler in shadow mode for every prefix length. Only then drive rollback selection from device state. Verify KV positions, recurrent snapshots, EOS, context reset and subsequent requests. Keep grammar, rejection sampling and host-dependent stopping on the established path. Do not combine this change with graph scheduling experiments.
+
+### No-loop host gaps and DFlash mask expansion, 2026-12-21
+
+Both switches are opt-in with --no- counterparts. --dflash-repeat-mask uploads one dense mask row for single-sequence non-causal DFlash ISWA batches of 2-16 tokens at 32768+ KV cells. It expands that row with GGML_OP_REPEAT. The original host input must be retained separately because the scheduler can redirect the repeat source to its device copy. Sliding-window masks stay independent. --qwen4-ple-skip-prefetch skips the mapped row prefetch hint for up to eight tokens, preserving all lookups. Keep prefetch for cold files or memory pressure if testing shows a regression.
+
+Qwen4 tensor split, no loop adapter, --cuda-fa-balance, DFlash2 seven proposals, reasoning off. Across seven 122083-token normal-stop runs, all 6091 output token IDs matched (101f0462 prefix), 4738/9464 accepted. Decode t/s (CPU percent) in order: control 175.55 (45.7), skip prefetch 190.54 (17.5), single row 195.56 (9.1), both 197.43 (7.0), control 192.94 (11.6), control 192.42 (11.7), both 194.33 (11.7). The last pair gained 1.0 percent at matched load. No cold-cache or multi-user throughput claim.
+
+Paired Nsight Systems traces confirm the 1970176-byte dense upload fell to 246272 bytes (162 to 24 us). Time without recorded GPU work was 30.1 percent control and 30.5 percent combined at different CPU loads (47.8 and 60 percent). In control, median time from last stream sync return to next upload call was 549 us after the 65536-byte readback and 453 us after the 40-byte copy. Combined: 543 and 419 us. These intervals include host scheduling. Next investigate preparing position-only inputs while selector computation is outstanding. Do not mutate KV state or consume token-dependent rows before acceptance. Local evidence under %TEMP%/llama-event-graph-20261207/{gap-probe,gap-trace,gap-eos}.
+
+### Muse Glimmer smoke tests and Qwen4 depth follow-up, 2026-12-20
+
+Muse Glimmer 1.5 30B is now available in the local Hugging Face cache, unsloth/Muse-Glimmer-1.5-30B-GGUF at 3fd47b689ebdc2e160b537717cae869a85e1811a. Pair Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf with dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf. Draft metadata reports block size 16. Use --spec-type draft-dflash2. Tensor split, 32768 context, Q4_0/Q8_0 KV, temperature 0. Chat completions returned 649 and C++20 std::popcount with natural stops. Seven proposals measured 149.77/118.73 t/s (math/code), fifteen 159.56/135.66. Different answer lengths, one sample each. No image test. Raw completions can include self-directed text. Use chat for user-visible responses.
+
+Qwen4 normal-stop reruns with reasoning off, 122083 prompt tokens, default/balanced FA. Base four proposals 158.52/157.87 t/s (18.3/18.5 percent CPU), loop 2 seven proposals 137.54/137.59 (22.2/31.7 percent CPU). All recovered the labels. Base seven proposals below remains fastest in these trials. With reasoning enabled both base seven modes answered the modular arithmetic question correctly. Both reached the code generation cap of 8192, 123.85/121.96 t/s, no repeated 64-token spans. This does not verify completion or rule out semantic repetition.
+
+No-loop Nsight Systems windows (default/balanced) show 33.29/26.22 percent of the combined timeline without kernels, memcpy or memset on either GPU. CPU load varied (51.3/25.9 percent). Common gaps over 50 us included 65536-byte copy to 32-byte copy (median 747/501 us) and 40-byte copy to 32-byte copy (657/401 us). Measure host dispatch around these boundaries before assigning a cause. Local artifacts in muse-test, depth-eos, depth-think and depth-trace under %TEMP%/llama-event-graph-20261207.
+
+### Base model vs loop 2, 2026-12-20
+
+Build 11cfc5723. Use the same tensor split, 256000 context, Q4_0/Q8_0 KV, loop-tail benchmark settings below with --spec-draft-n-max 7. For the base model remove --loop-file, --loop and --loop-prefill-tail together. Reasoning off. Fresh servers, greedy, 122083 prompt tokens. Artifacts in %TEMP%/llama-event-graph-20261207/depth-perf (forced) and depth-eos (normal stopping).
+
+| Base model, normal stop | Decode t/s | Tokens | Prompt t/s | Wall s | Accepted | Decode CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 176.10 | 5387 | 3364 | 67.09 | 4195/8337 | 31.4% |
+| --cuda-fa-balance | 181.41 | 6091 | 3445 | 69.25 | 4738/9464 | 26.5% |
+
+Both returned all three labels and stopped without a repeated 64-token span. This is one pair with different answers and CPU loads. Subtracting warmup counters from draft-dflash2 statistics gives 1191/1352 rounds averaging 25.68/24.83 ms including 5.57/5.40 ms drafting. The remainder includes verification, sampling and host work.
+
+Forced 8192 tokens gave 200.26/195.26 t/s base and 119.81/118.66 loop 2 (default/balanced). Repeated closing tags or tool syntax after the base answer inflated acceptance. Do not rank configurations on those forced rates. With normal stopping the short modular arithmetic check returned 649 in all four modes. The standalone coding check reached its 4096-token cap in all modes. Discard the interrupted four-proposal run because a live server loaded on both GPUs.
+
+### Sparse attention block balancing, 2026-12-20
+
+Experimental --cuda-fa-balance / --no-cuda-fa-balance, default off. On GA10x sparse 256-dimension 8x8 MMA attention with a single output tile, use the device count to divide compacted KV batches across the existing grid. Keep at least one batch per block so fixup slots stay unchanged. No additional synchronization or host reads. Reduction boundaries can change FP rounding.
+
+Nsight Systems, 122083 prompt and 1792 decode, 164-block sparse kernels only. GPU 0/1 mean time was 73.92/73.84 us control (2056 calls each) and 37.40/36.92 us balanced (2014 calls each). Both builds use 255 registers per thread. The 33280-cell backend cases passed 3/3 per GPU per mode, including Q4_0 values. Parser tests passed.
+
+Unprofiled 122083/8192 using the loop 2 DFlash2 setup below. Balanced then control ran 120.72 vs 128.02 t/s at 13.3 vs 8.9 percent CPU, 5985/15436 vs 6105/14600 acceptance, 2206 vs 2086 draft rounds after warmup. Both recovered all labels. Output diverged at zero-based token 22 with a heading before the code. No end-to-end gain established. Prefer the original schedule for this workload. Compare on fixed tokens before further tuning. Local evidence under %TEMP%/llama-event-graph-20261207/fa-check-1220 and fa-balance-1220.
+
+### HC post coverage correction, 2026-12-20
+
+The initial --cuda-hc-post-pack activation log overstated coverage. Nsight Systems node traces at 122083 prompt tokens, 1792 generated tokens showed only six fused calls per GPU. The allocator frequently reuses the old residual exactly for normalized output. Permit matching addresses, shapes and strides because each thread reads its own float4 before storing. Reject other overlaps as before.
+
+With that change, 6618/17377 packing calls on GPU 0 and 6618/15831 on GPU 1 fused in the sampled window. Many other updates already fuse with AllReduce. Mean fused time was 3.06/3.05 us vs about 3.13 + 2.68 us separately. All three trace workloads matched token hashes. Nsight Compute on CUDA0 HC_NORM_PACK nt=8 measured 24 registers/thread, zero local spills, 32 blocks of 512 threads and about 33 percent achieved occupancy in both pack variants. Small grid size limits coverage. The separate update used 26 registers and about 45 percent occupancy.
+
+Both GPUs passed 24/24 focused tests per mode. Full unprofiled 122083/8192 control vs revised fusion gave 120.80 vs 116.76 t/s with 29.4 vs 46.3 percent CPU load. Same token hash and 6105/14600 acceptance. Keep off pending matched-load trials. Local evidence in hc-check-1220 and hc-alias-1220 under %TEMP%/llama-event-graph-20261207.
+
+### QSA mask reuse and Qwen4 HC post packing, 2026-12-20
+
+Both experiments default off and accept matching --no- switches. Long runs used 122083 prompt tokens and 8192 forced decode tokens, loop 2, tail 2048, tensor split, Q4_0/Q8_0 target KV, DFlash2 n=7, seed 42 and temperature 0. All six long runs matched the full token hash (e16dd2c9 prefix), all three retrieval labels and 6105/14600 accepted proposals.
+
+- 0b4c0bf68, --cuda-fa-mask-bits. A temporary rank-0 probe sampled 124 eight-query masks. Existing wide tiles already share 16396 visits as 5015 mean distinct positions. This option saves the count pass ballots for scatter on a single wide GA10x list. Extra scratch is 15 KiB at 122880 cells. Control/bits/bits/control decode rates were 117.26/126.64/127.64/127.98 t/s at 48.8/18.5/11.6/13.2 percent CPU. No clear win under comparable CPU load. FLASH_ATTN_EXT kv=33280 passed both modes on both GPUs.
+- 901fb53c7, --cuda-hc-post-pack. In the earlier expert-profile-2 decode trace, hc_norm_pack immediately followed 11826/12750 GPU 0 post kernels. Fuse the identity sigmoid-gated update with the next RMSNorm and Q8 pack for eligible 5-8 token groups. Preserve the FP32 residual and normalized streams. Path logging confirmed use. HC_NORM_PACK passed 24/24 per device per mode. Fused/control decode was 128.00/129.17 t/s at 13.3/10.2 percent CPU. One pair does not establish a speedup. Measure kernel durations and register pressure before widening this path.
+
+Local runs are under %TEMP%/llama-event-graph-20261207 in qsa-1220, qsa-bits-1220 and hc-post-1220.
+
+### CUDA recurrent preparation and expert packing, 2026-12-20
+
+Code commit `ccc66f086`. The MMVQ output row bound and RMSNorm/RoPE fusion safety checks are unconditional. Three opt-in experiments accept matching `--no-` switches.
+
+- `--cuda-gdn-prepare` gathers convolution state and GDN input nodes before allocation. Meta prepares one common order before splitting. The CUDA matcher requires compatible state stores, shapes, strides and aliases. Keep the existing fallback for other graphs.
+- `--cuda-expert-pack` packs the broadcast gate/up activation once per token per dispatch, then writes the eight expert layouts. Requires 2048 input elements, eight routes and up to eight tokens in the grouped Q8_1 activation path. Down projections and separate hot/cold dispatches still have independent inputs or routing lists.
+- `--cuda-mmvq-split-gate` separates gate and up reads inside the small-K single-column fused Q4_0, Q4_K and Q5_K matvec. The long run tests the switch, not the kernel hit rate.
+
+Two RTX 3090s, Qwen4 UD-Q4_K_XL, full residency, tensor split, loop 2 with 2048-token tail, 256000 context, Q4_0/Q8_0 KV, 2048 batch and ubatch, DFlash2 seven proposals, greedy seed 42, reasoning off. Each fresh server warmed up on 1704/256 then ran the uncached 122083/8192 forced generation. Local results are under `%TEMP%/llama-event-graph-20261207/cuda-recurrent-1220`. The first four runs preceded the Meta callback lookup cache and small-K option. The final three used both code changes.
+
+| Run | Prompt t/s | Decode t/s | Decode CPU | Accepted / proposed |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 3458.3 | 125.49 | 12.2% | 6105 / 14600 |
+| GDN | 3493.7 | 129.24 | 11.1% | 6105 / 14595 |
+| Expert pack | 3448.0 | 126.00 | 17.1% | 6105 / 14600 |
+| GDN + expert pack | 3486.1 | 129.08 | 12.6% | 6105 / 14595 |
+| GDN repeat | 3402.9 | 126.81 | 15.2% | 6105 / 14595 |
+| Control repeat | 3480.9 | 127.74 | 11.5% | 6105 / 14600 |
+| Small-K | 3478.4 | 124.41 | 21.6% | 6105 / 14600 |
+
+All runs recovered all three labels and matched token SHA-256 `e16dd2c9b1be5a299710ac9f60006cbe5c8a245b08cb01d6ffab12f4aedf64f0`. GDN gained 3.0% then lost 0.7% against the paired controls. Leave all three off pending more samples. A separate short run with `LLAMA_OPT_PATH_LOG=1` confirmed convolution state, GDN prologue and expert packing on the actual tensor model. The upstream DeepSeek/GLM HC weight fusion did not match Qwen4 and was excluded. Muse Glimmer has no local checkpoint in the standard HF cache and was not benchmarked.
+
 ### Windows CUDA checkpoint on `origin/cuda-allreduce-p2p-loop`
 
 - Windows CUDA uses one event-ordered graph across both GPUs when peer capture is eligible. The segmented path covers bulk prefill and other ineligible graphs. CUDA draft handoffs wait on producer events on the consumer stream.

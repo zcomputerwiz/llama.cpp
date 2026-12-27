@@ -697,6 +697,41 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
 
 static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync);
+
+// Fill the split state cache for all ancestors of the tensor, sources first and without recursion.
+// A stale entry drops the whole cache, resolving a long chain recursively from there overflows the stack.
+static void ggml_backend_meta_resolve_ancestors(
+        ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor) {
+    auto is_cached = [](const ggml_tensor * t) {
+        const auto & cache = ((const ggml_backend_meta_buffer_context *) t->buffer->context)->split_state_cache;
+        const auto it = cache.find({t, true});
+        return it != cache.end() && memcmp(it->second.second, (const char *) t, sizeof(it->second.second)) == 0;
+    };
+
+    std::vector<const ggml_tensor *> stack = { tensor };
+    while (!stack.empty()) {
+        const ggml_tensor * cur = stack.back();
+        const size_t n_stack = stack.size();
+        if (ggml_nelements(cur) != 0 && (cur == tensor || !is_cached(cur))) {
+            for (int i = 0; i < GGML_MAX_SRC; i++) {
+                const ggml_tensor * src = cur->src[i];
+                if (src != nullptr && src != cur && ggml_backend_buffer_is_meta(src->buffer) && !is_cached(src)) {
+                    stack.push_back(src);
+                }
+            }
+        }
+        if (stack.size() > n_stack) {
+            continue;
+        }
+        stack.pop_back();
+        if (cur != tensor) {
+            ggml_backend_meta_get_split_state(stc, cur, /*assume_sync =*/ true);
+        }
+    }
+}
+
+static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         ggml_backend_meta_simple_tensor_container & stc, const struct ggml_tensor * tensor, bool assume_sync) {
     // FIXME Currently this function preserves/erases the information in n_segments and nr in an inconsistent way.
     // Since the operations in question are developed specifically for llama.cpp this currently does not manifest as a bug there.
@@ -1213,6 +1248,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // Recursive lookups need separate scratch space at each active depth.
         static thread_local std::deque<std::vector<ggml_backend_meta_split_state>> scratch;
         static thread_local size_t scratch_depth = 0;
+        constexpr size_t max_recursion = 4; // the stack frames are large
+        if (scratch_depth >= max_recursion) {
+            ggml_backend_meta_resolve_ancestors(stc, tensor);
+        }
         if (scratch.size() == scratch_depth) {
             scratch.emplace_back(GGML_MAX_SRC, unknown);
         }
@@ -2837,6 +2876,14 @@ static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tens
     }
 }
 
+static void ggml_backend_meta_get_tensor_2d_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data,
+        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    GGML_ASSERT(split_state.axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && "only mirrored tensors are supported");
+    ggml_backend_tensor_get_2d_async(ggml_backend_meta_simple_backend(backend, 0), ggml_backend_meta_buffer_simple_tensor(tensor, 0),
+            data, offset, size, n_copies, stride_tensor, stride_data);
+}
+
 static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     GGML_ASSERT(offset == 0);
@@ -2890,6 +2937,24 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
             GGML_ABORT("fatal error");
         }
     }
+}
+
+ggml_backend_t ggml_backend_meta_mirrored_output(ggml_backend_t backend, const ggml_tensor * tensor, const ggml_tensor ** output) {
+    if (!backend || !ggml_backend_is_meta(backend) || !tensor || !tensor->buffer || !output ||
+            !ggml_backend_buffer_is_meta(tensor->buffer) ||
+            !ggml_backend_dev_supports_buft(ggml_backend_get_device(backend), ggml_backend_buffer_get_type(tensor->buffer))) {
+        return nullptr;
+    }
+    const auto split = ggml_backend_meta_get_split_state(tensor, false);
+    if (split.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED || split.n_segments != 1 || split.nr[0] != 1) {
+        return nullptr;
+    }
+    const auto * local = ggml_backend_meta_buffer_simple_tensor(tensor, 0);
+    if (!local || !ggml_are_same_layout(local, tensor)) {
+        return nullptr;
+    }
+    *output = local;
+    return ggml_backend_meta_simple_backend(backend, 0);
 }
 
 bool ggml_backend_meta_clear_graphs(ggml_backend_t backend) {
@@ -3812,7 +3877,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .set_tensor_async        = */ ggml_backend_meta_set_tensor_async,
     /* .get_tensor_async        = */ ggml_backend_meta_get_tensor_async,
     /* .set_tensor_2d_async     = */ nullptr,
-    /* .get_tensor_2d_async     = */ nullptr,
+    /* .get_tensor_2d_async     = */ ggml_backend_meta_get_tensor_2d_async,
     /* .cpy_tensor_async        = */ ggml_backend_meta_cpy_tensor_async,
     /* .synchronize             = */ ggml_backend_meta_synchronize,
     /* .graph_plan_create       = */ nullptr,

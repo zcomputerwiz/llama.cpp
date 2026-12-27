@@ -170,10 +170,23 @@ struct llama_context {
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
                        ggml_status & ret,
-                              bool   skip_loop_pp = false);
+                              bool   skip_loop_pp = false,
+                              bool   compute = true);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy);
+    struct dflash_selection {
+        int32_t steps;
+        bool selected = false;
+        bool allow_short = false;
+        bool adaptive = false;
+        bool fixed_eight = false;
+    };
+    int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy,
+               dflash_selection * selection = nullptr);
+
+    bool decode_prepare(const llama_batch_ext & batch_inp);
+    int  decode_launch(const llama_token * tokens, int32_t n_tokens,
+            const llama_pos * pos = nullptr, const int32_t * parents = nullptr);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -372,6 +385,17 @@ private:
     // members
     //
 
+    struct {
+        llama_dflash_check check;
+        std::vector<llama_token> prev;
+        llama_pos pos = -1;
+        llama_seq_id seq = -1;
+        int queued = 0;
+        int checked = 0;
+        int ready = 0;
+        int mismatches = 0;
+    } dflash_shadow;
+
     const llama_model & model;
 
     llama_cparams cparams;
@@ -524,6 +548,11 @@ private:
     bool                          gf_cache_enabled = false;
     bool                          gf_cache_meta = false;
     bool                          gf_cache_meta_mtp = false;
+    bool                          gf_cache_muse = false;
+    bool                          gf_cache_muse_failed = false;
+    bool                          muse_adaptive = false;
+    bool                          muse_fixed_eight = false;
+    bool                          muse_draft_prefix = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
@@ -581,4 +610,18 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    struct verify_prep_state {
+        bool                     valid         = false;
+        uint32_t                 n_tokens_all  = 0;
+        uint32_t                 n_outputs_all = 0;
+        llama_memory_context_ptr mctx;
+        llama_ubatch             ubatch        = {};
+        llm_graph_result *       res           = nullptr;
+
+        // inputs that the draft tree changes, looked up while the draft runs
+        ggml_tensor *            t_pos         = nullptr;
+        ggml_tensor *            t_causal[2]   = {};
+    };
+    verify_prep_state verify_prep;
 };

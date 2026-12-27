@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
@@ -156,6 +157,11 @@ int64_t llama_time_us(void) {
 
 // returns true on success
 static bool llama_prepare_model_devices(const llama_model_params & params, llama_model * model) {
+    if (model->arch == LLM_ARCH_DFLASH && params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        const char * mode = std::getenv("LLAMA_MUSE_DRAFT_TP");
+        model->get_split_state_ud.dflash_ffn_only = mode && std::strcmp(mode, "ffn") == 0;
+    }
+
     // create list of devices to use with this model
     if (params.devices) {
         if (params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {

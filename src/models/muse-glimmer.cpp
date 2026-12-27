@@ -93,16 +93,27 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
+            // Small batches: keep the projections of attn_inp together, CUDA can compute them in one launch.
+            // The last layer computes the gate only for the output rows.
+            ggml_tensor * gate = nullptr;
+            if (n_tokens <= 16 && !(il == n_layer - 1 && inp_out_ids)) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                ggml_build_forward_expand(gf, Qcur);
+                ggml_build_forward_expand(gf, Kcur);
+                ggml_build_forward_expand(gf, Vcur);
+                ggml_build_forward_expand(gf, gate);
+            }
+
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
+            // keep each Q/K norm immediately before its RoPE so CUDA can fuse rms_norm+rope
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
-            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
             cb(Qcur, "Qcur_normed", il);
-            cb(Kcur, "Kcur_normed", il);
-
             Qcur = build_rope(Qcur, inp_pos, il);
             cb(Qcur, "Qcur_rope", il);
 
+            Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
+            cb(Kcur, "Kcur_normed", il);
             Kcur = build_rope(Kcur, inp_pos, il);
             cb(Kcur, "Kcur_rope", il);
 
@@ -119,7 +130,9 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             }
 
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+            if (!gate) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+            }
             cb(gate, "attn_gate_proj", il);
 
             gate = ggml_sigmoid(ctx0, gate);

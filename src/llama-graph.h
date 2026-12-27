@@ -46,6 +46,7 @@ enum llm_graph_type {
     LLM_GRAPH_TYPE_ENCODER,
     LLM_GRAPH_TYPE_DECODER,
     LLM_GRAPH_TYPE_DECODER_MTP,
+    LLM_GRAPH_TYPE_DFLASH2_PREFIX_8,
 };
 
 enum llm_fused_op {
@@ -400,6 +401,7 @@ struct llm_attn_mask {
 
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
+    ggml_tensor * causal_pos = nullptr; // I32 [key positions, query positions], negative for absent keys
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
@@ -598,6 +600,7 @@ public:
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
+    ggml_tensor * dense_mask_row = nullptr;
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 

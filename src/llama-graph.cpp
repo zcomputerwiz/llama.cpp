@@ -916,7 +916,16 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     // the kq mask guards on its own buffer: shared cells leave idxs unbacked while the mask stays live
-    mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    if (dense_mask_row) {
+        // The scheduler can redirect the repeat source to a device copy. Fill the original host row.
+        auto mask = self_attn_mask;
+        mask.raw = dense_mask_row;
+        auto first = *ubatch;
+        first.n_tokens = first.n_seq_tokens = 1;
+        mctx->get_base()->set_input_attn_mask(mask, &first, false);
+    } else {
+        mctx->get_base()->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
+    }
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
@@ -933,6 +942,14 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     const auto * mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
 
     this->mctx = mctx;
+
+    if ((self_attn_mask.causal_pos || self_attn_mask_swa.causal_pos) &&
+            (params.ubatch.n_seqs_unq != 1 || params.ubatch.is_pos_2d() || !params.cparams.causal_attn)) {
+        return false;
+    }
+    if (dense_mask_row && (params.ubatch.n_seqs_unq != 1 || params.cparams.causal_attn)) {
+        return false;
+    }
 
     bool res = true;
 
@@ -4363,20 +4380,74 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
 
     auto inp = std::make_unique<llm_graph_input_attn_kv_iswa>(hparams, cparams, mctx_cur);
 
+        static const bool muse_mask = [] {
+            const char * value = std::getenv("LLAMA_MUSE_CAUSAL_MASK");
+            return value && std::atoi(value) != 0;
+        }();
+    static const bool draft_tree_env = [] {
+        const char * value = std::getenv("LLAMA_MUSE_DRAFT_TREE");
+        return value && std::atoi(value) != 0;
+    }();
+    const bool has_tree_mask = draft_tree_env && ubatch.n_tokens == 16;
+    const auto can_use_muse_causal = [&](const llama_kv_cache_context * cache, int64_t min_kv) {
+        return muse_mask && model.arch == LLM_ARCH_MUSE_GLIMMER && cparams.flash_attn && cparams.causal_attn &&
+               cparams.n_seq_max == 1 && ubatch.n_seqs_unq == 1 && !ubatch.is_pos_2d() && !hparams.use_alibi &&
+               !(cparams.fused_kv_rows && cparams.kv_unified && cache->get_n_kv_rows() > 0) &&
+               // only this mask can still change after llama_decode_prepare, so tree batches use it for all sizes
+               (has_tree_mask || cache->get_n_kv() >= min_kv) && ubatch.n_tokens >= 8;
+    };
+    const auto build_muse_causal = [&](llm_attn_mask & mask, const llama_kv_cache_context * cache, int32_t n_swa) {
+        const int32_t has_tree = has_tree_mask ? 1 : 0;
+        mask.n_kv = cache->get_n_kv();
+        mask.causal_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int64_t(mask.n_kv) + (has_tree ? 2 : 1) * ubatch.n_tokens);
+        ggml_set_input(mask.causal_pos);
+        ggml_set_name(mask.causal_pos, n_swa > 0 ? "muse_causal_positions_swa" : "muse_causal_positions");
+        mask.raw = ggml_custom_4d(ctx0, GGML_TYPE_F16, mask.n_kv, ubatch.n_tokens, 1, 1,
+                &mask.causal_pos, 1, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_causal_mask"));
+        static_assert((GGML_INTERNAL_OP_PARAMS + 2) * sizeof(int32_t) <= sizeof(mask.raw->op_params), "causal mask op_params fit");
+        std::memcpy(&mask.raw->op_params[GGML_INTERNAL_OP_PARAMS], &n_swa, sizeof(n_swa));
+        std::memcpy(&mask.raw->op_params[GGML_INTERNAL_OP_PARAMS + 1], &has_tree, sizeof(has_tree));
+        ggml_set_name(mask.raw, n_swa > 0 ? "muse_causal_mask_swa" : "muse_causal_mask");
+    };
+
     {
         inp->self_k_idxs = mctx_cur->get_base()->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+        const auto * base = mctx_cur->get_base();
+        static const bool repeat_mask = [] {
+            const char * value = std::getenv("LLAMA_DFLASH_REPEAT_MASK");
+            return value && std::atoi(value) != 0;
+        }();
+        // Non-causal dense attention uses identical rows for all queries of a single sequence.
+        if (repeat_mask && model.arch == LLM_ARCH_DFLASH && cparams.n_seq_max == 1 && ubatch.n_seqs_unq == 1 &&
+                !cparams.causal_attn && hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_ALL && !hparams.use_alibi &&
+                !(cparams.fused_kv_rows && cparams.kv_unified && base->get_n_kv_rows() > 0) &&
+                base->get_n_kv() >= 32768 && ubatch.n_tokens > 1 && ubatch.n_tokens <= 16) {
+            auto first = ubatch;
+            first.n_tokens = first.n_seq_tokens = 1;
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, base, first, cparams);
+            inp->dense_mask_row = inp->self_attn_mask.raw;
+            inp->self_attn_mask.raw = ggml_repeat_4d(ctx0, inp->dense_mask_row, base->get_n_kv(), ubatch.n_tokens, 1, 1);
+        } else if (can_use_muse_causal(base, 32768)) {
+            build_muse_causal(inp->self_attn_mask, base, 0);
+        } else {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, base, ubatch, cparams);
+        }
     }
 
     {
         GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache for non-SWA");
 
-        inp->self_k_idxs_swa = mctx_cur->get_swa()->build_input_k_idxs(ctx0, ubatch);
-        inp->self_v_idxs_swa = mctx_cur->get_swa()->build_input_v_idxs(ctx0, ubatch);
+        const auto * swa = mctx_cur->get_swa();
+        inp->self_k_idxs_swa = swa->build_input_k_idxs(ctx0, ubatch);
+        inp->self_v_idxs_swa = swa->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, mctx_cur->get_swa(), ubatch, cparams);
+        if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD && hparams.n_swa > 0 && can_use_muse_causal(swa, 1024)) {
+            build_muse_causal(inp->self_attn_mask_swa, swa, (int32_t) hparams.n_swa);
+        } else {
+            inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, swa, ubatch, cparams);
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_base()->get_k_rot();
@@ -5061,11 +5132,34 @@ void llm_graph_context::build_sampling() const {
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
 
-        ggml_tensor * gathered = nullptr;
+        llama_sampler_gathered gathered;
         if (batch_candidates && rows.size() > 1 && rows.back() - rows.front() == rows.size() - 1) {
             ggml_tensor * logits_batch = ggml_view_2d(ctx0, logits_t, logits_t->ne[0], rows.size(),
                     logits_t->nb[1], rows.front() * logits_t->nb[1]);
             gathered = llama_sampler_chain_gather_batch(sampler, ctx0, gf, logits_batch);
+        }
+
+        // a full batch has no unused chains, so the graph keeps its topology
+        llama_sampler_data batch = {};
+        if (gathered && rows.size() == cparams.n_outputs_max_per_seq &&
+                llama_sampler_chain_apply_batch(sampler, ctx0, gf, &batch, gathered)) {
+            const auto add_rows = [&](ggml_tensor * t, std::vector<ggml_tensor *> & t_rows) {
+                if (t == nullptr) {
+                    return;
+                }
+                res->t_sampling_all.push_back(t);
+                const int64_t n = ggml_nelements(t)/rows.size();
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    t_rows[rows[i]] = ggml_view_1d(ctx0, t, n, i*n*ggml_element_size(t));
+                    ggml_build_forward_expand(gf, t_rows[rows[i]]);
+                }
+            };
+            add_rows(batch.sampled,    res->t_sampled);
+            add_rows(batch.probs,      res->t_sampled_probs);
+            add_rows(batch.logits,     res->t_sampled_logits);
+            add_rows(batch.candidates, res->t_candidates);
+            inp_sampling->shard_inputs.emplace(seq_id, llama_sampler_backend_get_shard_input(sampler));
+            continue;
         }
 
         for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {

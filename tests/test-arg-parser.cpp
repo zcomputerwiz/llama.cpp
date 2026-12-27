@@ -315,6 +315,11 @@ static void test(void) {
         const auto old_early = common_get_env("LLAMA_DMTP_DEVICE_STATE_EARLY");
         const auto old_p2p = common_get_env("GGML_CUDA_P2P");
         const auto old_queues = common_get_env("CUDA_SCALE_LAUNCH_QUEUES");
+        std::vector<std::pair<const char *, std::string>> old_speed;
+        for (const char * key : {"LLAMA_MUSE_CAUSAL_MASK", "LLAMA_MUSE_DRAFT_TREE", "LLAMA_MUSE_TREE_MLP", "GGML_CUDA_AR_PEER_POLL"}) {
+            old_speed.emplace_back(key, common_get_env(key));
+            common_set_env(key, "");
+        }
         common_set_env("LLAMA_DFLASH_STATE_PREFIX", "");
         argv = {"binary_name", "-m", "model.gguf", "-ngl", "999", "--host", "--no-dflash-state-prefix",
                 "--spec-type", "draft-dflash2", "-sm", "tensor"};
@@ -322,6 +327,9 @@ static void test(void) {
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), automatic, LLAMA_EXAMPLE_SERVER));
         assert(automatic.sampling.backend_sampling && automatic.meta_mtp_cache);
         assert(automatic.dflash_meta_async_copy && automatic.qwen4_indexer_indirect);
+        assert(automatic.cuda_ar_peer_slots && automatic.cuda_ar_fuse_add == true && automatic.kv_swa_f16);
+        assert(automatic.speculative.draft.n_max == 15 && automatic.n_parallel == 1);
+        assert(common_get_env("LLAMA_MUSE_DRAFT_TREE") == "1" && common_get_env("GGML_CUDA_AR_PEER_POLL") == "51");
         assert(common_get_env("LLAMA_DFLASH_STATE_PREFIX") == "1");
         assert(automatic.hostnames.at(0) == "--no-dflash-state-prefix");
 
@@ -330,17 +338,23 @@ static void test(void) {
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), legacy, LLAMA_EXAMPLE_SERVER));
         assert(!legacy.sampling.backend_sampling && !legacy.dflash_meta_async_copy);
         assert(!legacy.qwen4_indexer_indirect && legacy.cuda_moe_grouped_min == -1);
+        assert(!legacy.cuda_ar_peer_slots && !legacy.cuda_ar_fuse_add.has_value() && !legacy.kv_swa_f16);
+        assert(legacy.speculative.draft.n_max == 3 && legacy.n_parallel == -1);
         assert(legacy.startup_env.empty());
         argv.pop_back();
 
         argv.insert(argv.end(), {"--no-backend-sampling", "--no-meta-mtp-cache", "--no-dflash-meta-async-copy",
                                  "--no-qwen4-indexer-indirect", "--cuda-moe-grouped-min", "0",
-                                 "--no-dflash-state-prefix", "--no-dmtp-device-state-early"});
+                                 "--no-dflash-state-prefix", "--no-dmtp-device-state-early",
+                                 "--no-cuda-ar-peer-slots", "--no-cuda-ar-fuse-add", "--no-kv-swa-f16",
+                                 "--spec-draft-n-max", "7", "-np", "2"});
         common_params disabled;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), disabled, LLAMA_EXAMPLE_SERVER));
         assert(!disabled.sampling.backend_sampling && !disabled.meta_mtp_cache);
         assert(!disabled.dflash_meta_async_copy && !disabled.qwen4_indexer_indirect);
         assert(disabled.cuda_moe_grouped_min == 0);
+        assert(!disabled.cuda_ar_peer_slots && disabled.cuda_ar_fuse_add == false && !disabled.kv_swa_f16);
+        assert(disabled.speculative.draft.n_max == 7 && disabled.n_parallel == 2);
         assert(common_get_env("LLAMA_DFLASH_STATE_PREFIX") == "0");
         assert(common_get_env("LLAMA_DMTP_DEVICE_STATE_EARLY") == "0");
 
@@ -348,10 +362,25 @@ static void test(void) {
         common_set_env("LLAMA_DMTP_DEVICE_STATE_EARLY", old_early);
         common_set_env("GGML_CUDA_P2P", old_p2p);
         common_set_env("CUDA_SCALE_LAUNCH_QUEUES", old_queues);
+        for (const auto & [key, value] : old_speed) {
+            common_set_env(key, value);
+        }
     }
 
     {
         const char * keys[] = {
+            "GGML_CUDA_GDN_PREPARE",
+            "GGML_CUDA_HC_POST_PACK",
+            "LLAMA_DFLASH_GPU_GREEDY",
+            "LLAMA_DFLASH_REPEAT_MASK",
+            "LLAMA_MUSE_DRAFT_TP",
+            "LLAMA_MUSE_DRAFT_PREFIX",
+            "LLAMA_MUSE_VERIFIER",
+            "LLAMA_QWEN4_PLE_SKIP_PREFETCH",
+            "GGML_CUDA_FA_BALANCE",
+            "GGML_CUDA_FA_MASK_BITS",
+            "GGML_CUDA_EXPERT_PACK",
+            "GGML_CUDA_MMVQ_SPLIT_GATE",
             "GGML_CUDA_META_SHARED_BRANCH",
             "GGML_CUDA_MMQ_FEW_SINGLE_STAGE",
             "GGML_SCHED_PINNED_GROWTH",
@@ -389,6 +418,16 @@ static void test(void) {
 
         argv = {
             "binary_name", "-m", "model.gguf",
+            "--cuda-gdn-prepare",
+            "--cuda-hc-post-pack",
+            "--dflash-gpu-greedy",
+            "--dflash-repeat-mask",
+            "--muse-verifier", "8", "--muse-draft-prefix", "--muse-draft-tp", "ffn",
+            "--qwen4-ple-skip-prefetch",
+            "--cuda-fa-balance",
+            "--cuda-fa-mask-bits",
+            "--cuda-expert-pack",
+            "--cuda-mmvq-split-gate",
             "--cuda-meta-shared-branch",
             "--no-cuda-mmq-few-single-stage",
             "--no-sched-pinned-growth",
@@ -414,6 +453,25 @@ static void test(void) {
         };
         common_params enabled;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), enabled, LLAMA_EXAMPLE_SERVER));
+        assert(common_get_env("GGML_CUDA_GDN_PREPARE") == "1");
+        assert(common_get_env("GGML_CUDA_HC_POST_PACK") == "1");
+        assert(common_get_env("LLAMA_DFLASH_GPU_GREEDY") == "1");
+        assert(common_get_env("LLAMA_DFLASH_REPEAT_MASK") == "1");
+        assert(common_get_env("LLAMA_MUSE_VERIFIER") == "8");
+        assert(common_get_env("LLAMA_MUSE_DRAFT_PREFIX") == "1");
+        assert(common_get_env("LLAMA_MUSE_DRAFT_TP") == "ffn");
+        common_params tp;
+        tp.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+        tp.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+        assert(common_base_params_to_speculative(tp).split_mode == LLAMA_SPLIT_MODE_TENSOR);
+        tp.speculative.types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+        assert(common_base_params_to_speculative(tp).split_mode == LLAMA_SPLIT_MODE_NONE);
+        tp.speculative.types.pop_back();
+        assert(common_get_env("LLAMA_QWEN4_PLE_SKIP_PREFETCH") == "1");
+        assert(common_get_env("GGML_CUDA_FA_BALANCE") == "1");
+        assert(common_get_env("GGML_CUDA_FA_MASK_BITS") == "1");
+        assert(common_get_env("GGML_CUDA_EXPERT_PACK") == "1");
+        assert(common_get_env("GGML_CUDA_MMVQ_SPLIT_GATE") == "1");
         assert(common_get_env("GGML_CUDA_META_SHARED_BRANCH") == "1");
         assert(common_get_env("GGML_CUDA_MMQ_FEW_SINGLE_STAGE") == "0");
         assert(common_get_env("GGML_SCHED_PINNED_GROWTH") == "0");
@@ -439,6 +497,16 @@ static void test(void) {
 
         argv = {
             "binary_name", "-m", "model.gguf",
+            "--no-cuda-gdn-prepare",
+            "--no-cuda-hc-post-pack",
+            "--no-dflash-gpu-greedy",
+            "--no-dflash-repeat-mask",
+            "--no-muse-draft-prefix", "--muse-draft-tp", "off",
+            "--no-qwen4-ple-skip-prefetch",
+            "--no-cuda-fa-balance",
+            "--no-cuda-fa-mask-bits",
+            "--no-cuda-expert-pack",
+            "--no-cuda-mmvq-split-gate",
             "--no-cuda-meta-shared-branch",
             "--cuda-mmq-few-single-stage",
             "--sched-pinned-growth",
@@ -463,6 +531,18 @@ static void test(void) {
         };
         common_params reset;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), reset, LLAMA_EXAMPLE_SERVER));
+        assert(common_get_env("GGML_CUDA_GDN_PREPARE") == "0");
+        assert(common_get_env("GGML_CUDA_HC_POST_PACK") == "0");
+        assert(common_get_env("LLAMA_DFLASH_GPU_GREEDY") == "0");
+        assert(common_get_env("LLAMA_DFLASH_REPEAT_MASK") == "0");
+        assert(common_get_env("LLAMA_MUSE_DRAFT_PREFIX") == "0");
+        assert(common_get_env("LLAMA_MUSE_DRAFT_TP") == "off");
+        assert(common_base_params_to_speculative(tp).split_mode == LLAMA_SPLIT_MODE_NONE);
+        assert(common_get_env("LLAMA_QWEN4_PLE_SKIP_PREFETCH") == "0");
+        assert(common_get_env("GGML_CUDA_FA_BALANCE") == "0");
+        assert(common_get_env("GGML_CUDA_FA_MASK_BITS") == "0");
+        assert(common_get_env("GGML_CUDA_EXPERT_PACK") == "0");
+        assert(common_get_env("GGML_CUDA_MMVQ_SPLIT_GATE") == "0");
         assert(common_get_env("GGML_CUDA_META_SHARED_BRANCH") == "0");
         assert(common_get_env("GGML_CUDA_MMQ_FEW_SINGLE_STAGE") == "1");
         assert(common_get_env("GGML_SCHED_PINNED_GROWTH") == "1");

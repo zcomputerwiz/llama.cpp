@@ -1,6 +1,8 @@
 #include "speculative.h"
+#include "../src/llama-ext.h"
 
 #include "common.h"
+#include "dflash-tree-mlp.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
@@ -1287,6 +1289,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // block-internal attention
     bool causal_attn = false;
+    bool muse_tree = false; // verify a draft tree, set for Muse targets only
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
@@ -1339,6 +1342,13 @@ protected:
         n_embd_dec    = llama_model_n_embd(model_dft);
         n_embd_enc    = (int32_t) target_layer_ids_n * n_embd_tgt;
 
+        {
+            const char * value = std::getenv("LLAMA_MUSE_DRAFT_TREE");
+            char arch[32] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            muse_tree = value && std::atoi(value) != 0 && std::strcmp(arch, "muse-glimmer") == 0;
+        }
+
         // read the trained block size from the dflash.block_size metadata key
         block_size = 16;
         {
@@ -1375,10 +1385,29 @@ protected:
             }
         }
 
-        const int32_t n_draft_max = opt.n_draft_max;
+        // Older drafts use the variant's default. Explicit taps apply to all loop passes.
+        auto tap_variant = llama_model_dflash_variant(model_dft);
+        char tap[32] = {};
+        if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0) {
+            if (std::strcmp(tap, "layer_input") == 0) {
+                tap_variant = LLAMA_DFLASH_VARIANT_NONE;
+            } else if (std::strcmp(tap, "attn_input") == 0) {
+                char arch[32] = {};
+                llama_model_meta_val_str(llama_get_model(ctx_tgt), "general.architecture", arch, sizeof(arch));
+                if (std::strcmp(arch, "qwen4exp") != 0) {
+                    throw std::runtime_error("DFlash: the target does not expose the attention input");
+                }
+                tap_variant = LLAMA_DFLASH_VARIANT_DFLASH2;
+            } else {
+                throw std::runtime_error(std::string("DFlash: unknown target_feature_tap: ") + tap);
+            }
+        }
+
+        // a block is decoded in one batch
+        const int32_t n_draft_max = std::max(1, std::min<int32_t>(opt.n_draft_max, (int32_t) llama_n_batch(ctx_dft) - 1));
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
-            LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
-                    __func__, this->params.n_max, this->params.n_min, block_size, n_draft_max);
+            LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d or the batch size %d -- clamping to %d\n",
+                    __func__, this->params.n_max, this->params.n_min, block_size, (int) llama_n_batch(ctx_dft), n_draft_max);
             this->params.n_max = std::min(this->params.n_max, n_draft_max);
             this->params.n_min = std::min(this->params.n_min, n_draft_max);
         }
@@ -1413,23 +1442,8 @@ protected:
         }
 
         // turn on extraction of the target layers' input embeddings
-        const auto variant = llama_model_dflash_variant(model_dft);
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, target_layer_ids[k], variant);
-        }
-
-        // the hidden state the draft was trained on: the layer input (default) or the attention input
-        {
-            char tap[32] = {};
-            if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0 &&
-                std::strcmp(tap, "layer_input") != 0) {
-                if (std::strcmp(tap, "attn_input") != 0) {
-                    throw std::runtime_error(std::string("DFlash: unknown target_feature_tap: ") + tap);
-                }
-                if (!llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
-                    throw std::runtime_error("DFlash: the draft reads the attention input, which this target does not expose");
-                }
-            }
+            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, target_layer_ids[k], tap_variant);
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
@@ -1488,6 +1502,34 @@ public:
                     "Drafts may degrade.\n",
                     __func__, (int) pos_max, N - 1);
         }
+    }
+
+    bool process_tree(llama_seq_id seq_id, const int32_t * rows, const llama_pos * pos, int32_t n_rows) {
+        if (n_rows <= 0) {
+            return true;
+        }
+        if (!use_dev_features) {
+            return false;
+        }
+        auto * ctx_dft = this->params.ctx_dft;
+        const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
+        for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
+            const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+            batch_inject.clear();
+            for (int32_t i = 0; i < n_chunk; ++i) {
+                const llama_pos p = pos[offset + i];
+                const llama_pos pos_arr[4] = { p, p, p, 0 };
+                batch_inject.add_embd_row(rows[offset + i], pos_arr, seq_id, false);
+            }
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+            if (rc != 0) {
+                LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                        __func__, rc, (int) n_chunk, (int) offset);
+                return false;
+            }
+            store_context_features(seq_id, n_chunk);
+        }
+        return true;
     }
 
     bool process(const common_batch & batch_in) override {
@@ -2011,6 +2053,436 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         }
     }
 
+    static bool dflash_gpu_greedy_enabled() {
+        static const bool enabled = [] {
+            const char * value = std::getenv("LLAMA_DFLASH_GPU_GREEDY");
+            return value && std::atoi(value) != 0;
+        }();
+        return enabled;
+    }
+
+    int decode_lattice(int32_t steps, bool sample, llama_token * ids, bool & selected, int32_t * n_selected = nullptr) {
+        const bool enabled = dflash_gpu_greedy_enabled();
+        selected = false;
+        static const bool shadow = [] {
+            const char * value = std::getenv("LLAMA_DFLASH_DEVICE_SHADOW");
+            return value && std::atoi(value) != 0;
+        }();
+        if ((enabled || (shadow && steps == 6)) && n_seq == 1 && selector_top_k == 16 && !sample && params.p_min <= 0.0f && steps > 0 && steps <= 15) {
+            const int ret = llama_decode_dflash_greedy_n(params.ctx_dft, batch.get(), steps, ids, selected, n_selected);
+            if (selected && !logged_gpu_greedy) {
+                SPC_INF("GPU greedy lattice active (%d steps)\n", steps);
+                logged_gpu_greedy = true;
+            }
+            return ret;
+        }
+        return llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    }
+
+    bool logged_gpu_greedy = false;
+    uint64_t n_device_updates_early = 0;
+    llama_dflash_greedy_pending async_pending = {};
+    int32_t async_n_selected = 0;
+    bool    async_active     = false;
+    bool    async_is_tree    = false;
+    bool    last_was_ngram   = false;
+    float   ngram_ema        = 0.80f;
+    uint64_t n_ngram_bypass  = 0;
+    uint64_t n_ngram_acc     = 0;
+    common_speculative_tree draft_tree = {};
+
+    static bool ngram_bypass_enabled() {
+        static const bool enabled = [] {
+            const char * value = std::getenv("LLAMA_MUSE_NGRAM_BYPASS");
+            return value && std::atoi(value) != 0;
+        }();
+        return enabled;
+    }
+
+    bool try_ngram_bypass(common_speculative_draft_params & dp) {
+        last_was_ngram = false;
+        if (!dp.prompt || dp.prompt->size() < 4 || params.n_max < 5) {
+            return false;
+        }
+        if (ngram_ema < 0.35f) {
+            ngram_ema = std::min(0.80f, ngram_ema + 0.15f);
+            return false;
+        }
+        const auto & hist = *dp.prompt;
+        const size_t len = hist.size();
+        const llama_token k0 = hist[len - 4];
+        const llama_token k1 = hist[len - 3];
+        const llama_token k2 = hist[len - 2];
+        const llama_token k3 = hist[len - 1];
+        const llama_token k4 = dp.id_last;
+        // Require at least 5 tokens available to copy after the 5-gram match.
+        if (len < 10) {
+            return false;
+        }
+        const size_t max_m = len - 10;
+        const size_t min_m = (len > 262144) ? (len - 262144) : 0;
+        for (size_t m = max_m + 1; m-- > min_m; ) {
+            if (hist[m + 4] == k4 && hist[m + 3] == k3 && hist[m + 2] == k2 && hist[m + 1] == k1 && hist[m] == k0) {
+                const size_t copy_beg = m + 5;
+                const size_t n_copy = std::min<size_t>((size_t) params.n_max, len - copy_beg);
+                if (n_copy < 5) {
+                    return false;
+                }
+                dp.result->clear();
+                dp.result->insert(dp.result->end(), hist.begin() + copy_beg, hist.begin() + copy_beg + n_copy);
+                conf_rec_valid = false;
+                last_was_ngram = true;
+                n_ngram_bypass++;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (last_was_ngram) {
+            const float hit = (n_accepted >= 1) ? 1.0f : 0.0f;
+            ngram_ema = 0.85f * ngram_ema + 0.15f * hit;
+            n_ngram_acc += n_accepted;
+            last_was_ngram = false;
+        }
+        common_speculative_impl_draft_dflash::accept(seq_id, n_accepted, is_other);
+    }
+
+    struct conf_record {
+        uint32_t magic;
+        int32_t  pos0;
+        int32_t  n_nodes;
+        int32_t  parents[16];
+        int32_t  depths[16];
+        int32_t  cand_idx[16];
+        int32_t  tokens[16];
+        int32_t  target_next[16];
+        int8_t   node_label[16];
+        float    lattice[15 * 272];
+    };
+    FILE *   conf_rec_file = nullptr;
+    bool     conf_rec_init = false;
+    bool     conf_rec_valid = false;
+    conf_record conf_rec_cur = {};
+
+    FILE * get_conf_rec_file() {
+        if (!conf_rec_init) {
+            conf_rec_init = true;
+            const char * path = std::getenv("LLAMA_DFLASH_RECORD_CONF");
+            if (path && path[0] != '\0') {
+                conf_rec_file = std::fopen(path, "ab");
+                if (conf_rec_file) {
+                    LOG_INF("%s: recording DFlash2 confidence data to %s\n", __func__, path);
+                } else {
+                    LOG_WRN("%s: failed to open LLAMA_DFLASH_RECORD_CONF=%s\n", __func__, path);
+                }
+            }
+        }
+        return conf_rec_file;
+    }
+
+    void record_tree_result(uint32_t accept_mask, const llama_token * target_next, int32_t n_nodes) {
+        if (!conf_rec_valid) {
+            return;
+        }
+        conf_rec_valid = false;
+        FILE * f = get_conf_rec_file();
+        if (!f || n_nodes != conf_rec_cur.n_nodes) {
+            return;
+        }
+        for (int32_t i = 0; i < 16; ++i) {
+            conf_rec_cur.target_next[i] = (i < n_nodes && target_next) ? target_next[i] : -1;
+            if (i == 0 || i >= n_nodes) {
+                conf_rec_cur.node_label[i] = -1;
+            } else {
+                const int32_t p = conf_rec_cur.parents[i];
+                if (p >= 0 && ((accept_mask >> p) & 1u)) {
+                    conf_rec_cur.node_label[i] = ((accept_mask >> i) & 1u) ? 1 : 0;
+                } else {
+                    conf_rec_cur.node_label[i] = -1;
+                }
+            }
+        }
+        std::fwrite(&conf_rec_cur, sizeof(conf_rec_cur), 1, f);
+    }
+
+    // Models with recurrent state cannot verify a tree, only Muse is tested.
+    // The accepted path is copied to the draft context from the device features.
+    bool draft_tree_enabled() const {
+        return muse_tree && use_dev_features && n_seq == 1 && params.n_max == 15 && params.p_min <= 0.0f && fits_one_ubatch();
+    }
+
+    // the target verifies the block and the draft context decodes it in one ubatch
+    bool fits_one_ubatch() const {
+        const uint32_t n = params.n_max + 1;
+        return llama_n_batch(params.ctx_tgt) >= n && llama_n_ubatch(params.ctx_tgt) >= n &&
+               llama_n_batch(params.ctx_dft) >= n && llama_n_ubatch(params.ctx_dft) >= n;
+    }
+
+    // Backend penalties count the tokens of the rows before, so they need the final tokens of a linear draft.
+    static bool has_penalties(const common_speculative_draft_params & dp) {
+        return dp.penalty_last_n != 0 && (dp.penalty_repeat != 1.0f || dp.penalty_freq != 0.0f || dp.penalty_present != 0.0f);
+    }
+
+    // a cut tree is not a valid linear draft
+    bool use_tree(const common_speculative_draft_params & dp) const {
+        return draft_tree_enabled() && !(params.probabilistic && dp.result_q) && (dp.n_max <= 0 || dp.n_max >= params.n_max) &&
+               !has_penalties(dp);
+    }
+
+    // Best-first probability-maximizing 16-node tree from DFlash2's top-16 x 15 lattice.
+    void build_draft_tree_from_lattice(
+            const float * lattice,
+            int32_t beg,
+            int32_t n_block_tokens,
+            common_speculative_draft_params & dp) {
+        draft_tree.n_nodes = 0;
+        const int32_t top_k = selector_top_k;
+        const int32_t max_depth = std::min(n_block_tokens - 1, 15);
+        if (top_k != 16 || max_depth <= 0) {
+            return;
+        }
+
+        // Precompute softmax probabilities per (depth, prev_cand) edge lazily on node expansion.
+        struct frontier_cand {
+            float       score;
+            float       raw_reach;
+            int32_t     parent;
+            int32_t     depth;
+            int32_t     cand_idx;
+            llama_token tok;
+        };
+
+        // Zero-allocation stack frontier: max 15 expansions * 4 children = 60 candidates.
+        frontier_cand frontier[64];
+        int32_t frontier_n = 0;
+
+        int32_t node_cand_idx[16] = {};
+        float   node_reach[16]    = {};
+        float   node_conf[16]     = {};
+
+        draft_tree.n_nodes    = 1;
+        draft_tree.parents[0] = -1;
+        draft_tree.depths[0]  = 0;
+        draft_tree.tokens[0]  = dp.id_last;
+        node_cand_idx[0]      = 0;
+        node_reach[0]         = 1.0f;
+        node_conf[0]          = 1.0f;
+
+        auto expand_node = [&](int32_t node_idx) {
+            static const bool use_mlp = [] {
+                const char * value = std::getenv("LLAMA_MUSE_TREE_MLP");
+                return value && std::atoi(value) != 0;
+            }();
+            static const float tree_inv_temp = [] {
+                const char * value = std::getenv("LLAMA_MUSE_TREE_TEMP");
+                const float t = value ? std::strtof(value, nullptr) : 1.0f;
+                return (t > 0.05f && t < 10.0f) ? 1.0f / t : 1.0f;
+            }();
+            const int32_t d = draft_tree.depths[node_idx] + 1;
+            if (d > max_depth) {
+                return;
+            }
+            const float * row = lattice + (size_t) (beg + d) * n_embd_dec;
+            const float * scores = row + top_k + (size_t) node_cand_idx[node_idx] * top_k;
+            float max_s = scores[0];
+            float sum_s = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                max_s = std::max(max_s, scores[k]);
+                sum_s += scores[k];
+            }
+            const float inv_t = use_mlp ? 1.0f : tree_inv_temp;
+            float exps[16];
+            float sum = 0.0f;
+            for (int32_t k = 0; k < top_k; ++k) {
+                exps[k] = std::exp((scores[k] - max_s) * inv_t);
+                sum += exps[k];
+            }
+            const float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;
+            const float base_r  = node_reach[node_idx];
+            const float base_c  = node_conf[node_idx];
+            // Only keep top-4 children per expanded node to bound frontier work.
+            int32_t order[16];
+            for (int32_t k = 0; k < top_k; ++k) {
+                order[k] = k;
+            }
+            std::partial_sort(order, order + 4, order + top_k, [&](int32_t a, int32_t b) {
+                return exps[a] > exps[b];
+            });
+            float margin = 0.0f;
+            float ent = 0.0f;
+            float s_mean = 0.0f;
+            float s_std = 1.0f;
+            if (use_mlp) {
+                s_mean = sum_s / (float) top_k;
+                float var = 0.0f;
+                for (int32_t k = 0; k < top_k; ++k) {
+                    const float df = scores[k] - s_mean;
+                    var += df * df;
+                    const float pr = std::max(exps[k] * inv_sum, 1e-12f);
+                    ent -= pr * std::log(pr);
+                }
+                s_std = std::sqrt(var / (float) top_k) + 1e-6f;
+                margin = scores[order[0]] - scores[order[1]];
+            }
+            for (int32_t j = 0; j < 4; ++j) {
+                const int32_t k = order[j];
+                const float pr = exps[k] * inv_sum;
+                float score = base_r * pr;
+                if (use_mlp) {
+                    const float sc = scores[k];
+                    const float feat[12] = {
+                        pr,
+                        std::log(std::max(pr, 1e-6f)),
+                        sc,
+                        sc - max_s,
+                        (sc - s_mean) / s_std,
+                        margin,
+                        ent,
+                        (float) j / 15.0f,
+                        (float) d / 15.0f,
+                        base_r,
+                        std::log(std::max(base_r, 1e-6f)),
+                        s_std,
+                    };
+                    score = base_c * dflash_tree_mlp::eval(feat);
+                }
+                if (frontier_n < 64) {
+                    frontier[frontier_n++] = {
+                        score,
+                        base_r * pr,
+                        node_idx,
+                        d,
+                        k,
+                        (llama_token) row[k],
+                    };
+                }
+            }
+        };
+
+        expand_node(0);
+
+        while (draft_tree.n_nodes < 16 && frontier_n > 0) {
+            int32_t best_i = 0;
+            for (int32_t i = 1; i < frontier_n; ++i) {
+                if (frontier[i].score > frontier[best_i].score) {
+                    best_i = i;
+                }
+            }
+            const frontier_cand pick = frontier[best_i];
+            frontier[best_i] = frontier[--frontier_n];
+
+            const int32_t idx = draft_tree.n_nodes++;
+            draft_tree.parents[idx] = pick.parent;
+            draft_tree.depths[idx]  = pick.depth;
+            draft_tree.tokens[idx]  = pick.tok;
+            node_cand_idx[idx]      = pick.cand_idx;
+            node_reach[idx]         = pick.raw_reach;
+            node_conf[idx]          = pick.score;
+
+            if (draft_tree.n_nodes < 16) {
+                expand_node(idx);
+            }
+        }
+
+        // Reorder nodes 1..n_nodes-1 by depth (BFS order) so sequence positions are non-decreasing
+        // and every parent index remains strictly less than its child index.
+        const int32_t n = draft_tree.n_nodes;
+        if (n > 2) {
+            int32_t order[16];
+            int32_t inv[16];
+            for (int32_t i = 0; i < n; ++i) {
+                order[i] = i;
+            }
+            std::stable_sort(order + 1, order + n, [&](int32_t a, int32_t b) {
+                return draft_tree.depths[a] < draft_tree.depths[b];
+            });
+            for (int32_t i = 0; i < n; ++i) {
+                inv[order[i]] = i;
+            }
+            common_speculative_tree sorted;
+            int32_t sorted_cand[16] = {};
+            sorted.n_nodes = n;
+            sorted.parents[0] = -1;
+            sorted.depths[0]  = 0;
+            sorted.tokens[0]  = draft_tree.tokens[0];
+            sorted_cand[0]    = node_cand_idx[0];
+            dp.result->clear();
+            for (int32_t i = 1; i < n; ++i) {
+                const int32_t old = order[i];
+                sorted.parents[i] = inv[draft_tree.parents[old]];
+                sorted.depths[i]  = draft_tree.depths[old];
+                sorted.tokens[i]  = draft_tree.tokens[old];
+                sorted_cand[i]    = node_cand_idx[old];
+                dp.result->push_back(sorted.tokens[i]);
+            }
+            draft_tree = sorted;
+            std::memcpy(node_cand_idx, sorted_cand, sizeof(node_cand_idx));
+        } else {
+            dp.result->clear();
+            for (int32_t i = 1; i < n; ++i) {
+                dp.result->push_back(draft_tree.tokens[i]);
+            }
+        }
+
+        if (get_conf_rec_file() && n > 1 && max_depth == 15) {
+            conf_rec_cur = {};
+            conf_rec_cur.magic   = 0x44464331u;
+            conf_rec_cur.pos0    = (int32_t) dp.pos0;
+            conf_rec_cur.n_nodes = n;
+            for (int32_t i = 0; i < n; ++i) {
+                conf_rec_cur.parents[i]  = draft_tree.parents[i];
+                conf_rec_cur.depths[i]   = draft_tree.depths[i];
+                conf_rec_cur.cand_idx[i] = node_cand_idx[i];
+                conf_rec_cur.tokens[i]   = draft_tree.tokens[i];
+            }
+            for (int32_t d = 1; d <= 15; ++d) {
+                const float * row = lattice + (size_t) (beg + d) * n_embd_dec;
+                std::memcpy(conf_rec_cur.lattice + (size_t) (d - 1) * 272, row, 272 * sizeof(float));
+            }
+            conf_rec_valid = true;
+        } else {
+            conf_rec_valid = false;
+        }
+    }
+
+    ~common_speculative_impl_draft_dflash2() override {
+        if (conf_rec_file) {
+            std::fclose(conf_rec_file);
+            conf_rec_file = nullptr;
+        }
+        if (n_device_updates_early > 0) {
+            LOG_INF("%s: DFlash2 queued %llu early device state updates\n", __func__, (unsigned long long) n_device_updates_early);
+        }
+        if (n_ngram_bypass > 0) {
+            LOG_INF("%s: DFlash2 5-gram bypasses=%llu, accepted=%llu (mean %.2f tok)\n",
+                    __func__, (unsigned long long) n_ngram_bypass, (unsigned long long) n_ngram_acc,
+                    (double) n_ngram_acc / (double) n_ngram_bypass);
+        }
+    }
+
+    std::optional<bool> queue_device_state(const common_batch & batch_in) {
+        if (draft_tree_enabled() || n_seq != 1 || !use_dev_features || !batch_in.has_token() || batch_in.has_embd() ||
+                batch_in.size() > 16 || batch_in.size() > (int32_t) llama_n_ubatch(params.ctx_dft)) {
+            return std::nullopt;
+        }
+        for (const auto & token : batch_in.tokens) {
+            if (token.seq_id != 0 || !token.seq_ids_extra.empty() || !token.output || token.id == LLAMA_TOKEN_NULL) {
+                return std::nullopt;
+            }
+        }
+
+        if (n_device_updates_early++ == 0) {
+            LOG_INF("%s: DFlash2 early device state update active\n", __func__);
+        }
+        return common_speculative_impl_draft_dflash2::process(batch_in);
+    }
+
+    virtual bool finish_device_state(const common_batch & /*batch_in*/) {
+        return true;
+    }
+
     void walk_lattice(
             llama_seq_id seq_id,
             const float * lattice,
@@ -2063,18 +2535,16 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         }
     }
 
-    void draft(common_speculative_draft_params_vec & dparams) override {
-        auto & ctx_dft = params.ctx_dft;
-
+    void build_draft_batch(
+            const common_speculative_draft_params_vec & dparams,
+            std::vector<int32_t> & i_block_beg,
+            std::vector<int32_t> & n_block) {
         batch.clear();
-
-        // build one batch holding every drafting sequence's noise block into a single decode
-        // record where each block starts and its size
-        std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
+        i_block_beg.assign(n_seq, -1);
+        n_block.assign(n_seq, 0);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            auto & dp = dparams[seq_id];
+            const auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
             }
@@ -2082,7 +2552,6 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
-
             const int32_t n_draft = params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
@@ -2091,13 +2560,57 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
             }
         }
+    }
+
+    void finish_draft_block(
+            llama_seq_id seq_id,
+            int32_t beg,
+            int32_t n_block_tokens,
+            bool selected,
+            const llama_token * ids,
+            int32_t n_selected,
+            common_speculative_draft_params & dp) {
+        const int32_t n_tok = std::min(n_block_tokens, n_selected + 1);
+        auto & result = *dp.result;
+        const bool sample = params.probabilistic && dp.result_q;
+
+        if (selected) {
+            result.insert(result.end(), ids, ids + n_selected);
+        } else {
+            const float * lattice = llama_get_embeddings_nextn(params.ctx_dft);
+            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            if (use_tree(dp)) {
+                build_draft_tree_from_lattice(lattice, beg, n_block_tokens, dp);
+            } else {
+                walk_lattice(seq_id, lattice, beg, 1, n_tok, 0, dp);
+            }
+        }
+
+        if (result.size() < (size_t) params.n_min) {
+            result.clear();
+            if (sample) {
+                dp.result_q->clear();
+            }
+        }
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        std::vector<int32_t> i_block_beg;
+        std::vector<int32_t> n_block;
+        build_draft_batch(dparams, i_block_beg, n_block);
 
         if (batch.size() == 0) {
             return;
         }
 
-        // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        llama_token ids[15];
+        bool selected;
+        int32_t n_selected = params.n_max;
+        const bool sample_dft = params.probabilistic && dparams[0].result_q;
+        const bool tree = use_tree(dparams[0]);
+        draft_tree.n_nodes = 0;
+        const int ret = decode_lattice(params.n_max, sample_dft || tree, ids, selected,
+                params.n_min <= 7 ? &n_selected : nullptr);
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -2107,26 +2620,99 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             if (i_block_beg[seq_id] < 0) {
                 continue;
             }
-            auto & dp = dparams[seq_id];
-
-            const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
-
-            auto & result = *dp.result;
-            const bool sample = params.probabilistic && dp.result_q;
-
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
-
-            walk_lattice(seq_id, lattice, beg, 1, n_block_tokens, 0, dp);
-
-            if (result.size() < (size_t) params.n_min) {
-                result.clear();
-                if (sample) {
-                    dp.result_q->clear();
-                }
-            }
+            finish_draft_block(seq_id, i_block_beg[seq_id], n_block[seq_id], selected, ids, n_selected, dparams[seq_id]);
         }
+    }
+
+    common_speculative_draft_async_status draft_async_start(
+            common_speculative_draft_params_vec & dparams,
+            int32_t & n_draft_expected) {
+        n_draft_expected = 0;
+        async_active = false;
+        async_is_tree = false;
+        draft_tree.n_nodes = 0;
+        const bool sample_dft = params.probabilistic && dparams[0].result_q;
+        if (type != COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || n_seq != 1 || !dparams[0].drafting ||
+                (dparams[0].n_max > 0 && dparams[0].n_max < params.n_max) ||
+                selector_top_k != 16 || params.p_min > 0.0f ||
+                params.n_max <= 0 || params.n_max > 15 || sample_dft || has_penalties(dparams[0]) || !fits_one_ubatch()) {
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED;
+        }
+        const bool tree = use_tree(dparams[0]);
+        if (!tree && !dflash_gpu_greedy_enabled()) {
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED;
+        }
+
+        if (ngram_bypass_enabled() && try_ngram_bypass(dparams[0])) {
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
+        }
+
+        std::vector<int32_t> i_block_beg;
+        std::vector<int32_t> n_block;
+        build_draft_batch(dparams, i_block_beg, n_block);
+        if (batch.size() == 0) {
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
+        }
+
+        if (tree) {
+            const int32_t ret = llama_decode_dflash_lattice_start(params.ctx_dft, batch.get());
+            if (ret != 0) {
+                LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+                return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
+            }
+            async_active = true;
+            async_is_tree = true;
+            async_n_selected = 15;
+            n_draft_expected = 15;
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_LAUNCHED;
+        }
+
+        async_n_selected = params.n_max;
+        int32_t * n_sel_ptr = params.n_min <= 7 ? &async_n_selected : nullptr;
+        const int32_t ret = llama_decode_dflash_greedy_n_start(params.ctx_dft, batch.get(), params.n_max, &async_pending, n_sel_ptr);
+        if (ret == 0 && async_pending.selected && !logged_gpu_greedy) {
+            SPC_INF("GPU greedy lattice active (%d steps)\n", params.n_max);
+            logged_gpu_greedy = true;
+        }
+        if (ret != 0) {
+            LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
+        }
+        if (!async_pending.selected) {
+            llama_token ids[15];
+            finish_draft_block(0, i_block_beg[0], n_block[0], false, ids, async_n_selected, dparams[0]);
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
+        }
+        if (async_pending.adaptive || (n_sel_ptr && async_n_selected < params.n_min)) {
+            async_active = true;
+            draft_async_finish(dparams);
+            return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
+        }
+
+        async_active = true;
+        n_draft_expected = n_sel_ptr ? async_n_selected : params.n_max;
+        return COMMON_SPECULATIVE_DRAFT_ASYNC_LAUNCHED;
+    }
+
+    void draft_async_finish(common_speculative_draft_params_vec & dparams) {
+        if (!async_active) {
+            return;
+        }
+        async_active = false;
+        if (async_is_tree) {
+            async_is_tree = false;
+            dparams[0].result->clear();
+            llama_decode_dflash_lattice_finish(params.ctx_dft);
+            const float * lattice = llama_get_embeddings_nextn(params.ctx_dft);
+            GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            build_draft_tree_from_lattice(lattice, 0, params.n_max + 1, dparams[0]);
+            return;
+        }
+        dparams[0].result->clear();
+        llama_token ids[15];
+        int32_t * n_sel_ptr = async_pending.allow_short ? &async_n_selected : nullptr;
+        llama_decode_dflash_greedy_n_finish(params.ctx_dft, &async_pending, ids, n_sel_ptr);
+        finish_draft_block(0, 0, params.n_max + 1, true, ids, async_n_selected, dparams[0]);
     }
 };
 
@@ -3186,7 +3772,6 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     bool     mask_consecutive = false;
     bool     t1_hidden_dev    = false;
     uint32_t tail_slots       = 0;
-    uint64_t n_device_updates_early = 0;
 
     std::vector<float> block_state;
 
@@ -3231,9 +3816,6 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
     }
 
     ~common_speculative_impl_draft_dmtp() override {
-        if (n_device_updates_early > 0) {
-            LOG_INF("%s: DMTP queued %llu early device state updates\n", __func__, (unsigned long long) n_device_updates_early);
-        }
         llama_set_dflash_max_tail(this->params.ctx_dft, 0);
         if (t1_hidden_dev) {
             llama_set_ctx_state_src(this->params.ctx_dft, nullptr);
@@ -3252,21 +3834,9 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
         return common_speculative_impl_draft_dflash2::process(batch_in);
     }
 
-    std::optional<bool> queue_device_state(const common_batch & batch_in) {
-        if (n_seq != 1 || !use_dev_features || !batch_in.has_token() || batch_in.has_embd() ||
-                batch_in.size() > 16 || batch_in.size() > (int32_t) llama_n_ubatch(params.ctx_dft)) {
-            return std::nullopt;
-        }
-        for (const auto & token : batch_in.tokens) {
-            if (token.seq_id != 0 || !token.seq_ids_extra.empty() || !token.output || token.id == LLAMA_TOKEN_NULL) {
-                return std::nullopt;
-            }
-        }
-
-        if (n_device_updates_early++ == 0) {
-            LOG_INF("%s: DMTP early device state update active\n", __func__);
-        }
-        return common_speculative_impl_draft_dflash2::process(batch_in);
+    bool finish_device_state(const common_batch & batch_in) override {
+        // The MTP update can read the pending verifier row back to the host.
+        return mtp->process(batch_in);
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
@@ -3366,14 +3936,17 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
             return;
         }
 
-        const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const int32_t n_tail_max = std::min<int32_t>((int32_t) tail_slots, std::max<int32_t>(0, this->params.n_max - 1));
+        llama_token ids[15];
+        bool selected;
+        const int ret = decode_lattice(n_tail_max, params.probabilistic && dparams[0].result_q, ids, selected);
         if (ret != 0) {
             LOG_WRN("%s: llama_process(ctx_dft) returned %d\n", __func__, ret);
             return;
         }
 
-        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
-        GGML_ASSERT(lattice && "DMTP DFlash2 selector produced no lattice");
+        const float * lattice = selected ? nullptr : llama_get_embeddings_nextn(ctx_dft);
+        GGML_ASSERT(selected || lattice);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             const int32_t beg = i_block_beg[seq_id];
@@ -3389,8 +3962,11 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
                 dp.result_q->push_back(std::move(res_q_mtp[seq_id][0]));
             }
 
-            const int32_t n_tail_max = std::min<int32_t>((int32_t) tail_slots, std::max<int32_t>(0, this->params.n_max - 1));
-            walk_lattice(seq_id, lattice, beg, 1, 1 + n_tail_max, 0, dp);
+            if (selected) {
+                result.insert(result.end(), ids, ids + n_tail_max);
+            } else {
+                walk_lattice(seq_id, lattice, beg, 1, 1 + n_tail_max, 0, dp);
+            }
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
@@ -4165,8 +4741,12 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
     if (has_block_draft) {
-        if (result.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
-            // block drafts (DFlash/DSpark) do not support Meta tensor splitting; keep on one GPU
+        const char * tp = std::getenv("LLAMA_MUSE_DRAFT_TP");
+        const bool draft_tp = tp && (std::strcmp(tp, "ffn") == 0 || std::strcmp(tp, "full") == 0) && std::all_of(
+                params.speculative.types.begin(), params.speculative.types.end(), [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+                });
+        if (result.split_mode == LLAMA_SPLIT_MODE_TENSOR && !draft_tp) {
             result.split_mode = LLAMA_SPLIT_MODE_NONE;
         }
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
@@ -4217,6 +4797,17 @@ common_speculative_init_result::common_speculative_init_result(
 
     std::string model_path;
     if (has_draft) {
+        if (mparams.split_mode == LLAMA_SPLIT_MODE_TENSOR && std::find(params.speculative.types.begin(),
+                params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end()) {
+            char arch[64] = {};
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch));
+            if (std::strcmp(arch, "muse-glimmer") != 0) {
+                LOG_WRN("%s: draft tensor split requires Muse Glimmer, using one device\n", __func__);
+                mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
+            } else if (const char * mode = std::getenv("LLAMA_MUSE_DRAFT_TP")) {
+                LOG_INF("%s: Muse draft tensor split = %s\n", __func__, mode);
+            }
+        }
         model_path = params.speculative.draft.mparams.path;
         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
 
@@ -4547,22 +5138,121 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
-static common_speculative_impl_draft_dmtp * common_speculative_single_dmtp(common_speculative * spec) {
+static common_speculative_impl_draft_dflash2 * common_speculative_single_dflash2(common_speculative * spec) {
     return spec && spec->impls.size() == 1
-        ? dynamic_cast<common_speculative_impl_draft_dmtp *>(spec->impls.front().get())
+        ? dynamic_cast<common_speculative_impl_draft_dflash2 *>(spec->impls.front().get())
         : nullptr;
 }
 
 std::optional<bool> common_speculative_queue_device_state(common_speculative * spec, const common_batch & batch) {
-    auto * dmtp = common_speculative_single_dmtp(spec);
-    return dmtp ? dmtp->queue_device_state(batch) : std::nullopt;
+    auto * dflash2 = common_speculative_single_dflash2(spec);
+    return dflash2 ? dflash2->queue_device_state(batch) : std::nullopt;
 }
 
 bool common_speculative_finish_device_state(common_speculative * spec, const common_batch & batch) {
-    auto * dmtp = common_speculative_single_dmtp(spec);
-    GGML_ASSERT(dmtp);
-    // The MTP update can read the pending verifier row back to the host.
-    return dmtp->mtp->process(batch);
+    auto * dflash2 = common_speculative_single_dflash2(spec);
+    GGML_ASSERT(dflash2);
+    return dflash2->finish_device_state(batch);
+}
+
+static void common_speculative_finalize_draft(
+        common_speculative * spec,
+        common_speculative_impl * impl,
+        llama_seq_id seq_id,
+        common_speculative_draft_params & dp) {
+    auto & result = *dp.result;
+    if (dp.drafting && !result.empty()) {
+        dp.drafting = false;
+        if (dp.n_max > 0 && (int) result.size() > dp.n_max) {
+            SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
+            result.resize(dp.n_max);
+            if (dp.result_q && !dp.result_q->empty()) {
+                dp.result_q->resize(dp.n_max);
+            }
+        }
+        if (!result.empty()) {
+            SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
+                    common_speculative_type_to_str(impl->type).c_str(), dp.prompt->size(),
+                    impl->n_call_draft, result.size());
+            spec->impl_last[seq_id] = impl;
+            impl->n_gen_drafts++;
+            impl->n_gen_tokens += result.size();
+        }
+    }
+}
+
+enum common_speculative_draft_async_status common_speculative_draft_async_start(
+        common_speculative * spec, int32_t & n_draft_expected) {
+    n_draft_expected = 0;
+    auto * dflash2 = common_speculative_single_dflash2(spec);
+    if (!dflash2) {
+        return COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED;
+    }
+    auto & dparams = spec->dparams;
+    GGML_ASSERT(!dparams[0].drafting || dparams[0].result->empty());
+
+    const int64_t t_start_us = ggml_time_us();
+    const auto status = dflash2->draft_async_start(dparams, n_draft_expected);
+    if (status != COMMON_SPECULATIVE_DRAFT_ASYNC_UNSUPPORTED && !dflash2->gen_perf) {
+        dflash2->t_draft_us += ggml_time_us() - t_start_us;
+    }
+    if (status == COMMON_SPECULATIVE_DRAFT_ASYNC_LAUNCHED) {
+        dflash2->n_call_draft++;
+        return status;
+    }
+    if (status == COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED) {
+        dflash2->n_call_draft++;
+        common_speculative_finalize_draft(spec, dflash2, 0, dparams[0]);
+        dparams[0].drafting = false;
+    }
+    return status;
+}
+
+bool common_speculative_draft_async_is_tree(const common_speculative * spec) {
+    auto * dflash2 = common_speculative_single_dflash2(const_cast<common_speculative *>(spec));
+    return dflash2 && dflash2->async_is_tree;
+}
+
+void common_speculative_draft_async_finish(common_speculative * spec) {
+    auto * dflash2 = common_speculative_single_dflash2(spec);
+    GGML_ASSERT(dflash2);
+    auto & dparams = spec->dparams;
+    {
+        common_time_meas tm(dflash2->t_draft_us, !dflash2->gen_perf);
+        dflash2->draft_async_finish(dparams);
+    }
+    common_speculative_finalize_draft(spec, dflash2, 0, dparams[0]);
+    dparams[0].drafting = false;
+}
+
+const common_speculative_tree * common_speculative_get_draft_tree(const common_speculative * spec) {
+    auto * dflash2 = common_speculative_single_dflash2(const_cast<common_speculative *>(spec));
+    return (dflash2 && dflash2->draft_tree.n_nodes > 1) ? &dflash2->draft_tree : nullptr;
+}
+
+bool common_speculative_process_tree(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const int32_t * rows,
+        const llama_pos * pos,
+        int32_t n_rows) {
+    auto * dflash2 = common_speculative_single_dflash2(spec);
+    if (!dflash2) {
+        return false;
+    }
+    common_time_meas tm(dflash2->t_accept_us, !dflash2->gen_perf);
+    return dflash2->process_tree(seq_id, rows, pos, n_rows);
+}
+
+void common_speculative_record_tree_result(
+        common_speculative * spec,
+        uint32_t accept_mask,
+        const llama_token * target_next,
+        int32_t n_nodes) {
+    auto * dflash2 = common_speculative_single_dflash2(spec);
+    if (dflash2) {
+        dflash2->record_tree_result(accept_mask, target_next, n_nodes);
+    }
 }
 
 void common_speculative_draft(common_speculative * spec) {
@@ -4604,36 +5294,8 @@ void common_speculative_draft(common_speculative * spec) {
                 continue;
             }
 
-            auto & result = *dp.result;
-
             // a new draft has been sampled
-            if (dp.drafting && !result.empty()) {
-                dp.drafting = false;
-
-                if (dp.n_max > 0) {
-                    if (!result.empty() && (int) result.size() > dp.n_max) {
-                        SPC_DBG("truncating draft to %d tokens\n", dp.n_max);
-                        result.resize(dp.n_max);
-
-                        // trim the candidates only if the drafter produced them (n-gram drafters do not)
-                        if (dp.result_q && !dp.result_q->empty()) {
-                            dp.result_q->resize(dp.n_max);
-                        }
-                    }
-                }
-
-                if (!result.empty()) {
-                    SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
-                            common_speculative_type_to_str(impl.get()->type).c_str(), dp.prompt->size(),
-                            impl.get()->n_call_draft, result.size());
-
-                    // remember which implementation was used
-                    spec->impl_last[seq_id] = impl.get();
-
-                    impl->n_gen_drafts++;
-                    impl->n_gen_tokens += result.size();
-                }
-            }
+            common_speculative_finalize_draft(spec, impl.get(), seq_id, dp);
 
             if (dp.drafting) {
                 n_drafting++;

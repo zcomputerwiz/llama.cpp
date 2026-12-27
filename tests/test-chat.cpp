@@ -1173,6 +1173,7 @@ struct peg_test_case {
     bool                         expect_reconstruction = false;
     bool                         expect_grammar        = false;
     std::vector<std::string>     expect_rules;
+    std::vector<std::string>     expect_no_rules;
 };
 
 // Global template filter for --template flag
@@ -1248,6 +1249,14 @@ static void test_peg_parser(common_chat_templates *                      tmpls,
     for (const auto & rule : tc.expect_rules) {
         if (!parser.has_rule(rule)) {
             LOG_ERR("Missing rule: %s\n", rule.c_str());
+            common_log_flush(common_log_main());
+            throw std::runtime_error("Test failed");
+        }
+    }
+
+    for (const auto & rule : tc.expect_no_rules) {
+        if (parser.has_rule(rule)) {
+            LOG_ERR("Unexpected rule: %s\n", rule.c_str());
             common_log_flush(common_log_main());
             throw std::runtime_error("Test failed");
         }
@@ -1711,6 +1720,11 @@ class peg_test_builder {
 
     peg_test_builder & expect_rules(std::vector<std::string> rules) {
         tc_.expect_rules = std::move(rules);
+        return *this;
+    }
+
+    peg_test_builder & expect_no_rules(std::vector<std::string> rules) {
+        tc_.expect_no_rules = std::move(rules);
         return *this;
     }
 
@@ -7975,6 +7989,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         // A commentary message is user facing content, not reasoning
         tst.test(" to=commentary<|message|>Hello, world!\nWhat's up?<|eom|>"
                  "<|start|>assistant to=user<|message|>Done!")
+            .tools({ special_function_tool })
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_content("Hello, world!\nWhat's up?Done!")
             .run();
@@ -7993,6 +8008,7 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
         tst.test(" to=self<|message|>Thinking.<|eom|>"
                  "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
                  "<|start|>assistant to=user<|message|>Hello!")
+            .tools({ special_function_tool })
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_reasoning("Thinking.")
             .expect_content("Working on it.Hello!")
@@ -8112,6 +8128,56 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .tools({ string_union_tool })
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
             .expect_tool_calls({ { "set_union", R"({"value": "{not valid json", "amount": 42})", {} } })
+            .run();
+
+        // A named tool choice leaves out the other tools
+        common_chat_tool_choice named_choice = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        named_choice.allowed = { "special_function_with_opt" };
+        tst.test(" to=special_function_with_opt<|message|>" + call_markup_with_opt)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .tool_choice(named_choice)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_tool_calls({ { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} } })
+            .expect_rules({ "tool-1" })
+            .expect_no_rules({ "tool-0" })
+            .run();
+
+        common_chat_msg message_tool_result;
+        message_tool_result.role         = "tool";
+        message_tool_result.tool_call_id = "call_1";
+        message_tool_result.content      = "42";
+
+        // Tools only in an earlier turn: the grammar keeps the model from addressing one
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
+            .messages({ message_user, message_assist_call, message_tool_result })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .expect_grammar()
+            .run();
+
+        // No tools at all: there is no grammar, and a message to an unknown recipient is content
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=read_file<|message|>path: a.txt<|eom|>"
+                 "<|start|>assistant to=user<|message|> Done.")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_reasoning("I'm\nthinking")
+            .expect_content("path: a.txt Done.")
+            .run();
+
+        tst.test(" to=read_file<|message|>path: a.txt")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content("path: a.txt")
+            .run();
+
+        // The same with tools listed and tool_choice none
+        tst.test(" to=self<|message|>I'm\nthinking<|eom|>"
+                 "<|start|>assistant to=user<|message|>Hello, world!\nWhat's up?")
+            .tools({ special_function_tool })
+            .tool_choice(COMMON_CHAT_TOOL_CHOICE_NONE)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_assist_thoughts)
+            .expect_grammar()
             .run();
 
         // Structured output after a reasoning message

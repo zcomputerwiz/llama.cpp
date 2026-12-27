@@ -570,6 +570,63 @@ llama_kv_cache::kv_file_map::~kv_file_map() {
 #endif
 }
 
+void llama_kv_cache::set_verify_tree(const int32_t * parents, int32_t n_nodes) {
+    if (!parents || n_nodes <= 0) {
+        tree_n = 0;
+        tree_cells_valid = false;
+        return;
+    }
+    GGML_ASSERT(n_nodes <= 32);
+    tree_n = n_nodes;
+    tree_cells_valid = false;
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        uint32_t m = (1u << i);
+        int32_t p = parents[i];
+        while (p >= 0 && p < i) {
+            m |= (1u << p);
+            p = parents[p];
+        }
+        tree_mask[i] = m;
+    }
+}
+
+void llama_kv_cache::update_verify_tree(llama_seq_id seq_id, const llama_pos * pos, const int32_t * parents, int32_t n_nodes) {
+    GGML_ASSERT(n_nodes > 0 && n_nodes <= 32);
+    tree_n = n_nodes;
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        uint32_t m = (1u << i);
+        int32_t p = parents[i];
+        while (p >= 0 && p < i) {
+            m |= (1u << p);
+            p = parents[p];
+        }
+        tree_mask[i] = m;
+    }
+    if (tree_cells_valid && seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()) {
+        auto & cells = v_cells[seq_to_stream[seq_id]];
+        for (int32_t i = 0; i < n_nodes; ++i) {
+            cells.pos_set_raw(last_tree_cells[i], pos[i]);
+        }
+    }
+}
+
+void llama_kv_cache::commit_verify_tree(llama_seq_id seq_id, uint32_t accept_mask) {
+    if (tree_cells_valid && tree_n > 0 && seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()) {
+        auto & cells = v_cells[seq_to_stream[seq_id]];
+        auto & head  = v_heads[seq_to_stream[seq_id]];
+        for (int32_t i = 0; i < tree_n; ++i) {
+            if (!((accept_mask >> i) & 1)) {
+                const uint32_t cell = last_tree_cells[i];
+                if (cells.seq_rm(cell, seq_id) && cell < head) {
+                    head = cell;
+                }
+            }
+        }
+    }
+    tree_n = 0;
+    tree_cells_valid = false;
+}
+
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -969,6 +1026,10 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         // remember the position that we found
         res.push_back(sinfo_new);
 
+        if (ubatches.size() == 1) {
+            break;
+        }
+
         // store the old state of the cells in the recovery stack
         {
             state_t state = { sinfo_new, v_heads, {} };
@@ -986,18 +1047,20 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         apply_ubatch(sinfo_new, ubatch);
     }
 
-    GGML_ASSERT(!states.empty() || !success);
+    if (ubatches.size() > 1) {
+        GGML_ASSERT(!states.empty() || !success);
 
-    // iterate backwards and restore the cells to their original state
-    for (auto it = states.rbegin(); it != states.rend(); ++it) {
-        const auto & sinfo = it->sinfo;
+        // iterate backwards and restore the cells to their original state
+        for (auto it = states.rbegin(); it != states.rend(); ++it) {
+            const auto & sinfo = it->sinfo;
 
-        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
-            auto & cells = v_cells[sinfo.strm[s]];
-            auto & head  = v_heads[sinfo.strm[s]];
+            for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+                auto & cells = v_cells[sinfo.strm[s]];
+                auto & head  = v_heads[sinfo.strm[s]];
 
-            cells.set(sinfo.idxs[s], it->v_cells[s]);
-            head = it->v_heads_old[s];
+                cells.set(sinfo.idxs[s], it->v_cells[s]);
+                head = it->v_heads_old[s];
+            }
         }
     }
 
@@ -1322,6 +1385,15 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
     assert(ubatch.n_tokens == sinfo.n_stream()*sinfo.size());
 
+    if (tree_n > 0 && sinfo.n_stream() == 1 && (int32_t) sinfo.size() == tree_n) {
+        for (int32_t ii = 0; ii < tree_n; ++ii) {
+            last_tree_cells[ii] = sinfo.idxs[0][ii];
+        }
+        tree_cells_valid = true;
+    } else {
+        tree_cells_valid = false;
+    }
+
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
             const uint32_t i = s*sinfo.size() + ii;
@@ -1482,7 +1554,11 @@ uint32_t llama_kv_cache::get_kv_bucket_size() const {
     if (other) {
         return other->get_kv_bucket_size();
     }
-    if (model.arch != LLM_ARCH_QWEN4EXP || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+    if (model.arch == LLM_ARCH_DFLASH) {
+        // every new extent rebuilds all cached graphs of the drafter
+        return n_seq_max == 1 ? 1024 : 256;
+    }
+    if ((model.arch != LLM_ARCH_QWEN4EXP && model.arch != LLM_ARCH_MUSE_GLIMMER) || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
         return 256;
     }
     if (qwen4_kv_bucket == 256 || qwen4_kv_bucket == 512 || qwen4_kv_bucket == 1024 || qwen4_kv_bucket == 2048) {
@@ -1500,6 +1576,10 @@ uint32_t llama_kv_cache::get_kv_bucket_size() const {
     }();
     if (env_bucket != 0) {
         return env_bucket;
+    }
+    if (model.arch == LLM_ARCH_MUSE_GLIMMER) {
+        // Every new extent rebuilds and recaptures the graph, which costs more than attending to the padding.
+        return n_seq_max == 1 ? 1024 : get_size() < 128 * 1024 ? 256 : 512;
     }
     return n_seq_max == 1 && get_size() >= 128 * 1024 ? 1024 : 512;
 }
@@ -1951,8 +2031,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
-    // Stage prototype rows in cached host memory to avoid reading back from pinned buffers.
+    // Stage prototype rows and cell indices in cached host memory to avoid per-call allocations.
     static thread_local std::vector<T> row_stage;
+    static thread_local std::vector<std::vector<uint32_t>> seq_idxs(LLAMA_MAX_SEQ);
 
     for (uint32_t s = 0; s < n_stream; ++s) {
         int32_t seq_slot[LLAMA_MAX_SEQ];
@@ -1974,9 +2055,6 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 row_stage.resize(needed);
             }
         }
-
-        // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
-        std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
 
@@ -2213,6 +2291,70 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 }
 
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    if (attn_mask.causal_pos) {
+        auto * pos = attn_mask.causal_pos;
+        if (!pos->buffer) {
+            return;
+        }
+        GGML_ASSERT(ggml_backend_buffer_is_host(pos->buffer) && causal_attn &&
+                (swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD));
+        GGML_ASSERT(ubatch->n_seqs_unq == 1 && !ubatch->is_pos_2d() && !attn_mask.rows && !hparams.use_alibi);
+        static thread_local bool logged = false;
+        if (!logged && attn_mask.raw->buffer) {
+            LLAMA_LOG_INFO("%s: Muse causal mask on %s, %lld keys, %u queries\n", __func__,
+                    ggml_backend_buffer_name(attn_mask.raw->buffer), (long long) attn_mask.n_kv, ubatch->n_tokens);
+            logged = true;
+        }
+        const uint32_t nk = attn_mask.n_kv;
+        const bool has_tree_buf = (pos->ne[0] == int64_t(nk) + 2*int64_t(ubatch->n_tokens));
+        GGML_ASSERT(pos->ne[0] == int64_t(nk) + ubatch->n_tokens || has_tree_buf);
+        const auto seq = ubatch->seq_id[0][0];
+        const auto & cells = v_cells.at(seq_to_stream[seq]);
+        const auto & bits = cells.seq_bits_get(seq);
+        const auto * src = cells.pos_data();
+        auto * out = static_cast<int32_t *>(pos->data);
+        uint32_t i = 0;
+        while (i < nk) {
+            const uint64_t word = i/64 < bits.size() ? bits[i/64] : 0;
+            if (word == UINT64_MAX && i + 64 <= nk) {
+                const uint32_t run_start = i;
+                i += 64;
+                while (i + 64 <= nk && i/64 < bits.size() && bits[i/64] == UINT64_MAX) {
+                    i += 64;
+                }
+                std::memcpy(out + run_start, src + run_start, (i - run_start)*sizeof(int32_t));
+            } else {
+                const uint32_t count = std::min(64u, nk - i);
+                if (word == UINT64_MAX) {
+                    std::memcpy(out + i, src + i, count*sizeof(int32_t));
+                } else {
+                    for (uint32_t j = 0; j < count; ++j) {
+                        out[i+j] = (word >> j) & 1 ? src[i+j] : -1;
+                    }
+                }
+                i += count;
+            }
+        }
+        std::memcpy(out+nk, ubatch->pos, ubatch->n_tokens*sizeof(int32_t));
+        if (has_tree_buf) {
+            auto * out_mask = out + nk + ubatch->n_tokens;
+            if (tree_cells_valid && tree_n == (int32_t) ubatch->n_tokens) {
+                for (int32_t j = 0; j < tree_n; ++j) {
+                    const uint32_t cell = last_tree_cells[j];
+                    if (cell < nk) {
+                        out[cell] = -(2 + j);
+                    }
+                    out_mask[j] = (int32_t) tree_mask[j];
+                }
+            } else {
+                for (uint32_t q = 0; q < ubatch->n_tokens; ++q) {
+                    out_mask[q] = 0;
+                }
+            }
+        }
+        return;
+    }
+
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -2275,8 +2417,34 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         if (dst->type == GGML_TYPE_F16) {
             set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+            if (tree_cells_valid && tree_n == (int32_t) n_tokens && n_stream == 1) {
+                auto * data = (ggml_fp16_t *) dst->data;
+                const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+                const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+                for (int32_t qi = 0; qi < tree_n; ++qi) {
+                    auto * row = data + int64_t(qi) * n_kv;
+                    for (int32_t kj = 0; kj < tree_n; ++kj) {
+                        const uint32_t cell = last_tree_cells[kj];
+                        if (cell < (uint32_t) n_kv) {
+                            row[cell] = ((tree_mask[qi] >> kj) & 1) ? zero : ninf;
+                        }
+                    }
+                }
+            }
         } else {
             set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+            if (tree_cells_valid && tree_n == (int32_t) n_tokens && n_stream == 1) {
+                auto * data = (float *) dst->data;
+                for (int32_t qi = 0; qi < tree_n; ++qi) {
+                    auto * row = data + int64_t(qi) * n_kv;
+                    for (int32_t kj = 0; kj < tree_n; ++kj) {
+                        const uint32_t cell = last_tree_cells[kj];
+                        if (cell < (uint32_t) n_kv) {
+                            row[cell] = ((tree_mask[qi] >> kj) & 1) ? 0.0f : -INFINITY;
+                        }
+                    }
+                }
+            }
         }
 
         //const int64_t t_end = ggml_time_us();

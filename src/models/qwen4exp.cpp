@@ -1,4 +1,5 @@
 #include "models.h"
+#include "ggml-dflash-shadow.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
@@ -1945,9 +1946,18 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
         const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
+        static const bool skip_small = [] {
+            const char * value = std::getenv("LLAMA_QWEN4_PLE_SKIP_PREFETCH");
+            return value && std::atoi(value) != 0;
+        }();
+        if (prefetch && (!skip_small || n_tokens > 8)) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
         }
+    }
+
+    if (auto * check = ubatch->dflash_check) {
+        check->match = check->api->check(check->state, prev.data(), ubatch->token, idx.data(), &check->ready);
+        check->checked = true;
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));

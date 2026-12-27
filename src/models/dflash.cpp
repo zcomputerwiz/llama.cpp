@@ -189,7 +189,8 @@ llama_memory_i * llama_model_dflash::create_memory(const llama_memory_params & p
                 nullptr,
                 nullptr,
                 nullptr,
-                nullptr);
+                nullptr,
+                params.kv_swa_f16);
     }
 
     return llama_model_base::create_memory(params, cparams);
@@ -737,13 +738,14 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers_qwen4_hc(ggml_tensor 
         Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
         Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
+        Qcur = build_rope(Qcur, inp_pos, il);
+
         Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
+        Kcur = build_rope(Kcur, inp_pos, il);
+
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
-
-        Qcur = build_rope(Qcur, inp_pos, il);
-        Kcur = build_rope(Kcur, inp_pos, il);
         cb(Qcur, "Qcur", il);
         cb(Kcur, "Kcur", il);
         cb(Vcur, "Vcur", il);
@@ -875,15 +877,15 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         if (layer.attn_q_norm) {
             Qcur = build_norm(Qcur, layer.attn_q_norm, NULL, LLM_NORM_RMS, il);
         }
+        Qcur = build_rope(Qcur, inp_pos, il);
+
         if (layer.attn_k_norm) {
             Kcur = build_norm(Kcur, layer.attn_k_norm, NULL, LLM_NORM_RMS, il);
         }
+        Kcur = build_rope(Kcur, inp_pos, il);
         if (shared_kv) {
             Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
         }
-
-        Qcur = build_rope(Qcur, inp_pos, il);
-        Kcur = build_rope(Kcur, inp_pos, il);
         cb(Qcur, "Qcur", il);
         cb(Kcur, "Kcur", il);
         cb(Vcur, "Vcur", il);
@@ -1027,6 +1029,8 @@ llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params) 
 
 std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
     switch (params.gtype) {
+        case LLM_GRAPH_TYPE_DFLASH2_PREFIX_8:
+            return std::make_unique<graph_dflash2>(params);
         case LLM_GRAPH_TYPE_ENCODER:
             return std::make_unique<graph<true>>(params);
         case LLM_GRAPH_TYPE_DEFAULT:

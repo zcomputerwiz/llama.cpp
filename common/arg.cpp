@@ -980,6 +980,21 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (!configured.count("LLAMA_ARG_QWEN4_INDEXER_INDIRECT")) {
             params.qwen4_indexer_indirect = true;
         }
+        if (!configured.count("LLAMA_ARG_CUDA_AR_PEER_SLOTS")) {
+            params.cuda_ar_peer_slots = true;
+        }
+        if (!params.cuda_ar_fuse_add.has_value() && !std::getenv("GGML_CUDA_AR_FUSE_ADD")) {
+            params.cuda_ar_fuse_add = true;
+        }
+        if (!configured.count("LLAMA_ARG_KV_SWA_F16")) {
+            params.kv_swa_f16 = true;
+        }
+        if (!configured.count("LLAMA_ARG_SPEC_DRAFT_N_MAX")) {
+            params.speculative.draft.n_max = 15; // clamped to the block size of the draft model
+        }
+        if (params.n_parallel < 0) {
+            params.n_parallel = 1; // the overlapped draft and the draft tree need a single sequence
+        }
         if (params.cuda_moe_grouped_min < 0 && !std::getenv("GGML_CUDA_MOE_GROUPED_MIN")) {
             params.cuda_moe_grouped_min = 4;
         }
@@ -992,7 +1007,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
         };
         set_default("LLAMA_DFLASH_STATE_PREFIX", "1");
+        set_default("LLAMA_DFLASH_GPU_GREEDY", "1");
         set_default("LLAMA_DMTP_DEVICE_STATE_EARLY", "1");
+        set_default("LLAMA_MUSE_CAUSAL_MASK", "1");
+        set_default("LLAMA_MUSE_DRAFT_TREE", "1");
+        set_default("LLAMA_MUSE_TREE_MLP", "1");
+        set_default("GGML_CUDA_AR_PEER_POLL", "51");
         set_default("GGML_CUDA_P2P", "1");
         set_default("CUDA_SCALE_LAUNCH_QUEUES", "4x");
     }
@@ -1796,6 +1816,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.swa_full = true;
         }
     ).set_env("LLAMA_ARG_SWA_FULL"));
+    add_opt(common_arg(
+        {"--kv-swa-f16"},
+        {"--no-kv-swa-f16"},
+        string_format("keep SWA KV cache in F16 even when base KV cache is quantized (default: %s)", params.kv_swa_f16 ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.kv_swa_f16 = value;
+        }
+    ).set_env("LLAMA_ARG_KV_SWA_F16"));
     add_opt(common_arg(
         {"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"}, "N",
         string_format("max number of context checkpoints to create per slot (default: %d)"
@@ -3226,6 +3254,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_GRAPH_EARLY_READY"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--cuda-mmvq-split-gate"}, {"--no-cuda-mmvq-split-gate"},
+        "no effect, this is always done now",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_MMVQ_SPLIT_GATE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-pack"}, {"--no-cuda-expert-pack"},
+        "reuse Qwen4 grouped gate/up activation packing across eight experts (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_PACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-gdn-prepare"}, {"--no-cuda-gdn-prepare"},
+        "no effect, this is always done now",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_GDN_PREPARE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--cuda-meta-shared-branch"}, {"--no-cuda-meta-shared-branch"},
         "fork Q8_0 shared expert projections onto a second CUDA stream during unified graph capture (enabled by default on Windows GA10x)",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_SHARED_BRANCH"] = value ? "1" : "0"; }
@@ -3244,6 +3287,91 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--meta-share-split-state"}, {"--no-meta-share-split-state"},
         "share split state across compatible tensors on Meta devices",
         [](common_params & params, bool value) { params.startup_env["GGML_META_SHARE_SPLIT_STATE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-hc-post-pack"}, {"--no-cuda-hc-post-pack"},
+        "combine Qwen4 residual updates with normalization and packing on GA10x (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_HC_POST_PACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-fa-gqa16"}, {"--no-cuda-fa-gqa16"},
+        "use a 4x16 dense attention tile for compatible 16-token batches on SM 8.6 (default: on)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_GQA16"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-mmq-few-cache"}, {"--no-cuda-mmq-few-cache"},
+        "reuse quantized activations across compatible small CUDA matrix products (default: on)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_MMQ_FEW_CACHE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--muse-graph-cache"}, {"--no-muse-graph-cache"},
+        "cache up to two Muse tensor verifier graphs (default: on for adaptive verification only)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_GRAPH_CACHE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--muse-draft-tp"}, "{off,ffn,full}",
+        "split Muse DFlash2 FFN or FFN and attention with -sm tensor (experimental, default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value != "off" && value != "ffn" && value != "full") {
+                throw std::invalid_argument("expected off, ffn or full");
+            }
+            params.startup_env["LLAMA_MUSE_DRAFT_TP"] = value;
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--muse-draft-prefix"}, {"--no-muse-draft-prefix"},
+        "score only the seven used DFlash2 predictions with --muse-verifier 8 (default: on)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_DRAFT_PREFIX"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--muse-verifier"}, "{full,8,adaptive}",
+        "Muse CUDA greedy DFlash2 verifier width with 15 proposals; adaptive requires graph cache (experimental, default: full)",
+        [](common_params & params, const std::string & value) {
+            if (value != "full" && value != "8" && value != "adaptive") {
+                throw std::invalid_argument("expected full, 8 or adaptive");
+            }
+            params.startup_env["LLAMA_MUSE_VERIFIER"] = value;
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--muse-causal-mask"}, {"--no-muse-causal-mask"},
+        "expand Muse single-sequence dense attention masks from KV positions on the backend (default on for tensor-split DFlash2)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_CAUSAL_MASK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--spec-borrow-prompt"}, {"--no-spec-borrow-prompt"},
+        "reuse text prompt storage during speculative drafting (default: on)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_SPEC_BORROW_PROMPT"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--dflash-device-shadow"}, {"--no-dflash-device-shadow"},
+        "check greedy Qwen4 DMTP IDs and PLE rows on two CUDA devices against the CPU (diagnostic, default: off)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_DEVICE_SHADOW"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--dflash-gpu-greedy"}, {"--no-dflash-gpu-greedy"},
+        "select greedy DFlash2 candidates on CUDA for a single sequence (default on for tensor-split DFlash2)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_GPU_GREEDY"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--dflash-repeat-mask"}, {"--no-dflash-repeat-mask"},
+        "expand a single non-causal DFlash mask row for long single-sequence decoding (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_REPEAT_MASK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--qwen4-ple-skip-prefetch"}, {"--no-qwen4-ple-skip-prefetch"},
+        "skip mapped n-gram row prefetch for Qwen4 batches of up to eight tokens (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_QWEN4_PLE_SKIP_PREFETCH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-fa-balance"}, {"--no-cuda-fa-balance"},
+        "balance single-tile sparse attention using the selected row count on GA10x (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_BALANCE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-fa-mask-bits"}, {"--no-cuda-fa-mask-bits"},
+        "reuse sparse attention selection bits across both long-mask passes on GA10x (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_MASK_BITS"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
         {"--cuda-fa-long-mask-tiles"}, {"--no-cuda-fa-long-mask-tiles"},
@@ -3426,7 +3554,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cuda-ar-peer-slots"},
         {"--no-cuda-ar-peer-slots"},
-        "use alternating outbound buffers for 32 KiB CUDA peer reductions",
+        "use alternating outbound buffers for small CUDA peer reductions (default on for tensor-split DFlash2)",
         [](common_params & params, bool value) {
             params.cuda_ar_peer_slots = value;
         }
@@ -3490,7 +3618,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--cuda-ar-fuse-add"},
         {"--no-cuda-ar-fuse-add"},
-        "fuse eligible residual and Qwen4 hyper-connection ops into captured CUDA P2P AllReduce",
+        "fuse eligible residual and Qwen4 hyper-connection ops into captured CUDA P2P AllReduce (default on for tensor-split DFlash2)",
         [](common_params & params, bool value) {
             params.cuda_ar_fuse_add = value;
         }

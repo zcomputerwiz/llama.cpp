@@ -200,9 +200,9 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
-    static constexpr size_t H2D_STAGE_CHUNK_BYTES = 512 * 1024;
+    static constexpr size_t H2D_STAGE_CHUNK_BYTES = 2 * 1024 * 1024;
     static constexpr int    H2D_STAGE_NCHUNKS     = 4;
-    static constexpr size_t H2D_STAGE_MAX_COPY    = 256 * 1024;
+    static constexpr size_t H2D_STAGE_MAX_COPY    = 1024 * 1024;
 
     char *       h2d_stage_buf = nullptr;
     size_t       h2d_stage_off = 0;
@@ -210,6 +210,22 @@ struct ggml_backend_cuda_context {
     cudaEvent_t  h2d_stage_events[H2D_STAGE_NCHUNKS] = {};
     bool         h2d_stage_chunk_active[H2D_STAGE_NCHUNKS] = {};
     cudaStream_t h2d_stage_stream = nullptr;
+
+    // Small uploads wait here and go out in one driver call, since every submission is slow on WDDM.
+    // stream() flushes them, so later work on the stream always sees the data.
+    static constexpr int    H2D_BATCH_MAX_COUNT = 32;
+    static constexpr size_t H2D_BATCH_MAX_COPY  = 64 * 1024;
+
+    void *       h2d_batch_dst[H2D_BATCH_MAX_COUNT] = {};
+    const void * h2d_batch_src[H2D_BATCH_MAX_COUNT] = {};
+    size_t       h2d_batch_size[H2D_BATCH_MAX_COUNT] = {};
+    int          h2d_batch_count = 0;
+    cudaStream_t h2d_batch_stream = nullptr;
+
+    void h2d_batch_flush();
+
+    // returns false if the copy must be submitted directly
+    bool h2d_batch_add(void * dst, const void * data, size_t size);
 
     void * stage_h2d(const void * data, size_t row_bytes, cudaStream_t s, size_t rows = 1, size_t pitch = 0) {
         GGML_ASSERT(row_bytes && rows && rows <= H2D_STAGE_MAX_COPY / row_bytes);
@@ -232,6 +248,7 @@ struct ggml_backend_cuda_context {
 
         const size_t padded = (size + 63) & ~size_t(63);
         if (h2d_stage_off + padded > H2D_STAGE_CHUNK_BYTES) {
+            h2d_batch_flush();
             CUDA_CHECK(cudaEventRecord(h2d_stage_events[h2d_stage_chunk], s));
             h2d_stage_chunk_active[h2d_stage_chunk] = true;
             h2d_stage_chunk = (h2d_stage_chunk + 1) % H2D_STAGE_NCHUNKS;
@@ -300,6 +317,9 @@ struct ggml_backend_cuda_context {
     ~ggml_backend_cuda_context();
 
     cudaStream_t stream(int device, int stream) {
+        if (h2d_batch_count > 0) {
+            h2d_batch_flush();
+        }
         if (streams[device][stream] == nullptr) {
             ggml_cuda_set_device(device);
             CUDA_CHECK(cudaStreamCreateWithFlags(&streams[device][stream], cudaStreamNonBlocking));
@@ -358,4 +378,128 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // Cache the quantized src1 activations on stream 0 so sibling GEMMs on the same layer reuse Q8_1 inputs.
+    struct mmq_few_src1_cache_state {
+        static constexpr size_t CAPACITY = 2 * 1024 * 1024;
+
+        int4 *       dev_ptr     = nullptr;
+        const void * src1_data   = nullptr;
+        size_t       src1_bytes  = 0;
+        ggml_type    src1_type   = GGML_TYPE_COUNT;
+        int          ds_layout   = -1;
+        bool         nvfp4_order = false;
+        int64_t      ne10        = 0;
+        int64_t      ne11        = 0;
+        int64_t      ne12        = 0;
+        int64_t      ne13        = 0;
+        size_t       s11         = 0;
+        size_t       s12         = 0;
+        size_t       s13         = 0;
+        int          nunits      = 0;
+        int          ncg         = 0;
+
+        const void * pending     = nullptr; // src1_data once all writes of the current fusion are known
+
+        void reset_key() {
+            src1_data = nullptr;
+            pending   = nullptr;
+        }
+
+        bool matches(const ggml_tensor * src1, int layout, bool nvfp4, int n_units, int n_groups) const {
+            const size_t ts = ggml_type_size(src1->type);
+            return src1_data == src1->data && src1_bytes == ggml_nbytes(src1) && src1_type == src1->type &&
+                ds_layout == layout && nvfp4_order == nvfp4 && nunits == n_units && ncg == n_groups &&
+                ne10 == src1->ne[0] && ne11 == src1->ne[1] && ne12 == src1->ne[2] && ne13 == src1->ne[3] &&
+                s11 == src1->nb[1]/ts && s12 == src1->nb[2]/ts && s13 == src1->nb[3]/ts;
+        }
+
+        void set_key(const ggml_tensor * src1, int layout, bool nvfp4, int n_units, int n_groups) {
+            const size_t ts = ggml_type_size(src1->type);
+            src1_data   = src1->data;
+            src1_bytes  = ggml_nbytes(src1);
+            src1_type   = src1->type;
+            ds_layout   = layout;
+            nvfp4_order = nvfp4;
+            nunits      = n_units;
+            ncg         = n_groups;
+            ne10        = src1->ne[0];
+            ne11        = src1->ne[1];
+            ne12        = src1->ne[2];
+            ne13        = src1->ne[3];
+            s11         = src1->nb[1]/ts;
+            s12         = src1->nb[2]/ts;
+            s13         = src1->nb[3]/ts;
+        }
+
+        // For a fused kernel that writes src1 and its quantized values: the key becomes valid after the invalidation for this fusion.
+        void set_key_pending(const ggml_tensor * src1, int layout, bool nvfp4, int n_units, int n_groups) {
+            set_key(src1, layout, nvfp4, n_units, n_groups);
+            pending   = src1_data;
+            src1_data = nullptr;
+        }
+
+        void commit_pending() {
+            if (pending) {
+                src1_data = pending;
+                pending   = nullptr;
+            }
+        }
+
+        void invalidate_write(const ggml_tensor * tensor) {
+            if (!src1_data) {
+                return;
+            }
+            const void * data = tensor->data;
+            const size_t nbytes = ggml_nbytes(tensor);
+            if (!data || nbytes == 0) {
+                return;
+            }
+            const uintptr_t a0 = reinterpret_cast<uintptr_t>(src1_data);
+            const uintptr_t a1 = a0 + src1_bytes;
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(data);
+            const uintptr_t b1 = b0 + nbytes;
+            if (a0 < b1 && b0 < a1) {
+                src1_data = nullptr;
+            }
+        }
+
+        bool attempted = false;
+
+        void ensure_alloc(int dev) {
+            if (attempted) {
+                return;
+            }
+            attempted = true;
+            const char * value = std::getenv("GGML_CUDA_MMQ_FEW_CACHE");
+            if (value && std::atoi(value) == 0) {
+                return;
+            }
+            ggml_cuda_set_device(dev);
+            const auto status = cudaMalloc(&dev_ptr, CAPACITY);
+            if (status == cudaErrorMemoryAllocation) {
+                (void) cudaGetLastError();
+                dev_ptr = nullptr;
+                return;
+            }
+            CUDA_CHECK(status);
+        }
+
+        void free_mem(int dev) {
+            if (dev_ptr != nullptr) {
+                ggml_cuda_set_device(dev);
+                CUDA_CHECK(cudaFree(dev_ptr));
+                dev_ptr = nullptr;
+            }
+            reset_key();
+        }
+    } mmq_few_src1_cache;
+
+    // Set by a fusion for the next FLASH_ATTN_EXT: its last kernel can also store result*sigmoid(gate) and the quantized values, it then resets this.
+    struct fattn_gate_state {
+        const float * gate   = nullptr;
+        float *       dst    = nullptr;
+        int4 *        packed = nullptr; // see ggml_cuda_mmq_few_src1_dst
+        int           ncg    = 0;
+    } fattn_gate;
 };

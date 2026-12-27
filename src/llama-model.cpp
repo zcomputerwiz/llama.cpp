@@ -622,6 +622,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
 
     auto get_tensor_config = [&]() -> tensor_config {
+        if (ud->dflash_ffn_only && !std::regex_match(tensor_name, pattern_ffn_up_weight) &&
+                !std::regex_match(tensor_name, pattern_ffn_gate_weight) &&
+                !std::regex_match(tensor_name, pattern_ffn_down_weight)) {
+            // Mirror attention and KV so only the FFN down projection needs a reduction.
+            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+        }
         if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
@@ -3312,7 +3318,8 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                 layers.share ? llama_get_memory(cparams.ctx_other) : nullptr,
                 filter,
                 layers.reuse,
-                layers.share);
+                layers.share,
+                params.kv_swa_f16);
     }
 
     GGML_ASSERT(!hparams.is_swa_any());
