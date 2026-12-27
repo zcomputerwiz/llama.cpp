@@ -1729,7 +1729,7 @@ struct ggml_backend_cuda_comm_context {
             size_t               view_offs;
             void *               view_src_data;
             void *               data;
-            void *               extra;
+            const void *         extra;
             ggml_backend_buffer * buffer;
             int64_t              ne[GGML_MAX_DIMS];
             size_t               nb[GGML_MAX_DIMS];
@@ -1739,7 +1739,7 @@ struct ggml_backend_cuda_comm_context {
             int32_t              src_flags[GGML_MAX_SRC];
             size_t               src_view_offs[GGML_MAX_SRC];
             void *               src_data[GGML_MAX_SRC];
-            void *               src_extra[GGML_MAX_SRC];
+            const void *         src_extra[GGML_MAX_SRC];
             int64_t              src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
             size_t               src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
         };
@@ -3426,6 +3426,8 @@ static void ggml_cuda_eval_subgraph_nodes(ggml_backend_cuda_context * cuda_ctx, 
     for (int i = first; i < cgraph->n_nodes; ++i) {
         ggml_cuda_eval_node(cuda_ctx, cgraph, i, integrated);
     }
+    // [TAG_CONVERT_SCRATCH]
+    cuda_ctx->convert_scratch_clear();
 }
 
 static bool ggml_cuda_ar_storage_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
@@ -3534,6 +3536,8 @@ struct ggml_cuda_shared_branch {
             }
             ggml_cuda_eval_node(&ctx, cg, i, false);
         }
+        // [TAG_CONVERT_SCRATCH]
+        ctx.convert_scratch_clear();
     }
 };
 
@@ -3662,6 +3666,12 @@ static uint64_t ggml_cuda_unified_graph_shape_key(
     return h;
 }
 
+// [TAG_CONVERT_SCRATCH] the captured kernels use the data of the scratch, its tensor is new for every graph
+static const void * ggml_cuda_unified_extra_key(const ggml_tensor * t) {
+    const ggml_tensor * scratch = ggml_cuda_convert_scratch(t);
+    return scratch ? scratch->data : t->extra;
+}
+
 static void ggml_cuda_fill_unified_node_props(
         const ggml_cgraph * cg,
         int                 k,
@@ -3678,7 +3688,7 @@ static void ggml_cuda_fill_unified_node_props(
     prop.view_offs       = node->view_offs;
     prop.view_src_data   = node->view_src ? node->view_src->data : nullptr;
     prop.data            = node->data;
-    prop.extra           = node->extra;
+    prop.extra           = ggml_cuda_unified_extra_key(node);
     prop.buffer          = node->buffer;
     std::memcpy(prop.ne, node->ne, sizeof(prop.ne));
     std::memcpy(prop.nb, node->nb, sizeof(prop.nb));
@@ -3701,7 +3711,7 @@ static void ggml_cuda_fill_unified_node_props(
         prop.src_flags[s]     = src->flags;
         prop.src_view_offs[s] = src->view_offs;
         prop.src_data[s]      = src->data;
-        prop.src_extra[s]     = src->extra;
+        prop.src_extra[s]     = ggml_cuda_unified_extra_key(src);
         std::memcpy(prop.src_ne[s], src->ne, sizeof(prop.src_ne[s]));
         std::memcpy(prop.src_nb[s], src->nb, sizeof(prop.src_nb[s]));
     }

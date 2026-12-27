@@ -21,7 +21,6 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1846,19 +1845,28 @@ static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
 }
 
 // graph_optimize of a simple backend can link two tensors through ggml_tensor::extra, e.g. a CUDA MUL and its scratch tensor.
-// The meta backend uses ggml_tensor::extra for its own mappings, so the links are kept here until the simple tensors exist.
-static thread_local std::unordered_map<const ggml_tensor *, const ggml_tensor *> meta_extra_links;
+// The meta backend uses ggml_tensor::extra for its own mappings, so the links are kept here until the simple tensors of both exist.
+// A graph that is only reserved leaves its links behind and frees its tensors, so the keys must never be dereferenced.
+struct ggml_backend_meta_extra_link {
+    const ggml_tensor * other = nullptr;
+    ggml_op op = GGML_OP_NONE; // rejects a new tensor at the address of a freed one
+    bool initialized = false;
+    std::array<ggml_tensor *, GGML_BACKEND_META_MAX_DEVICES> simple_tensors{};
+};
+
+static thread_local std::unordered_map<const ggml_tensor *, ggml_backend_meta_extra_link> meta_extra_links;
 
 static void ggml_backend_meta_clear_extra_link(const ggml_tensor * tensor) {
     auto it = meta_extra_links.find(tensor);
     if (it == meta_extra_links.end()) {
         return;
     }
-    auto it_other = meta_extra_links.find(it->second);
-    if (it_other != meta_extra_links.end() && it_other->second == tensor) {
+    const ggml_tensor * other = it->second.other;
+    meta_extra_links.erase(it);
+    auto it_other = meta_extra_links.find(other);
+    if (it_other != meta_extra_links.end() && it_other->second.other == tensor) {
         meta_extra_links.erase(it_other);
     }
-    meta_extra_links.erase(tensor);
 }
 
 static void ggml_backend_meta_apply_extra_link(
@@ -1870,24 +1878,25 @@ static void ggml_backend_meta_apply_extra_link(
     if (it == meta_extra_links.end()) {
         return;
     }
-    const ggml_tensor * other = it->second;
-    auto it_other = meta_extra_links.find(other);
-    if (it_other == meta_extra_links.end() || it_other->second != tensor || !ggml_backend_buffer_is_meta(other->buffer)) {
+    auto it_other = meta_extra_links.find(it->second.other);
+    if (it->second.op != tensor->op || it_other == meta_extra_links.end() || it_other->second.other != tensor) {
+        ggml_backend_meta_clear_extra_link(tensor);
         return;
     }
-    const size_t n_bufs = ggml_backend_meta_buffer_n_bufs(tensor->buffer);
-    if (ggml_backend_meta_buffer_n_bufs(other->buffer) != n_bufs) {
+    if (!it_other->second.initialized) {
+        it->second.simple_tensors = simple_tensors;
+        it->second.initialized    = true;
         return;
     }
     // the second tensor of the pair sets both directions
-    for (size_t j = 0; j < n_bufs; j++) {
-        ggml_tensor * other_j = ggml_backend_meta_buffer_simple_tensor(other, j);
-        if (other_j == nullptr) {
-            return;
+    const auto & simple_tensors_other = it_other->second.simple_tensors;
+    for (size_t j = 0; j < simple_tensors.size(); j++) {
+        if (simple_tensors[j] != nullptr && simple_tensors_other[j] != nullptr) {
+            simple_tensors[j]->extra       = simple_tensors_other[j];
+            simple_tensors_other[j]->extra = simple_tensors[j];
         }
-        simple_tensors[j]->extra = other_j;
-        other_j->extra           = simple_tensors[j];
     }
+    ggml_backend_meta_clear_extra_link(tensor);
 }
 
 static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor, bool grow = false) {
@@ -3660,11 +3669,14 @@ static void ggml_backend_meta_graph_optimize(
         }
     }
 
-    std::unordered_set<const ggml_tensor *> has_extra;
+    // hide the mappings of the meta backend from the simple backend
+    std::unordered_map<ggml_tensor *, void *> extras;
     for (int i = 0; i < cgraph->n_nodes; i++) {
-        ggml_backend_meta_clear_extra_link(cgraph->nodes[i]);
-        if (cgraph->nodes[i]->extra != nullptr) {
-            has_extra.insert(cgraph->nodes[i]);
+        ggml_tensor * node = cgraph->nodes[i];
+        ggml_backend_meta_clear_extra_link(node);
+        if (node->extra != nullptr) {
+            extras[node] = node->extra;
+            node->extra  = nullptr;
         }
     }
 
@@ -3672,15 +3684,20 @@ static void ggml_backend_meta_graph_optimize(
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
-        if (node->extra == nullptr || has_extra.count(node)) {
+        if (node->extra == nullptr) {
             continue;
         }
         ggml_tensor * other = (ggml_tensor *) node->extra;
         GGML_ASSERT(other->extra == node && "graph_optimize must link tensors in both directions");
-        meta_extra_links[node]  = other;
-        meta_extra_links[other] = node;
+        ggml_backend_meta_clear_extra_link(other);
+        meta_extra_links[node]  = { other, node->op,  false, {} };
+        meta_extra_links[other] = { node,  other->op, false, {} };
         node->extra  = nullptr;
         other->extra = nullptr;
+    }
+
+    for (auto & [node, extra] : extras) {
+        node->extra = extra;
     }
 }
 
