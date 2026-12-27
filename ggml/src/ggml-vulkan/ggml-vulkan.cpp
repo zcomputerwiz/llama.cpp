@@ -15561,6 +15561,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
                     std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
                 });
         }
+        ggml_vk_prefetch_weights(ctx, subctx, cgraph, node_idx);
         ggml_vk_rms_norm_finish(ctx, src0);
         return;
     }
@@ -15675,6 +15676,7 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_RMS_NORM, std::move(bin));
     }
 
+    ggml_vk_prefetch_weights(ctx, subctx, cgraph, node_idx);
     ggml_vk_rms_norm_finish(ctx, src0);
 }
 
