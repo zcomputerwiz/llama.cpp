@@ -226,7 +226,7 @@ void main() {
                 }
             }
 #endif
-            FOR_ROWS s[r] += float(acc[r]) * kd * subgroupBroadcast(q_d[r], b * 8u);
+            FOR_ROWS s[r] = fma(float(acc[r]), kd * subgroupBroadcast(q_d[r], b * 8u), s[r]);
         }
 
         uint v_cur_c[V_STEP], v_head_c[V_STEP];
@@ -235,14 +235,17 @@ void main() {
             load_v_raw(v_row, lane, v_cur_c[c], v_head_c[c]);
         }
 
+        float m_new[ROWS];
+        FOR_ROWS {
+            m_new[r] = max(Mf[r], subgroupMax(s[r]) + FATTN_KQ_MAX_OFFSET * LOG2E);
+        }
         float w[ROWS];
         FOR_ROWS {
-            const float m_new = max(Mf[r], subgroupMax(s[r]) + FATTN_KQ_MAX_OFFSET * LOG2E);
-            const float scale = exp2(Mf[r] - m_new);
-            w[r] = exp2(s[r] - m_new);
+            const float scale = exp2(Mf[r] - m_new[r]);
+            w[r] = exp2(s[r] - m_new[r]);
             Lf[r] = fma(Lf[r], scale, w[r]);
             Of[r] *= scale;
-            Mf[r] = m_new;
+            Mf[r] = m_new[r];
         }
 
         uint w2[ROWS / 2];
