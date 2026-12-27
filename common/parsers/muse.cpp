@@ -1,5 +1,7 @@
 #include "parsers.h"
 
+#include <algorithm>
+
 // Muse Glimmer and Muse Spark parser.
 // The assistant turn is a list of messages:
 //   <|start|>assistant to=self<|message|>REASONING<|eom|>
@@ -47,8 +49,13 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
-    // Constrained grammar whenever tools are offered or a response format is requested.
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    auto may_call_tools      = has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+    // After seeing tools the model often addresses one even when it may not call any, only the grammar prevents that.
+    auto has_seen_tools      = has_tools || std::any_of(inputs.messages.begin(), inputs.messages.end(), [](const json & msg) {
+        return msg.contains("tool_calls") || msg.value("role", "") == "tool";
+    });
+    // Other chats go without the grammar, which costs a few percent of the generation speed.
+    auto include_grammar     = has_response_format || may_call_tools || (has_seen_tools && extract_reasoning);
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
@@ -83,7 +90,7 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
             return p.zero_or_more(start + analysis) + start + response_format;
         }
 
-        if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        if (may_call_tools) {
             auto arg_close    = p.tool_arg_close(p.literal("</atem:parameter>"));
             auto string_value = p.rule("xml-arg-string", p.through(p.tool_arg_string_value(p.until("</atem:parameter>")), arg_close));
 
@@ -91,6 +98,9 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
             foreach_function(inputs.tools, [&](size_t tool_index, const json & tool) {
                 const auto &      function = tool.at("function");
                 const std::string name     = function.at("name");
+                if (!inputs.tool_choice.allows(name)) {
+                    return;
+                }
 
                 std::vector<common_peg_parser> arg_rules;
                 foreach_parameter(function, [&](size_t param_index, const common_chat_schema_property & prop, const common_chat_schema_document_ptr & doc) {
@@ -155,7 +165,15 @@ common_chat_params common_chat_params_init_muse(const common_chat_template &    
             return p.zero_or_more(start + aside) + (tool_calls | (start + final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + aside) + start + final_msg;
+        if (include_grammar) {
+            // No commentary: it announces a tool call, and the model can repeat it when it has no tool to call.
+            return p.optional(start + analysis) + start + final_msg;
+        }
+
+        // Without the grammar a message can have any recipient, its text becomes content.
+        auto other = p.rule("other", p.literal(" to=") + p.negate(p.literal("user") + message) + p.until(message) + message + p.content(p.until(eom)));
+
+        return p.zero_or_more(start + (aside | (other + eom))) + start + (final_msg | other);
     });
 
     if (include_grammar) {
