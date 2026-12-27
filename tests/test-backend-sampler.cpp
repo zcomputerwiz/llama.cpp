@@ -2002,6 +2002,90 @@ static void test_multi_output_sampling_chain(const test_params & params) {
     printf("backend multi-output sampling chain test PASSED\n");
 }
 
+static void test_multi_output_penalties(const test_params & params) {
+    const llama_seq_id seq_id = 0;
+    const int32_t k = 8;
+    const llama_vocab * vocab = llama_model_get_vocab(params.model.get());
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_penalties(n_vocab, 64, 1.15f, 0.25f, 0.50f));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(k));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_temp(0.8f));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_dist(88));
+
+    std::vector<llama_sampler_seq_config> configs = {{ seq_id, chain.get() }};
+    std::vector<llama_sampler_seq_config> empty_configs;
+    test_context test_ctx(params, configs, 1, 4, 0, 4);
+    test_context reference_ctx(params, empty_configs, 1, 4, 0, 4);
+
+    const std::vector<llama_token> history = common_tokenize(vocab, "Hello world", true, false);
+    for (llama_token tok : history) {
+        llama_sampler_accept(chain.get(), tok);
+    }
+
+    llama_sampler_ptr ref_pen(llama_sampler_init_penalties(n_vocab, 64, 1.15f, 0.25f, 0.50f));
+    llama_sampler_ptr ref_top_k(llama_sampler_init_top_k(k));
+    llama_sampler_ptr ref_temp(llama_sampler_init_temp(0.8f));
+    for (llama_token tok : history) {
+        llama_sampler_accept(ref_pen.get(), tok);
+    }
+
+    const llama_tokens draft = common_tokenize(vocab, " Hello", false, false);
+    GGML_ASSERT(!draft.empty());
+    auto make_batch = [&](llama_context * ctx) {
+        common_batch batch(ctx);
+        batch.add(history.back(), 0, seq_id, true);
+        for (size_t i = 0; i < draft.size() && i < 2; ++i) {
+            batch.add(draft[i], (llama_pos) (i + 1), seq_id, true);
+        }
+        return batch;
+    };
+
+    common_batch batch = make_batch(test_ctx.ctx.get());
+    GGML_ASSERT(llama_process(test_ctx.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    {
+        common_batch batch_ref = make_batch(reference_ctx.ctx.get());
+        GGML_ASSERT(llama_process(reference_ctx.ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch_ref.get()) == 0);
+    }
+
+    std::vector<llama_token_data> ref_data(n_vocab);
+    for (int i = 0; i < batch.size(); ++i) {
+        if (i > 0) {
+            llama_sampler_accept(ref_pen.get(), draft[i - 1]);
+        }
+        const llama_token backend_token = llama_get_sampled_token_ith(test_ctx.ctx.get(), i);
+        GGML_ASSERT(backend_token != LLAMA_TOKEN_NULL);
+        const float * sampled_logits = llama_get_sampled_logits_ith(test_ctx.ctx.get(), i);
+        const llama_token * sampled_candidates = llama_get_sampled_candidates_ith(test_ctx.ctx.get(), i);
+        const uint32_t n_logits = llama_get_sampled_logits_count_ith(test_ctx.ctx.get(), i);
+        const float * ref_logits = llama_get_logits_ith(reference_ctx.ctx.get(), i);
+        GGML_ASSERT(sampled_logits != nullptr && sampled_candidates != nullptr && ref_logits != nullptr);
+        GGML_ASSERT(n_logits == (uint32_t) k);
+
+        for (llama_token t = 0; t < n_vocab; ++t) {
+            ref_data[t] = { t, ref_logits[t], 0.0f };
+        }
+        llama_token_data_array ref_arr = { ref_data.data(), ref_data.size(), LLAMA_TOKEN_NULL, false };
+        llama_sampler_apply(ref_pen.get(), &ref_arr);
+        llama_sampler_apply(ref_top_k.get(), &ref_arr);
+        llama_sampler_apply(ref_temp.get(), &ref_arr);
+
+        std::unordered_map<llama_token, float> ref_by_id;
+        for (size_t j = 0; j < ref_arr.size; ++j) {
+            ref_by_id.emplace(ref_arr.data[j].id, ref_arr.data[j].logit);
+        }
+        for (uint32_t j = 0; j < n_logits; ++j) {
+            auto it = ref_by_id.find(sampled_candidates[j]);
+            GGML_ASSERT(it != ref_by_id.end());
+            const float tol = 1e-4f * std::max(1.0f, std::fabs(it->second));
+            GGML_ASSERT(std::fabs(sampled_logits[j] - it->second) <= tol);
+        }
+    }
+
+    printf("backend multi-output penalties test PASSED\n");
+}
+
 static void test_multi_output_cpu_suffix(const test_params & params) {
     const llama_seq_id seq_id = 0;
     const int32_t k = 8;
@@ -2091,6 +2175,7 @@ static const backend_test_case BACKEND_TESTS[] = {
     { "test_multi_output_multi_sequence_dist",    test_multi_output_multi_sequence_dist, true },
     { "test_multi_output_dist_transaction",       test_multi_output_dist_transaction,    true },
     { "test_multi_output_sampling_chain",         test_multi_output_sampling_chain,      true },
+    { "test_multi_output_penalties",              test_multi_output_penalties,           true },
     { "test_multi_output_cpu_suffix",             test_multi_output_cpu_suffix,          true },
 };
 

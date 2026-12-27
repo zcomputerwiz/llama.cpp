@@ -20,6 +20,8 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <cstdlib>
+#include <optional>
 #include <new>
 
 #if defined(__APPLE__)
@@ -305,6 +307,9 @@ struct common_params_sampling {
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
+    bool                      reasoning_loop_break = false;    // detect and break reasoning loops inside thinking blocks
+    bool                      reasoning_loop_pivot = false;    // inject a mid-think pivot nudge on sustained spinning
+    float                     reasoning_loop_temp  = 0.0f;     // boost temperature inside thinking on early loop signals (0 = disabled)
 
     bool backend_sampling = false;
 
@@ -362,6 +367,7 @@ struct common_params_speculative_draft {
 
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
+    llama_context * ctx_mtp = nullptr;
 
     // set before the target model is loaded by a program that creates the draft context with common_speculative_init_from_params:
     // that context has the target context as its ctx_other and can use its compute buffers, which --fit then counts once
@@ -609,6 +615,29 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    std::map<std::string, std::string> startup_env;
+    std::optional<bool> tensor_dflash_defaults;
+    int32_t loop_prefill_tail = 0;
+    bool meta_mtp_cache    = std::getenv("LLAMA_TEST_META_MTP_CACHE") != nullptr; // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts
+    bool batch_candidates  = true; // batch multi-row vocabulary-sharded backend sampling candidates
+    bool dflash_local_h_nextn = false;
+    bool dflash_meta_async_copy = false;
+    bool cuda_ar_peer_slots = false;
+    bool qwen4_indexer_indirect = false;
+    bool qwen4_reclaim_prefill = false;
+    bool qwen4_reclaim_mtp = false;
+    bool mmproj_reclaim_compute = false;
+    std::optional<bool> qwen4_hc_mmq;
+    std::optional<bool> qwen4_hc_fuse;
+    std::optional<bool> cuda_fa_stream_k_shared;
+    std::optional<bool> cuda_ar_fuse_add;
+    std::optional<bool> cuda_meta_parallel_capture;
+    std::optional<bool> cuda_meta_prepare_warmup;
+    std::optional<bool> cuda_meta_prep_stats;
+    int32_t             cuda_moe_grouped_min     = -1; // -1 = env/default, 0 = off, 2..8
+    int32_t             cuda_moe_grouped_glu_min = -1; // -1 = env/default, 0 = off, 2..8
+    uint32_t            qwen4_kv_bucket          = 0;  // 0 = env/default, 256, 512, 1024 or 2048
+    std::optional<bool> qwen4_kv_lookahead;
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -844,7 +873,7 @@ std::string common_params_get_system_info(const common_params & params);
 bool parse_cpu_range(const std::string & range, bool(&boolmask)[GGML_MAX_N_THREADS]);
 bool parse_cpu_mask(const std::string & mask, bool(&boolmask)[GGML_MAX_N_THREADS]);
 void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_params * role_model = nullptr);
-bool set_process_priority(enum ggml_sched_priority prio);
+bool set_process_priority(enum ggml_sched_priority prio, bool apply_normal = false);
 
 //
 // String utils
@@ -1142,8 +1171,9 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx);
 struct common_memory {
     llama_context * ctx_tgt = nullptr;
     llama_context * ctx_dft = nullptr;
+    llama_context * ctx_mtp = nullptr;
 
-    void init(llama_context * ctx_tgt, llama_context * ctx_dft = nullptr);
+    void init(llama_context * ctx_tgt, llama_context * ctx_dft = nullptr, llama_context * ctx_mtp = nullptr);
 
     // aborts execution on failure
     void seq_rm (llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;

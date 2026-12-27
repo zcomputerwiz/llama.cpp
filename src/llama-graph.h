@@ -170,6 +170,7 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch], the host input or the rows gathered with h_rows
     ggml_tensor * h_rows = nullptr; // I32 [n_batch], rows of the h_nextn device buffer of ctx_state_src, nullptr on the host path
+    int64_t state_row_limit = 0;
 
     const int64_t n_embd       = 0;
     const int64_t n_embd_state = 0;
@@ -178,14 +179,15 @@ public:
 // original batch index of each ubatch token, used as set_rows destination rows
 class llm_graph_input_batch_idxs : public llm_graph_input_i {
 public:
-    llm_graph_input_batch_idxs() = default;
+    explicit llm_graph_input_batch_idxs(bool masked = false) : masked(masked) {}
     virtual ~llm_graph_input_batch_idxs() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
 
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * idxs = nullptr; // I64 [n_batch]
+    ggml_tensor * idxs = nullptr; // I64 [n_rows]
+    const bool masked = false;
 };
 
 class llm_graph_input_pos : public llm_graph_input_i {
@@ -869,6 +871,7 @@ public:
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    std::map<llama_seq_id, ggml_tensor *> shard_inputs;
 };
 
 //
@@ -892,6 +895,7 @@ struct llm_graph_params {
     llama_cparams cparams;
 
     llama_ubatch ubatch; // note: intentionally make a copy
+    bool skip_loop_pp;
 
     llm_graph_type gtype;
 
@@ -970,7 +974,7 @@ struct llm_graph_params {
             return false;
         }
 
-        if (n_outputs != other.n_outputs) {
+        if (n_outputs != other.n_outputs || skip_loop_pp != other.skip_loop_pp) {
             return false;
         }
 
@@ -993,7 +997,8 @@ struct llm_graph_params {
         }
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
-        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
+        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset ||
+            cparams.dflash_max_tail != other.cparams.dflash_max_tail) {
             return false;
         }
 

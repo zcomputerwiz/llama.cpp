@@ -71,6 +71,7 @@ extern "C" {
 
     // tensor copy between different backends
     GGML_API void ggml_backend_tensor_copy  (const struct ggml_tensor * src, struct ggml_tensor * dst);
+    GGML_API void ggml_backend_tensor_copy_rows(const struct ggml_tensor * src, struct ggml_tensor * dst, int64_t n_rows);
     GGML_API void ggml_backend_tensor_copy_n(const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
 
     //
@@ -227,6 +228,7 @@ extern "C" {
 
     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
+    typedef bool   (*ggml_backend_comm_graph_compute_t)(void * comm_ctx, struct ggml_cgraph * const * subgraphs, size_t n_subgraphs, uint64_t graph_uid);
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);
@@ -405,6 +407,7 @@ extern "C" {
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_meta_async_copy(ggml_backend_sched_t sched, bool enabled);
 
     //
     // Meta backend
@@ -462,6 +465,25 @@ extern "C" {
     //       express this as a backend registry functionality instead
     GGML_API ggml_backend_dev_t ggml_backend_meta_device(
         ggml_backend_dev_t * devs, size_t n_devs, ggml_backend_meta_get_split_state_t get_split_state, void * get_split_state_ud);
+
+    // unwrap a static meta tensor (NONE or MIRRORED) to its simple tensor on dev (or first/owner if dev is NULL)
+    GGML_API struct ggml_tensor * ggml_backend_meta_unwrap_tensor(const struct ggml_tensor * tensor, ggml_backend_dev_t dev);
+
+    // query resolved meta split-state and device count for a tensor in a meta buffer
+    GGML_API bool ggml_backend_meta_tensor_split_state(
+            const struct ggml_tensor * tensor,
+            struct ggml_backend_meta_split_state * out_state,
+            size_t * out_n_devs);
+
+    // gather an axis-0 sharded F32 meta tensor into a mirrored tensor via per-device zero-pad and exact allreduce
+    GGML_API struct ggml_tensor * ggml_backend_meta_allgather_axis0(
+            struct ggml_context * ctx,
+            struct ggml_tensor * a);
+
+    // record or synchronize the sub-event of a meta event for a single simple backend/device
+    GGML_API bool ggml_backend_meta_event_record_simple     (ggml_backend_event_t event, ggml_backend_t simple_backend);
+    GGML_API bool ggml_backend_meta_event_synchronize_simple(ggml_backend_event_t event, ggml_backend_dev_t simple_dev);
+    GGML_API bool ggml_backend_meta_event_wait_simple(ggml_backend_event_t event, ggml_backend_t simple_backend);
 
     //
     // Utils

@@ -76,9 +76,16 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
-    // the target's temp and seed, read only when the drafter samples probabilistically
-    float    temp = 1.0f;
-    uint32_t seed = LLAMA_DEFAULT_SEED;
+    // target sampling params, read only when the drafter samples probabilistically
+    float    temp            = 1.0f;
+    uint32_t seed            = LLAMA_DEFAULT_SEED;
+    float    top_p           = 1.0f;
+    float    min_p           = 0.0f;
+    int32_t  top_k           = 0;
+    int32_t  penalty_last_n  = 0;
+    float    penalty_repeat  = 1.0f;
+    float    penalty_freq    = 0.0f;
+    float    penalty_present = 0.0f;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -89,15 +96,26 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// Queue DMTP's device feature update. Empty means the normal processing path is needed.
+std::optional<bool> common_speculative_queue_device_state(common_speculative * spec, const common_batch & batch);
+bool common_speculative_finish_device_state(common_speculative * spec, const common_batch & batch);
+
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
-// (optional) get/set internal state
+// (optional) get/set/reset internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+void common_speculative_reset_state(common_speculative * spec, llama_seq_id seq_id);
+
+// returns true if the active drafter keeps its own KV cache coherent across draft/verify rounds
+bool common_speculative_manages_draft_kv(const common_speculative * spec);
+
+// flush deferred catch-up work and trim approximate draft KV before reading or copying draft state
+void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id);
 
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
@@ -114,6 +132,7 @@ struct common_speculative_init_result {
 
     llama_model   * model();
     llama_context * context();
+    llama_context * context_mtp();
 
 private:
     struct impl;

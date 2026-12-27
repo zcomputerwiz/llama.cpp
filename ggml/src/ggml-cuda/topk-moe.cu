@@ -5,7 +5,172 @@
 #include "topk-moe.cuh"
 
 #include <cmath>
+#include <atomic>
 #include <initializer_list>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+// Process-lifetime storage: captured graphs retain the pointer across replays.
+static constexpr unsigned int trace_words = 96*1024*1024/sizeof(unsigned int);
+static unsigned int * expert_trace = nullptr;
+static ggml_cuda_expert_feedback * feedback = nullptr;
+static bool fuse_feedback = false;
+
+ggml_cuda_expert_feedback * ggml_cuda_expert_feedback_get() {
+    return feedback;
+}
+
+void ggml_cuda_expert_trace_init() {
+    int device;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaSetDevice(0));
+    if (std::getenv("GGML_CUDA_EXPERT_TRACE")) {
+        CUDA_CHECK(cudaMalloc((void **) &expert_trace, trace_words*sizeof(unsigned int)));
+        CUDA_CHECK(cudaMemset(expert_trace, 0, sizeof(unsigned int)));
+    }
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (std::getenv("GGML_CUDA_EXPERT_PREDICTOR") && std::getenv("GGML_CUDA_QWEN4_EXPERT_CACHE")) {
+        void * mapped = nullptr;
+        if (cudaHostAlloc(&feedback, sizeof(*feedback), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostGetDevicePointer(&mapped, feedback, 0) == cudaSuccess && mapped == feedback) {
+            *feedback = {};
+            const char * fuse = std::getenv("GGML_CUDA_EXPERT_FUSE_FEEDBACK");
+            fuse_feedback = fuse && std::atoi(fuse);
+        } else {
+            (void) cudaGetLastError();
+            if (feedback) {
+                cudaFreeHost(feedback);
+                feedback = nullptr;
+            }
+            GGML_LOG_WARN("CUDA expert forecast allocation failed\n");
+        }
+    }
+#endif
+    CUDA_CHECK(cudaSetDevice(device));
+}
+
+// One record per router invocation. Keep the reservation in the replayed graph.
+static __global__ void trace_routes(unsigned int * buf, const int * ids, int layer, int rows, const float * hidden = nullptr) {
+    __shared__ unsigned int pos;
+    const unsigned int words = 2 + (hidden ? 2048 : 2*rows);
+    if (threadIdx.x == 0) {
+        pos = atomicAdd(buf, words);
+        if (pos > trace_words - 1 - words) {
+            atomicExch(buf, trace_words);
+        }
+        if (pos <= trace_words - 1 - words) {
+            buf[pos + 1] = hidden ? (0x80000000u | layer) : layer;
+            buf[pos + 2] = rows;
+        }
+    }
+    __syncthreads();
+    if (pos > trace_words - 1 - words) {
+        return;
+    }
+    if (hidden) {
+        for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+            const float mean = (hidden[i] + hidden[i + 2048] + hidden[i + 4096] + hidden[i + 6144])*0.25f;
+            buf[pos + 3 + i] = __float_as_uint(mean);
+        }
+        return;
+    }
+    for (int i = threadIdx.x; i < 2*rows; i += blockDim.x) {
+        const int * src = ids + (i/2)*256 + (i%2)*4;
+        buf[pos + 3 + i] = (unsigned) src[0] | ((unsigned) src[1] << 8) |
+                          ((unsigned) src[2] << 16) | ((unsigned) src[3] << 24);
+    }
+}
+
+static __global__ void forecast_routes(ggml_cuda_expert_feedback * out, const int * ids, int layer, int rows) {
+    const int i = threadIdx.x;
+    if (rows <= 8) {
+        if (i < rows*8) {
+            out->ids[layer][i/8][i%8] = ids[(i/8)*256 + i%8];
+        }
+        return;
+    }
+    __shared__ unsigned hits[256];
+    hits[i] = 0;
+    __syncthreads();
+    for (int j = i; j < rows*8; j += 256) {
+        const unsigned e = ids[(j/8)*256 + j%8];
+        if (e < 256) {
+            atomicAdd(hits + e, 1u);
+        }
+    }
+    __syncthreads();
+    out->prompt[layer][i] += hits[i];
+}
+
+static __global__ void forecast_hidden(float * out, const float * x) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    out[i] = (x[i] + x[i+2048] + x[i+4096] + x[i+6144])*0.25f;
+}
+
+static void record_routes(ggml_backend_cuda_context & ctx, const int * ids, int layer, int rows, bool fused = false) {
+    if (!fused && feedback && unsigned(layer) < 40) {
+        forecast_routes<<<1, 256, 0, ctx.stream()>>>(feedback, ids, layer, rows);
+    }
+    if (expert_trace) {
+        trace_routes<<<1, 128, 0, ctx.stream()>>>(expert_trace, ids, layer, rows);
+    }
+}
+
+void ggml_cuda_expert_trace_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    if ((!expert_trace && !feedback) || ctx.device != 0) {
+        return;
+    }
+    int layer;
+    if (node->op == GGML_OP_ARGSORT && node->ne[0] == 256 && node->ne[1] > 0 && node->ne[1] <= 65536 && ggml_is_contiguous(node) &&
+            sscanf(node->name, "ffn_moe_argsort-%d", &layer) == 1) {
+        record_routes(ctx, (const int *) node->data, layer, node->ne[1]);
+    } else if (node->op == GGML_OP_RMS_NORM && sscanf(node->name, "expert_hidden-%d", &layer) == 1) {
+        const auto * x = node->src[0];
+        if (x->type == GGML_TYPE_F32 && x->ne[0] == 2048 && x->ne[1] == 4 && ggml_is_contiguous(x)) {
+            // The last prompt row or the verifier anchor, never a speculative future row.
+            const auto * h = (const float *) x->data + (x->ne[2] > 8 ? x->ne[2] - 1 : 0)*8192;
+            if (feedback && (layer == 13 || layer == 26) && x->ne[2] <= 8) {
+                forecast_hidden<<<8, 256, 0, ctx.stream()>>>(feedback->hidden[layer == 26], h);
+            }
+            if (expert_trace) {
+                trace_routes<<<1, 128, 0, ctx.stream()>>>(expert_trace, nullptr, layer, x->ne[2], h);
+            }
+        }
+    }
+}
+
+void ggml_cuda_expert_trace_save() {
+    static std::atomic<bool> saved{false};
+    const char * path = std::getenv("GGML_CUDA_EXPERT_TRACE");
+    if (!expert_trace || !path || saved.exchange(true)) {
+        return;
+    }
+    int device;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaSetDevice(0));
+    CUDA_CHECK(cudaDeviceSynchronize());
+    unsigned int words;
+    CUDA_CHECK(cudaMemcpy(&words, expert_trace, sizeof(words), cudaMemcpyDeviceToHost));
+    if (words && words < trace_words) {
+        std::vector<unsigned int> data(words);
+        CUDA_CHECK(cudaMemcpy(data.data(), expert_trace + 1, words*sizeof(unsigned int), cudaMemcpyDeviceToHost));
+        FILE * file = fopen(path, "wbx");
+        if (file) {
+            const bool ok = fwrite(data.data(), sizeof(unsigned int), words, file) == words;
+            if (fclose(file) != 0 || !ok) {
+                GGML_LOG_ERROR("CUDA expert trace write failed\n");
+            } else {
+                GGML_LOG_INFO("CUDA expert trace: wrote %u words\n", words);
+            }
+        } else {
+            GGML_LOG_ERROR("CUDA expert trace requires a new writable path\n");
+        }
+    } else {
+        GGML_LOG_ERROR("CUDA expert trace empty or overflowed (%u words)\n", words);
+    }
+    CUDA_CHECK(cudaSetDevice(device));
+}
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
@@ -16,6 +181,7 @@ struct topk_moe_config {
     int   n_groups;
     int   n_group_used;
     float norm_bias;
+    uint8_t (*routes)[8] = nullptr;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -154,7 +320,7 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
 
     It is intended as fusion of softmax->top-k->get_rows pipeline for MoE models
 */
-template <int n_experts, bool has_bias>
+template <int n_experts, bool has_bias, bool emit_routes = false>
 __launch_bounds__(TOPK_MOE_ROWS_PER_BLOCK * ggml_cuda_get_physical_warp_size(), 1)
 __global__ void topk_moe_cuda(const float *         logits,
                               float *               weights,
@@ -259,6 +425,7 @@ __global__ void topk_moe_cuda(const float *         logits,
     float wt_sum = 0.f;
 
     float output_weights[experts_per_thread];
+    [[maybe_unused]] uint8_t route = 0;
 
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
@@ -325,6 +492,9 @@ __global__ void topk_moe_cuda(const float *         logits,
 
         if ((k & (warp_size - 1)) == threadIdx.x) {
             output_weights[k / warp_size] = max_val;
+            if constexpr (emit_routes) {
+                route = uint8_t(max_expert);
+            }
         }
 
         if ((max_expert & (warp_size - 1)) == threadIdx.x) {
@@ -332,6 +502,13 @@ __global__ void topk_moe_cuda(const float *         logits,
             if (config.with_norm) {
                 wt_sum += max_val;
             }
+        }
+    }
+
+    if constexpr (emit_routes) {
+        // The first eight lanes publish one contiguous row after the warp finishes selection.
+        if (threadIdx.x < 8) {
+            config.routes[row][threadIdx.x] = route;
         }
     }
 
@@ -413,6 +590,11 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
         case 256:
+            if (config.routes) {
+                ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias, true>, launch_params,
+                    logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
+                break;
+            }
             ggml_cuda_kernel_launch(topk_moe_cuda<256, has_bias>, launch_params,
                 logits, weights, ids, bias, n_rows, n_expert_used, clamp_val, scale_val, config);
             break;
@@ -483,12 +665,31 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_group_used      = args.n_group_used;
     config.norm_bias         = norm_bias;
 
+    int layer = -1;
+    const bool record = (expert_trace || feedback) && ctx.device == 0 && n_experts == 256 && n_expert_used == 8 &&
+                        n_rows > 0 && n_rows <= 65536 && sscanf(logits->name, "ffn_moe_logits-%d", &layer) == 1;
+    if (record && fuse_feedback && n_rows <= 8 && unsigned(layer) < 40) {
+        config.routes = feedback->ids[layer];
+        static const bool stats = std::getenv("GGML_CUDA_EXPERT_STATS") != nullptr;
+        if (stats) {
+            static std::atomic<uint64_t> seen{0};
+            const uint64_t bit = uint64_t(1) << layer;
+            const uint64_t prior = seen.fetch_or(bit, std::memory_order_relaxed);
+            if (!(prior & bit) && (prior | bit) == (uint64_t(1) << 40) - 1) {
+                GGML_LOG_INFO("CUDA0 expert feedback fused into top-k for all 40 layers\n");
+            }
+        }
+    }
+
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
                              scale_val, config);
     } else {
         launch_topk_moe_cuda<false>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
                              scale_val, config);
+    }
+    if (record) {
+        record_routes(ctx, ids_d, layer, n_rows, config.routes != nullptr);
     }
 }
 

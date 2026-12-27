@@ -2169,25 +2169,28 @@ class TextModel(ModelBase):
 
     # used for GPT-2 BPE and WordPiece vocabs
     def get_vocab_base(self) -> tuple[list[str], list[int], str]:
+        return self.get_vocab_base_from_dir(self.dir_model)
+
+    def get_vocab_base_from_dir(self, tokenizer_dir: Path) -> tuple[list[str], list[int], str]:
         tokens: list[str] = []
         toktypes: list[int] = []
 
         from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
         try:
-            tokenizer = AutoTokenizer.from_pretrained(self.dir_model)
+            tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir)
         except ValueError as exc:
             if "Tokenizer class TokenizersBackend does not exist" not in str(exc):
                 raise
-            tokenizer_config = self.dir_model / "tokenizer_config.json"
-            if not tokenizer_config.is_file() or not (self.dir_model / "tokenizer.json").is_file():
-                raise ValueError(f"TokenizersBackend fallback requires tokenizer_config.json and tokenizer.json in {self.dir_model}") from exc
+            tokenizer_config = tokenizer_dir / "tokenizer_config.json"
+            if not tokenizer_config.is_file() or not (tokenizer_dir / "tokenizer.json").is_file():
+                raise ValueError(f"TokenizersBackend fallback requires tokenizer_config.json and tokenizer.json in {tokenizer_dir}") from exc
             with tokenizer_config.open(encoding="utf-8") as f:
                 config = json.load(f)
             if config.get("tokenizer_class") != "TokenizersBackend" or config.get("auto_map"):
                 raise ValueError(f"TokenizersBackend fallback requires tokenizer_class=TokenizersBackend and no auto_map in {tokenizer_config}") from exc
             # Transformers 4 uses PreTrainedTokenizerFast for this backend.
-            tokenizer = PreTrainedTokenizerFast.from_pretrained(self.dir_model)
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(tokenizer_dir)
         assert tokenizer is not None
         vocab_size = self.hparams.get("vocab_size", len(tokenizer.vocab))
         assert max(tokenizer.vocab.values()) < vocab_size
@@ -2616,12 +2619,14 @@ class TextModel(ModelBase):
 
     def _set_vocab_gpt2(self) -> None:
         tokens, toktypes, tokpre = self.get_vocab_base()
+        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
+        self.write_vocab_gpt2(tokens, toktypes, tokpre, special_vocab)
+
+    def write_vocab_gpt2(self, tokens: list[str], toktypes: list[int], tokpre: str, special_vocab: gguf.SpecialVocab) -> None:
         self.gguf_writer.add_tokenizer_model("gpt2")
         self.gguf_writer.add_tokenizer_pre(tokpre)
         self.gguf_writer.add_token_list(tokens)
         self.gguf_writer.add_token_types(toktypes)
-
-        special_vocab = gguf.SpecialVocab(self.dir_model, load_merges=True)
         special_vocab.add_to_gguf(self.gguf_writer)
 
     def _set_vocab_whitespace(self) -> None:

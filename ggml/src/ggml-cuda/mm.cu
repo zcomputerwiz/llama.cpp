@@ -544,7 +544,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    const bool enable_hc_mmq = ggml_cuda_qwen4_hc_mmq_enabled();
+    const bool use_hc_mmq = enable_hc_mmq && cc == GGML_CUDA_CC_AMPERE_GA10X && src0->type == GGML_TYPE_Q8_0 &&
+                            src0->ne[0] == 256 && ne01 == 8192 && ne11 >= 5 && ne11 <= 8 &&
+                            ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
+    if (!use_mmq_few && !use_hc_mmq && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;

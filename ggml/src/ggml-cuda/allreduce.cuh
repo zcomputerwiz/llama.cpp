@@ -7,6 +7,7 @@
 
 // Opaque pipeline context -- owns all pinned buffers, streams, and events.
 struct ggml_cuda_ar_pipeline;
+void ggml_cuda_ar_set_peer_slots(bool enabled);
 
 // Allocate a pipeline for n_devices GPUs.
 // devices[] holds the GPU device IDs in rank order.
@@ -26,4 +27,38 @@ bool ggml_cuda_ar_allreduce(
     ggml_cuda_ar_pipeline * pipeline,
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
+
+// Return true if tensors[0..1] can use single-stream capture-safe AllReduce.
+bool ggml_cuda_ar_can_capture(
+    const ggml_cuda_ar_pipeline * pipeline,
+    ggml_tensor * const         * tensors,
+    bool                          event_graph = false);
+
+// Allocate capture-dedicated staging, arrival, and device token counters before stream capture.
+bool ggml_cuda_ar_ensure_capture_resources(
+    ggml_cuda_ar_pipeline * pipeline);
+
+bool ggml_cuda_ar_can_fuse_capture_add(const ggml_cuda_ar_pipeline * pipeline);
+
+bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * pipeline);
+void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2], int from, bool boundary);
+void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2]);
+cudaError_t ggml_cuda_ar_graph_reduce(
+    ggml_cuda_ar_pipeline * pipeline,
+    const cudaStream_t streams[2],
+    ggml_tensor * const * tensors,
+    ggml_tensor * const * posts,
+    bool post_has_gate_chain,
+    size_t & reduce_index);
+
+static constexpr int GGML_CUDA_AR_MAX_HC_GATES = 64;
+
+// Enqueue one rank's capture-safe AllReduce kernel on backend's active stream.
+void ggml_cuda_ar_launch_capture_rank(
+    ggml_cuda_ar_pipeline * pipeline,
+    ggml_backend_t          backend,
+    int                     rank,
+    ggml_tensor           * tensor,
+    ggml_tensor           * post = nullptr,
+    bool                    post_has_gate_chain = false);
 

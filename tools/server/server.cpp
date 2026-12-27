@@ -1013,6 +1013,9 @@ int llama_server(int argc, char ** argv) {
 
     // own arguments required by this example
     common_params params;
+#ifdef _WIN32
+    params.cpuparams.priority = GGML_SCHED_PRIO_MEDIUM;
+#endif
 
     common_init();
 
@@ -1023,6 +1026,10 @@ int llama_server(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+
+#ifdef _WIN32
+    set_process_priority(params.cpuparams.priority, true);
+#endif
 
     SRV_INF("%s", "initializing ...\n");
 

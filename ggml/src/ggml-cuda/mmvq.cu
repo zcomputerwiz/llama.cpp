@@ -5,6 +5,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "mmvq.cuh"
+#include "expert-cache.cuh"
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
@@ -1853,6 +1854,9 @@ bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
+    if (ids && ggml_cuda_cached_experts(ggml_cuda_mul_mat_vec_q, ctx, src0, src1, ids, dst, fusion)) {
+        return;
+    }
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.

@@ -959,6 +959,9 @@ struct llama_model {
     struct ggml_tensor * dflash_selector_prev   = nullptr;
     struct ggml_tensor * dflash_selector_next   = nullptr;
     struct ggml_tensor * dflash_selector_hidden = nullptr;
+    struct ggml_tensor * dflash_mtp_prefix_norm = nullptr;
+    struct ggml_tensor * dflash_mtp_prefix_down = nullptr;
+    struct ggml_tensor * dflash_mtp_prefix_up   = nullptr;
 
     struct ggml_tensor * lilicorr_token_proj          = nullptr;
     struct ggml_tensor * lilicorr_token_proj_b        = nullptr;
@@ -1108,6 +1111,11 @@ struct llama_model {
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
+    // physical layer of cache slot il
+    virtual int layer_phys(int il) const { return il; }
+    virtual bool supports_loop_pp_skip() const { return false; }
+    virtual void copy_loop_pp_state(llama_memory_i * memory) const { GGML_UNUSED(memory); }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 
@@ -1125,6 +1133,7 @@ struct llama_model {
 
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
+    virtual bool shares_layer_weights() const { return false; }
 
 protected:
     // attention KV cache of the default memory, with SWA when the model uses it

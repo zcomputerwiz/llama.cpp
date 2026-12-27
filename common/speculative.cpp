@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <map>
+#include <numeric>
 #include <random>
 #include <cinttypes>
 
@@ -31,14 +32,17 @@
 #define SPEC_VOCAB_MAX_SIZE_DIFFERENCE  128
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
-// Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
-// both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
+// Rebuild seq_id's draft sampler at the target's temperature and truncation thresholds: rejection
+// weighs q against p, so aligned filtering avoids guaranteed-reject tail draws.
 static void spec_retune(
         std::vector<common_sampler_ptr> & smpls,
         std::vector<common_params_sampling> & cfg,
         const llama_model * model,
         llama_seq_id seq_id,
         float temp,
+        int32_t top_k,
+        float top_p,
+        float min_p,
         uint32_t seed) {
     if (cfg.size() != smpls.size()) {
         const size_t n_old = cfg.size();
@@ -50,24 +54,285 @@ static void spec_retune(
         }
     }
 
+    const int32_t eff_top_k = top_k > 0 ? std::min(top_k, 10) : 10;
     auto & cur = cfg[seq_id];
 
-    if (cur.temp == temp && cur.seed == seed) {
+    if (cur.temp == temp && cur.top_k == eff_top_k && cur.top_p == top_p && cur.min_p == min_p && cur.seed == seed) {
         return;
     }
 
-    cur.temp = temp;
-    cur.seed = seed;
+    cur.temp  = temp;
+    cur.top_k = eff_top_k;
+    cur.top_p = top_p;
+    cur.min_p = min_p;
+    cur.seed  = seed;
 
     common_params_sampling sparams;
     sparams.no_perf  = false;
-    sparams.top_k    = 10;
+    sparams.top_k    = cur.top_k;
+    sparams.top_p    = cur.top_p;
+    sparams.min_p    = cur.min_p;
     sparams.temp     = cur.temp;
     // must be explicit, the default reseeds at random; mixed so it differs from the target's
     sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
-    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+    sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
+    if (cur.top_p < 1.0f) {
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TOP_P);
+    }
+    if (cur.min_p > 0.0f) {
+        sparams.samplers.push_back(COMMON_SAMPLER_TYPE_MIN_P);
+    }
+    sparams.samplers.push_back(COMMON_SAMPLER_TYPE_TEMPERATURE);
 
     smpls[seq_id].reset(common_sampler_init(model, sparams));
+}
+
+// Sliding token-count window matching llama_sampler_penalties for probabilistic draft alignment.
+struct spec_penalty_window {
+    bool  enabled = false;
+    int32_t last_n  = 0;
+    float repeat  = 1.0f;
+    float freq    = 0.0f;
+    float present = 0.0f;
+    std::vector<llama_token> ring;
+    size_t head = 0;
+    size_t sz   = 0;
+    std::vector<llama_token> ht_keys;
+    std::vector<int32_t>     ht_vals;
+    size_t ht_mask = 0;
+
+    static bool is_enabled(const common_speculative_draft_params & dp) {
+        return dp.penalty_last_n > 0 &&
+            (dp.penalty_repeat != 1.0f || dp.penalty_freq != 0.0f || dp.penalty_present != 0.0f);
+    }
+
+    int32_t find_count(llama_token tok) const {
+        if (tok == LLAMA_TOKEN_NULL || ht_keys.empty()) {
+            return 0;
+        }
+        size_t slot = ((uint32_t) tok * 2654435761u) & ht_mask;
+        while (true) {
+            const llama_token k = ht_keys[slot];
+            if (k == tok) {
+                return ht_vals[slot];
+            }
+            if (k == LLAMA_TOKEN_NULL) {
+                return 0;
+            }
+            slot = (slot + 1) & ht_mask;
+        }
+    }
+
+    void add_count(llama_token tok, int32_t delta) {
+        if (tok == LLAMA_TOKEN_NULL || ht_keys.empty()) {
+            return;
+        }
+        size_t slot = ((uint32_t) tok * 2654435761u) & ht_mask;
+        while (ht_keys[slot] != LLAMA_TOKEN_NULL && ht_keys[slot] != tok) {
+            slot = (slot + 1) & ht_mask;
+        }
+        if (ht_keys[slot] == LLAMA_TOKEN_NULL) {
+            ht_keys[slot] = tok;
+            ht_vals[slot] = delta;
+        } else {
+            ht_vals[slot] += delta;
+        }
+    }
+
+    void init(const common_speculative_draft_params & dp) {
+        enabled = is_enabled(dp);
+        head = 0;
+        sz   = 0;
+        if (!enabled) {
+            return;
+        }
+        last_n  = dp.penalty_last_n;
+        repeat  = dp.penalty_repeat;
+        freq    = dp.penalty_freq;
+        present = dp.penalty_present;
+        ring.assign((size_t) last_n, LLAMA_TOKEN_NULL);
+
+        size_t cap = 16;
+        const size_t min_cap = (size_t) last_n * 2 + 1;
+        while (cap < min_cap) {
+            cap <<= 1;
+        }
+        ht_keys.assign(cap, LLAMA_TOKEN_NULL);
+        ht_vals.assign(cap, 0);
+        ht_mask = cap - 1;
+
+        const size_t n_prompt = dp.prompt ? dp.prompt->size() : 0;
+        const size_t n_res    = dp.result ? dp.result->size() : 0;
+        const size_t n_extra  = (dp.id_last != LLAMA_TOKEN_NULL ? 1 : 0) + n_res;
+        const size_t n_take_p = n_extra < (size_t) last_n ? std::min(n_prompt, (size_t) last_n - n_extra) : 0;
+
+        for (size_t i = n_prompt - n_take_p; i < n_prompt; ++i) {
+            push((*dp.prompt)[i]);
+        }
+        if (dp.id_last != LLAMA_TOKEN_NULL) {
+            push(dp.id_last);
+        }
+        for (size_t i = n_res > (size_t) last_n ? n_res - (size_t) last_n : 0; i < n_res; ++i) {
+            push((*dp.result)[i]);
+        }
+    }
+
+    void push(llama_token tok) {
+        if (!enabled || tok == LLAMA_TOKEN_NULL) {
+            return;
+        }
+        add_count(tok, 1);
+        if (sz >= (size_t) last_n) {
+            add_count(ring[head], -1);
+        } else {
+            sz++;
+        }
+        ring[head] = tok;
+        head = (head + 1) % (size_t) last_n;
+    }
+
+    float adjust(llama_token tok, float logit) const {
+        if (!enabled) {
+            return logit;
+        }
+        const int32_t cnt = find_count(tok);
+        if (cnt <= 0) {
+            return logit;
+        }
+        if (repeat != 1.0f) {
+            logit = logit <= 0.0f ? logit * repeat : logit / repeat;
+        }
+        return logit - (float) cnt * freq - present;
+    }
+};
+
+// Filter and sample over small candidate scores (used by both DFlash2 and penalty-aligned MTP).
+static int32_t spec_sample_candidates(
+        const llama_token * ids,
+        const float       * scores,
+        int32_t             n_cand,
+        const spec_penalty_window & win,
+        const common_speculative_draft_params & dp,
+        float               p_min,
+        bool                sample,
+        std::mt19937      & rng,
+        std::vector<float>   & probs,
+        std::vector<int32_t> & sorted_idx,
+        std::vector<llama_token_data> * out_q) {
+    probs.resize(n_cand);
+    int32_t best_idx = 0;
+    for (int32_t k = 0; k < n_cand; ++k) {
+        probs[k] = win.adjust(ids[k], scores[k]);
+        if (probs[k] > probs[best_idx]) {
+            best_idx = k;
+        }
+    }
+
+    if (p_min <= 0.0f && !sample) {
+        return best_idx;
+    }
+
+    const float temp = sample ? std::max(dp.temp, 1e-6f) : 1.0f;
+
+    sorted_idx.resize(n_cand);
+    for (int32_t k = 0; k < n_cand; ++k) {
+        sorted_idx[k] = k;
+    }
+
+    // shrink active set to dp.top_k before softmax/top_p/id-sort when n_cand exceeds target top_k
+    if (sample && dp.top_k > 0 && dp.top_k < n_cand) {
+        std::partial_sort(sorted_idx.begin(), sorted_idx.begin() + dp.top_k, sorted_idx.end(),
+                [&](int32_t a, int32_t b) { return probs[a] > probs[b]; });
+        sorted_idx.resize(dp.top_k);
+        best_idx = sorted_idx[0];
+    }
+
+    const float max_s = probs[best_idx];
+    float sum = 0.0f;
+    for (const int32_t k : sorted_idx) {
+        probs[k] = std::exp((probs[k] - max_s) / temp);
+        sum += probs[k];
+    }
+    if (1.0f / sum < p_min) {
+        return -1;
+    }
+    const float inv_sum = 1.0f / sum;
+    for (const int32_t k : sorted_idx) {
+        probs[k] *= inv_sum;
+    }
+
+    if (!sample) {
+        return best_idx;
+    }
+
+    if (dp.min_p > 0.0f) {
+        const float p_cut = dp.min_p * probs[best_idx];
+        for (const int32_t k : sorted_idx) {
+            if (k != best_idx && probs[k] < p_cut) {
+                probs[k] = 0.0f;
+            }
+        }
+    }
+    if (dp.top_p < 1.0f) {
+        std::sort(sorted_idx.begin(), sorted_idx.end(), [&](int32_t a, int32_t b) {
+            if (probs[a] != probs[b]) {
+                return probs[a] > probs[b];
+            }
+            return ids[a] < ids[b];
+        });
+        float cum = 0.0f;
+        bool cut = false;
+        for (const int32_t k : sorted_idx) {
+            if (cut || probs[k] <= 0.0f) {
+                probs[k] = 0.0f;
+            } else {
+                cum += probs[k];
+                if (cum >= dp.top_p) {
+                    cut = true;
+                }
+            }
+        }
+    }
+    if (dp.min_p > 0.0f || dp.top_p < 1.0f) {
+        float kept_sum = 0.0f;
+        for (const int32_t k : sorted_idx) {
+            kept_sum += probs[k];
+        }
+        if (kept_sum > 0.0f) {
+            const float inv = 1.0f / kept_sum;
+            for (const int32_t k : sorted_idx) {
+                probs[k] *= inv;
+            }
+        }
+    }
+
+    // walk candidates by token id so a seed's draft stays independent of unordered top-k order
+    std::sort(sorted_idx.begin(), sorted_idx.end(), [ids](int32_t a, int32_t b) { return ids[a] < ids[b]; });
+
+    int32_t picked = best_idx;
+    double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+    for (const int32_t k : sorted_idx) {
+        if (probs[k] <= 0.0f) {
+            continue;
+        }
+        u -= probs[k];
+        if (u < 0.0) {
+            picked = k;
+            break;
+        }
+    }
+
+    if (out_q) {
+        out_q->clear();
+        out_q->reserve(sorted_idx.size());
+        for (const int32_t k : sorted_idx) {
+            if (probs[k] > 0.0f) {
+                out_q->push_back({ ids[k], win.adjust(ids[k], scores[k]), probs[k] });
+            }
+        }
+    }
+
+    return picked;
 }
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
@@ -213,9 +478,13 @@ struct common_speculative_impl {
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
-    // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+    // (optional) serialize/restore/reset per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+    virtual void reset_state(llama_seq_id /*seq_id*/) {}
+
+    virtual bool manages_draft_kv() const { return false; }
+    virtual void flush(llama_seq_id /*seq_id*/) {}
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -379,7 +648,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.top_k, dp.top_p, dp.min_p, dp.seed);
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
@@ -983,6 +1252,16 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
         pending_g_last[seq_id].resize(n_embd_dec);
         std::memcpy(pending_g_last[seq_id].data(), data.data() + sizeof(llama_pos), (size_t) n_embd_dec * sizeof(float));
     }
+
+    void reset_state(llama_seq_id seq_id) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        pending_pos_last[seq_id] = -1;
+        std::fill(pending_g_last[seq_id].begin(), pending_g_last[seq_id].end(), 0.0f);
+        verify_pos_first[seq_id] = -1;
+        verify_g_rows[seq_id]    = 0;
+    }
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
@@ -1134,8 +1413,9 @@ protected:
         }
 
         // turn on extraction of the target layers' input embeddings
+        const auto variant = llama_model_dflash_variant(model_dft);
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-            llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+            llama_set_embeddings_layer_inp_for_draft(ctx_tgt, target_layer_ids[k], variant);
         }
 
         // the hidden state the draft was trained on: the layer input (default) or the attention input
@@ -1689,12 +1969,16 @@ public:
 };
 
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
-struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
+struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
+    std::vector<float>        dflash2_probs;
+    std::vector<int32_t>      dflash2_sorted_idx;
+    std::vector<llama_token>  dflash2_cand_ids;
+    spec_penalty_window       dflash2_pen_win;
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
@@ -1719,6 +2003,64 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void reset_state(llama_seq_id seq_id) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            dflash2_seed[seq_id] = -1;
+        }
+    }
+
+    void walk_lattice(
+            llama_seq_id seq_id,
+            const float * lattice,
+            int32_t beg,
+            int32_t i_start,
+            int32_t i_end,
+            int32_t initial_predecessor,
+            common_speculative_draft_params & dp) {
+        auto & result = *dp.result;
+
+        // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
+        const bool sample = params.probabilistic && dp.result_q;
+
+        if (sample && dflash2_seed[seq_id] != dp.seed) {
+            dflash2_seed[seq_id] = dp.seed;
+            // the default seed means random; mixed so it differs from the target's, as in spec_retune
+            dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+        }
+
+        if (sample) {
+            dflash2_pen_win.init(dp);
+        } else {
+            dflash2_pen_win.enabled = false;
+        }
+
+        int32_t predecessor = initial_predecessor;
+        for (int32_t i = i_start; i < i_end; ++i) {
+            const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+            const int32_t top_k = selector_top_k;
+            const float * scores = row + top_k + (size_t) predecessor * top_k;
+
+            dflash2_cand_ids.resize(top_k);
+            for (int32_t k = 0; k < top_k; ++k) {
+                dflash2_cand_ids[k] = (llama_token) row[k];
+            }
+
+            std::vector<llama_token_data> * out_q = sample ? &dp.result_q->emplace_back() : nullptr;
+            predecessor = spec_sample_candidates(
+                    dflash2_cand_ids.data(), scores, top_k, dflash2_pen_win, dp, params.p_min, sample,
+                    dflash2_rng[seq_id], dflash2_probs, dflash2_sorted_idx, out_q);
+            if (predecessor < 0) {
+                if (sample) {
+                    dp.result_q->pop_back();
+                }
+                break;
+            }
+            const llama_token tok = dflash2_cand_ids[predecessor];
+            result.push_back(tok);
+            dflash2_pen_win.push(tok);
+        }
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1771,74 +2113,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const int32_t n_block_tokens = n_block[seq_id];
 
             auto & result = *dp.result;
+            const bool sample = params.probabilistic && dp.result_q;
 
             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
-            // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
-            const bool sample = params.probabilistic && dp.result_q;
-
-            // greedy keeps temperature 1, sampling uses the target's
-            const float temp = sample ? dp.temp : 1.0f;
-
-            if (sample && dflash2_seed[seq_id] != dp.seed) {
-                dflash2_seed[seq_id] = dp.seed;
-                // the default seed means random; mixed so it differs from the target's, as in spec_retune
-                dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
-            }
-
-            std::vector<float>   probs;
-            std::vector<int32_t> sorted_idx;
-
-            int32_t predecessor = 0;
-            for (int32_t i = 1; i < n_block_tokens; ++i) {
-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
-                const int32_t top_k = selector_top_k;
-                const float * scores = row + top_k + (size_t) predecessor * top_k;
-
-                predecessor = (int32_t) std::distance(scores,
-                        std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
-                    // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
-                    probs.resize(top_k);
-                    float sum = 0.0f;
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
-                        sum += probs[k];
-                    }
-                    if (1.0f / sum < params.p_min) {
-                        break;
-                    }
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] /= sum;
-                    }
-                }
-                if (sample) {
-                    // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
-                    sorted_idx.resize(top_k);
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        sorted_idx[k] = k;
-                    }
-                    std::sort(sorted_idx.begin(), sorted_idx.end(), [row](int32_t a, int32_t b) { return row[a] < row[b]; });
-
-                    // a round-off overshoot keeps the argmax, which has q > 0
-                    double u = std::uniform_real_distribution<double>(0.0, 1.0)(dflash2_rng[seq_id]);
-                    for (const int32_t k : sorted_idx) {
-                        u -= probs[k];
-                        if (u < 0.0) {
-                            predecessor = k;
-                            break;
-                        }
-                    }
-
-                    auto & q = dp.result_q->emplace_back();
-                    q.reserve(top_k);
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        q.push_back({ (llama_token) row[k], scores[k], probs[k] });
-                    }
-                }
-                result.push_back((llama_token) row[predecessor]);
-            }
+            walk_lattice(seq_id, lattice, beg, 1, n_block_tokens, 0, dp);
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
@@ -1981,6 +2261,14 @@ public:
             }
         }
     }
+
+    void reset_state(llama_seq_id seq_id) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        const size_t seq_offset = (size_t) seq_id * lilicorr_rows;
+        std::fill(lilicorr_pos.begin() + seq_offset, lilicorr_pos.begin() + seq_offset + lilicorr_rows, -1);
+    }
 };
 
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
@@ -1994,6 +2282,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     // backend sampler chain per seq, attached to ctx_dft
     std::vector<llama_sampler *> backend_chains;
+    std::vector<std::mt19937>    mtp_rng;
+    std::vector<int64_t>         mtp_seed;
+    std::vector<float>           mtp_probs;
+    std::vector<int32_t>         mtp_sorted_idx;
+    std::vector<llama_token>     mtp_all_ids;
+    spec_penalty_window          mtp_pen_win;
+    bool                         logged_raw_fallback = false;
 
     int32_t n_embd = 0;
 
@@ -2028,13 +2323,47 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
-    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+    // skip ctx_dft decode during process() when draft() already evaluated anchor pos0; replay only accepted tokens later
+    struct dft_row {
+        llama_token        id;
+        llama_pos          pos;
+        std::vector<float> h;
+    };
+    bool defer_catchup = false;
+    std::vector<llama_pos>                                       dft_anchor_pos;
+    std::vector<llama_token>                                     dft_anchor_tok;
+    std::vector<std::vector<std::pair<llama_token, llama_pos>>>  verify_tokens;
+    std::vector<bool>                                            verify_deferred;
+    std::vector<std::vector<dft_row>>                            catchup_rows;
+    std::vector<float>                                          accept_h;
+
+    bool capture_mtp_head = false;
+    bool mtp_head_dev     = false;
+    int32_t n_embd_mtp_head = 0;
+    std::vector<std::vector<float>> last_t1_hidden;
+    std::vector<int32_t>            last_t1_row;
+    std::vector<bool>               last_t1_ready;
+
+    common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq, bool capture_mtp_head = false)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, capture_mtp_head ? 1 : params.draft.n_max)
         , params(params.draft)
+        , capture_mtp_head(capture_mtp_head)
     {
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
+
+        if (this->capture_mtp_head) {
+            this->params.n_max = 1;
+            this->params.n_min = 0;
+            this->params.p_min = 0.0f;
+            this->n_max = 1;
+            n_embd_mtp_head = llama_model_n_embd(llama_get_model(ctx_tgt));
+            last_t1_hidden.assign(n_seq, std::vector<float>(n_embd_mtp_head, 0.0f));
+            last_t1_row.assign(n_seq, -1);
+            last_t1_ready.assign(n_seq, false);
+            llama_set_embeddings_mtp_head(ctx_dft, true);
+        }
 
         n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
         GGML_ASSERT(n_embd == llama_model_n_embd_nextn(llama_get_model(ctx_tgt)) &&
@@ -2064,6 +2393,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // offload draft sampling to the backend
         backend_chains.assign(n_seq, nullptr);
+        mtp_rng.resize(n_seq);
+        mtp_seed.assign(n_seq, -1);
         if (this->params.backend_sampling) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
@@ -2114,11 +2445,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_embeddings_nextn_dev(ctx_tgt, false);
             }
         }
-        SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+        defer_catchup = !is_mem_shared && !chain_heads &&
+                common_context_can_seq_rm(ctx_dft) == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+        dft_anchor_pos.assign(n_seq, -1);
+        dft_anchor_tok.assign(n_seq, LLAMA_TOKEN_NULL);
+        verify_tokens.assign(n_seq, {});
+        verify_deferred.assign(n_seq, false);
+        catchup_rows.assign(n_seq, {});
+        SPC_TRC("- target h rows on the device: %s, deferred catch-up: %s\n",
+                dev_rows ? "yes" : "no", defer_catchup ? "yes" : "no");
     }
 
     ~common_speculative_impl_draft_mtp() override {
         auto * ctx_dft = this->params.ctx_dft;
+        if (mtp_head_dev && ctx_dft) {
+            llama_set_embeddings_nextn_dev(ctx_dft, false);
+        }
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
             llama_set_embeddings_nextn_dev(this->params.ctx_tgt, false);
@@ -2135,9 +2477,61 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         backend_chains.clear();
     }
 
+    void reset_defer_state(llama_seq_id seq_id) {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        dft_anchor_pos[seq_id]  = -1;
+        dft_anchor_tok[seq_id]  = LLAMA_TOKEN_NULL;
+        verify_tokens[seq_id].clear();
+        verify_deferred[seq_id] = false;
+        catchup_rows[seq_id].clear();
+    }
+
+    bool manages_draft_kv() const override {
+        return defer_catchup;
+    }
+
+    void flush(llama_seq_id seq_id) override {
+        if (!defer_catchup || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        auto * ctx_dft = this->params.ctx_dft;
+        auto * mem_dft = llama_get_memory(ctx_dft);
+
+        if (!catchup_rows[seq_id].empty()) {
+            const auto & rows = catchup_rows[seq_id];
+            llama_memory_seq_rm(mem_dft, seq_id, rows.front().pos, -1);
+
+            batch.clear();
+            for (const auto & row : rows) {
+                const int32_t idx = batch.add(row.id, row.pos, seq_id, false);
+                batch.set_embd_state(idx, { row.h.data(), 1, (size_t) n_embd });
+            }
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (rc != 0) {
+                SPC_ERR("llama_process(ctx_dft) flush failed rc=%d (pos=%d)\n", (int) rc, (int) rows.front().pos);
+                reset_defer_state(seq_id);
+                return;
+            }
+            dft_anchor_pos[seq_id] = rows.back().pos;
+            dft_anchor_tok[seq_id] = rows.back().id;
+            catchup_rows[seq_id].clear();
+        } else if (dft_anchor_pos[seq_id] >= 0) {
+            // drop approximate draft positions past the exact anchor
+            llama_memory_seq_rm(mem_dft, seq_id, dft_anchor_pos[seq_id] + 1, -1);
+        }
+
+        verify_deferred[seq_id] = false;
+        verify_tokens[seq_id].clear();
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        mtp_seed[seq_id] = -1;
+        reset_defer_state(seq_id);
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2177,6 +2571,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     i_batch_end[seq_id] = k;
                     if (i_batch_beg[seq_id] < 0) {
                         i_batch_beg[seq_id] = k;
+                        // Position zero has no previous hidden state, even when the slot is reused.
+                        if (batch_in.tokens[k].pos[0] == 0) {
+                            std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                        }
                     }
                 }
             }
@@ -2189,81 +2587,138 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
-            batch.clear();
-
-            // pair each token with the tgt embedding shifted right by one position, and
-            // the first token of each sequence with the pending embedding from a previous run
-            // assumes that the tokens in the batch are sequential for each sequence
-            // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
-            //                                                       ^--- this is a problem
-            // TODO:this is generally true, but would be nice to assert it
-            if (dev_rows) {
-                GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
-                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                    if (i_batch_beg[seq_id] >= 0) {
-                        llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
-                    }
-                }
-            }
-
-            const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
-
-            for (int k = 0; k < n_tokens; ++k) {
-                const auto & t = batch_in.tokens[k];
-
-                const llama_seq_id seq_id = t.seq_id;
-
-                // vision tokens carry an embedding instead of an id
-                int32_t idx;
-                if (t.id != LLAMA_TOKEN_NULL) {
-                    idx = batch.add(t.id, t.pos[0], seq_id, false);
-                } else if (t.source) {
-                    idx = batch.add_embd(*t.source, t.source_row, t.embd.n_embd, t.pos.data(), seq_id, false);
-                } else {
-                    idx = batch.add_embd(t.embd, t.pos.data(), seq_id, false);
-                }
-
-                if (dev_rows) {
-                    batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
-                    continue;
-                }
-
-                const float * h_row = k == i_batch_beg[seq_id]
-                    ? pending_h[seq_id].data()
-                    : h_tgt + (size_t) (k - 1) * n_embd;
-
-                batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
-            }
-
             auto * mem_dft = llama_get_memory(ctx_dft);
 
-            bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
-                if (chain_heads) {
-                    // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
-                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                        if (i_batch_beg[seq_id] < 0) {
-                            continue;
-                        }
-                        llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
+            std::vector<bool> seq_defer(n_seq, false);
+            if (defer_catchup) {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    const int32_t beg = i_batch_beg[seq_id];
+                    const int32_t end = i_batch_end[seq_id];
+                    if (beg < 0) {
+                        continue;
                     }
-                    llama_set_nextn_layer_offset(ctx_dft, head);
-                }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                if (rc != 0) {
-                    SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
-                            head, (int) rc, (int) batch_in.tokens[0].pos[0]);
-                    ok = false;
+                    bool can_defer = catchup_rows[seq_id].empty()
+                        && dft_anchor_pos[seq_id] >= 0
+                        && batch_in.tokens[beg].id == dft_anchor_tok[seq_id]
+                        && batch_in.tokens[beg].pos[0] == dft_anchor_pos[seq_id]
+                        && llama_memory_seq_pos_max(mem_dft, seq_id) >= dft_anchor_pos[seq_id];
+                    if (can_defer) {
+                        for (int32_t k = beg; k <= end; ++k) {
+                            const auto & t = batch_in.tokens[k];
+                            if (t.seq_id != seq_id || t.id == LLAMA_TOKEN_NULL ||
+                                    t.pos[0] != dft_anchor_pos[seq_id] + (k - beg)) {
+                                can_defer = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (can_defer) {
+                        seq_defer[seq_id] = true;
+                        verify_tokens[seq_id].clear();
+                        verify_tokens[seq_id].reserve(end - beg + 1);
+                        for (int32_t k = beg; k <= end; ++k) {
+                            verify_tokens[seq_id].emplace_back(batch_in.tokens[k].id, batch_in.tokens[k].pos[0]);
+                        }
+                        verify_deferred[seq_id] = true;
+                    } else {
+                        if (!catchup_rows[seq_id].empty() &&
+                                llama_memory_seq_pos_max(mem_dft, seq_id) >= catchup_rows[seq_id].front().pos - 1 &&
+                                batch_in.tokens[beg].pos[0] == catchup_rows[seq_id].back().pos + 1) {
+                            flush(seq_id);
+                        }
+                        reset_defer_state(seq_id);
+                    }
+                }
+            }
+
+            batch.clear();
+
+            bool need_dft = false;
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] >= 0 && !seq_defer[seq_id]) {
+                    need_dft = true;
                     break;
                 }
             }
 
-            if (chain_heads) {
-                llama_set_nextn_layer_offset(ctx_dft, 0); // restore default for non-draft decodes
-            }
-            if (!ok) {
-                return false;
+            if (need_dft) {
+                // pair each token with the tgt embedding shifted right by one position, and
+                // the first token of each sequence with the pending embedding from a previous run
+                // assumes that the tokens in the batch are sequential for each sequence
+                // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
+                //                                                       ^--- this is a problem
+                // TODO:this is generally true, but would be nice to assert it
+                if (dev_rows) {
+                    GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (i_batch_beg[seq_id] >= 0 && !seq_defer[seq_id]) {
+                            llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+                        }
+                    }
+                }
+
+                const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
+
+                for (int k = 0; k < n_tokens; ++k) {
+                    const auto & t = batch_in.tokens[k];
+
+                    const llama_seq_id seq_id = t.seq_id;
+                    if (seq_defer[seq_id]) {
+                        continue;
+                    }
+
+                    // vision tokens carry an embedding instead of an id
+                    int32_t idx;
+                    if (t.id != LLAMA_TOKEN_NULL) {
+                        idx = batch.add(t.id, t.pos[0], seq_id, false);
+                    } else if (t.source) {
+                        idx = batch.add_embd(*t.source, t.source_row, t.embd.n_embd, t.pos.data(), seq_id, false);
+                    } else {
+                        idx = batch.add_embd(t.embd, t.pos.data(), seq_id, false);
+                    }
+
+                    if (dev_rows) {
+                        batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
+                        continue;
+                    }
+
+                    const float * h_row = k == i_batch_beg[seq_id]
+                        ? pending_h[seq_id].data()
+                        : h_tgt + (size_t) (k - 1) * n_embd;
+
+                    batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                }
+
+                bool ok = true;
+                for (int head = 0; head < n_mtp_layers; ++head) {
+                    if (chain_heads) {
+                        // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
+                        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                            if (i_batch_beg[seq_id] < 0) {
+                                continue;
+                            }
+                            llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
+                        }
+                        llama_set_nextn_layer_offset(ctx_dft, head);
+                    }
+
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (rc != 0) {
+                        SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
+                                head, (int) rc, (int) batch_in.tokens[0].pos[0]);
+                        ok = false;
+                        break;
+                    }
+                }
+
+                if (chain_heads) {
+                    llama_set_nextn_layer_offset(ctx_dft, 0); // restore default for non-draft decodes
+                }
+                if (!ok) {
+                    return false;
+                }
             }
         }
 
@@ -2311,6 +2766,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (capture_mtp_head) {
+            std::fill(last_t1_ready.begin(), last_t1_ready.end(), false);
+        }
+
         batch.clear();
 
         // keep track of which sequences are still drafting
@@ -2333,12 +2792,32 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             // result_q is only set when the caller wants rejection, so it also gates the retune
             if (dp.result_q) {
-                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.top_k, dp.top_p, dp.min_p, dp.seed);
+                if (mtp_seed[seq_id] != dp.seed) {
+                    mtp_seed[seq_id] = dp.seed;
+                    mtp_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+                }
             }
 
             // a reset reseeds the chain, which breaks probabilistic drafting
             if (!dp.result_q) {
                 common_sampler_reset(smpls[seq_id].get());
+            }
+
+            if (defer_catchup) {
+                auto * mem_dft = llama_get_memory(ctx_dft);
+                if (!catchup_rows[seq_id].empty() && catchup_rows[seq_id].back().pos + 1 != dp.pos0) {
+                    catchup_rows[seq_id].clear();
+                }
+                const llama_pos trim_pos = catchup_rows[seq_id].empty()
+                    ? dp.pos0
+                    : catchup_rows[seq_id].front().pos;
+                llama_memory_seq_rm(mem_dft, seq_id, trim_pos, -1);
+
+                for (const auto & row : catchup_rows[seq_id]) {
+                    const int32_t c_idx = batch.add(row.id, row.pos, seq_id, false);
+                    batch.set_embd_state(c_idx, { row.h.data(), 1, (size_t) n_embd });
+                }
             }
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
@@ -2373,7 +2852,25 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                if (i == 0 && defer_catchup) {
+                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                        if (drafting[seq_id]) {
+                            reset_defer_state(seq_id);
+                        }
+                    }
+                }
                 break;
+            }
+
+            if (i == 0 && defer_catchup) {
+                for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                    if (drafting[seq_id]) {
+                        catchup_rows[seq_id].clear();
+                        dft_anchor_pos[seq_id]  = dparams[seq_id].pos0;
+                        dft_anchor_tok[seq_id]  = dparams[seq_id].id_last;
+                        verify_deferred[seq_id] = false;
+                    }
+                }
             }
 
             // rebuild the batch for the next step: the growing-KV paths re-add only the
@@ -2386,40 +2883,100 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
-                auto * smpl = smpls[seq_id].get();
-
-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
-
-                const auto * cur_p = common_sampler_get_candidates(smpl, true);
-
-                for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
-                    SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
-                            seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
-                            common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
-                }
-
-                // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
-
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
-                    drafting[seq_id] = false;
-                    n_drafting--;
-
-                    continue;
-                }
-
-                common_sampler_accept(smpl, id, true);
-
                 auto & dp = dparams.at(seq_id);
-                auto & result = *dp.result;
+                auto * smpl = smpls[seq_id].get();
+                llama_token id = LLAMA_TOKEN_NULL;
+                const float * h_row = (capture_mtp_head && mtp_head_dev)
+                    ? nullptr
+                    : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
-                result.push_back(id);
+                if (dp.result_q && spec_penalty_window::is_enabled(dp)) {
+                    const float * s_logits = llama_get_sampled_logits_ith(ctx_dft, i_last[seq_id]);
+                    const llama_token * s_ids = llama_get_sampled_candidates_ith(ctx_dft, i_last[seq_id]);
+                    const uint32_t s_n = s_logits ? llama_get_sampled_logits_count_ith(ctx_dft, i_last[seq_id]) : 0;
 
-                if (dp.result_q) {
-                    dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                    mtp_pen_win.init(dp);
+                    common_speculative_draft_params dp_mtp = dp;
+                    dp_mtp.top_k = dp.top_k > 0 ? std::min(dp.top_k, 10) : 10;
+
+                    if (s_logits && s_ids && s_n > 0) {
+                        auto & q = dp.result_q->emplace_back();
+                        const int32_t pick = spec_sample_candidates(
+                                s_ids, s_logits, (int32_t) s_n, mtp_pen_win, dp_mtp, params.p_min, true,
+                                mtp_rng[seq_id], mtp_probs, mtp_sorted_idx, &q);
+                        if (pick < 0) {
+                            dp.result_q->pop_back();
+                            drafting[seq_id] = false;
+                            n_drafting--;
+                            continue;
+                        }
+                        id = s_ids[pick];
+                    } else {
+                        if (!logged_raw_fallback) {
+                            logged_raw_fallback = true;
+                            SPC_WRN("MTP penalty draft fell back to raw vocab logits (s_logits=%p s_n=%u)\n",
+                                    (const void *) s_logits, s_n);
+                        }
+                        const float * raw = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
+                        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+                        if ((int32_t) mtp_all_ids.size() != n_vocab) {
+                            mtp_all_ids.resize((size_t) n_vocab);
+                            std::iota(mtp_all_ids.begin(), mtp_all_ids.end(), 0);
+                        }
+                        auto & q = dp.result_q->emplace_back();
+                        const int32_t pick = spec_sample_candidates(
+                                mtp_all_ids.data(), raw, n_vocab, mtp_pen_win, dp_mtp, params.p_min, true,
+                                mtp_rng[seq_id], mtp_probs, mtp_sorted_idx, &q);
+                        if (pick < 0) {
+                            dp.result_q->pop_back();
+                            drafting[seq_id] = false;
+                            n_drafting--;
+                            continue;
+                        }
+                        id = mtp_all_ids[pick];
+                    }
+                    dp.result->push_back(id);
+                } else {
+                    const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        SPC_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
+
+                    // add drafted token for each sequence
+                    id = dp.result_q ? id_sampled : cur_p->data[0].id;
+
+                    // only collect very high-confidence draft tokens
+                    if (cur_p->data[0].p < params.p_min) {
+                        drafting[seq_id] = false;
+                        n_drafting--;
+
+                        continue;
+                    }
+
+                    common_sampler_accept(smpl, id, true);
+
+                    dp.result->push_back(id);
+
+                    if (dp.result_q) {
+                        dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                    }
                 }
+
+                if (capture_mtp_head) {
+                    if (mtp_head_dev) {
+                        last_t1_row[seq_id] = i_last[seq_id];
+                    } else {
+                        GGML_ASSERT(h_row != nullptr && "MTP head state missing");
+                        std::memcpy(last_t1_hidden[seq_id].data(), h_row, (size_t) n_embd_mtp_head * sizeof(float));
+                    }
+                    last_t1_ready[seq_id] = true;
+                }
+
+                auto & result = *dp.result;
 
                 if (params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
@@ -2485,15 +3042,60 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
+        const bool deferred = defer_catchup && verify_deferred[seq_id];
+        const int32_t n_keep = deferred
+            ? std::min<int32_t>(n_accepted, std::min<int32_t>((int32_t) verify_tokens[seq_id].size() - 1, n_rows))
+            : 0;
+        const bool fetch_pending = i_h != n_rows - 1;
+        const int32_t n_read = std::max(n_keep, fetch_pending ? i_h + 1 : 0);
+        static const bool batch_accept_readback = [] {
+            const char * value = std::getenv("LLAMA_MTP_BATCH_ACCEPT_READBACK");
+            return value == nullptr || (value[0] == '1' && value[1] == '\0');
+        }();
+        bool batch_rows = false;
+        if (batch_accept_readback && capture_mtp_head && n_seq == 1 && dev_rows && n_keep > 0 && n_read > 1) {
+            const bool first_read = accept_h.empty();
+            const size_t elements = (size_t) n_read * n_embd;
+            if (accept_h.size() < elements) {
+                accept_h.resize(elements);
+            }
+            batch_rows = llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id], n_read, accept_h.data());
+            if (first_read && batch_rows) {
+                SPC_INF("%s\n", "DMTP batched accept readback active");
+            }
+        }
         if (dev_rows) {
             // process() already fetched the last row
-            if (i_h != n_rows - 1) {
-                llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
+            if (fetch_pending) {
+                if (batch_rows) {
+                    std::memcpy(pending_h[seq_id].data(), accept_h.data() + (size_t) i_h * n_embd, (size_t) n_embd * sizeof(float));
+                } else {
+                    llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
+                }
             }
-            return;
+        } else {
+            const size_t row_bytes = (size_t) n_embd * sizeof(float);
+            std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
         }
-        const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        std::memcpy(pending_h[seq_id].data(), verify_h[seq_id].data() + (size_t) i_h * n_embd, row_bytes);
+
+        if (deferred) {
+            verify_deferred[seq_id] = false;
+            for (int32_t m = 1; m <= n_keep; ++m) {
+                dft_row row;
+                row.id  = verify_tokens[seq_id][m].first;
+                row.pos = verify_tokens[seq_id][m].second;
+                if (dev_rows && !batch_rows) {
+                    row.h.resize(n_embd);
+                    llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + (m - 1), 1, row.h.data());
+                } else {
+                    const auto & source = batch_rows ? accept_h : verify_h[seq_id];
+                    const float * h = source.data() + (size_t) (m - 1) * n_embd;
+                    row.h.assign(h, h + n_embd);
+                }
+                catchup_rows[seq_id].push_back(std::move(row));
+            }
+            verify_tokens[seq_id].clear();
+        }
     }
 
     bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
@@ -2507,16 +3109,296 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    void reset_eval_state(llama_seq_id seq_id) {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        reset_defer_state(seq_id);
+        i_last[seq_id]        = -1;
+        i_batch_beg[seq_id]   = -1;
+        i_batch_end[seq_id]   = -1;
+        verify_h_rows[seq_id] = 0;
+        verify_row0[seq_id]   = -1;
+        if (capture_mtp_head) {
+            last_t1_ready[seq_id] = false;
+            last_t1_row[seq_id]   = -1;
+        }
+        if (chain_heads) {
+            chain_h[seq_id].clear();
+        }
+    }
+
     void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
 
+        reset_eval_state(seq_id);
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
         if (data.size() != row_bytes) {
             return;
         }
         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
+    }
+
+    void reset_state(llama_seq_id seq_id) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+
+        reset_eval_state(seq_id);
+        std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+        mtp_seed[seq_id] = -1;
+    }
+
+    bool enable_t1_hidden_dev(llama_context * ctx_consumer) {
+        if (!capture_mtp_head || !ctx_consumer) {
+            return false;
+        }
+        auto * ctx_mtp = this->params.ctx_dft;
+        mtp_head_dev = llama_set_embeddings_nextn_dev(ctx_mtp, true) && llama_set_ctx_state_src(ctx_consumer, ctx_mtp);
+        if (!mtp_head_dev) {
+            llama_set_ctx_state_src(ctx_consumer, nullptr);
+            llama_set_embeddings_nextn_dev(ctx_mtp, false);
+        }
+        return mtp_head_dev;
+    }
+
+    int32_t get_t1_hidden_row(llama_seq_id seq_id) const {
+        if (!capture_mtp_head || !mtp_head_dev || seq_id < 0 || seq_id >= (llama_seq_id) n_seq || !last_t1_ready[seq_id]) {
+            return -1;
+        }
+        return last_t1_row[seq_id];
+    }
+
+    const float * get_t1_hidden(llama_seq_id seq_id) const {
+        if (!capture_mtp_head || seq_id < 0 || seq_id >= (llama_seq_id) n_seq || !last_t1_ready[seq_id]) {
+            return nullptr;
+        }
+        return last_t1_hidden[seq_id].data();
+    }
+};
+
+// DMTP: 2-stage drafter combining built-in MTP Stage-1 (T1 + head_mix state) with HC DFlash2 Stage-2
+struct common_speculative_impl_draft_dmtp final : public common_speculative_impl_draft_dflash2 {
+    std::unique_ptr<common_speculative_impl_draft_mtp> mtp;
+
+    bool     mask_consecutive = false;
+    bool     t1_hidden_dev    = false;
+    uint32_t tail_slots       = 0;
+    uint64_t n_device_updates_early = 0;
+
+    std::vector<float> block_state;
+
+    static common_params_speculative make_mtp_params(const common_params_speculative & in) {
+        common_params_speculative out = in;
+        out.draft.ctx_dft = in.draft.ctx_mtp;
+        out.draft.n_max   = 1;
+        out.draft.n_min   = 0;
+        out.draft.p_min   = 0.0f;
+        return out;
+    }
+
+    common_speculative_impl_draft_dmtp(const common_params_speculative & params_in, uint32_t n_seq)
+        : common_speculative_impl_draft_dflash2(params_in, n_seq)
+    {
+        GGML_ASSERT(params_in.draft.ctx_mtp != nullptr && "DMTP requires ctx_mtp to be set");
+
+        const llama_model * model_dft = llama_get_model(this->params.ctx_dft);
+        mask_consecutive = llama_model_dflash_mask_consecutive(model_dft);
+        tail_slots       = llama_model_dflash_tail_slots(model_dft);
+        if (tail_slots == 0) {
+            tail_slots = (uint32_t) std::max(1, block_size - 2);
+        }
+
+        const int32_t max_dmtp = std::min<int32_t>(block_size - 1, 1 + (int32_t) tail_slots);
+        this->params.n_max = std::min(this->params.n_max, max_dmtp);
+        this->params.n_min = std::min(this->params.n_min, this->params.n_max);
+        this->n_max        = this->params.n_max;
+
+        const int32_t n_tail_max = std::min<int32_t>((int32_t) tail_slots, std::max<int32_t>(0, this->params.n_max - 1));
+        llama_set_dflash_max_tail(this->params.ctx_dft, n_tail_max);
+
+        mtp = std::make_unique<common_speculative_impl_draft_mtp>(make_mtp_params(params_in), n_seq, /*capture_mtp_head=*/ true);
+        GGML_ASSERT(n_embd_dec == mtp->n_embd_mtp_head && "DMTP conditioner width mismatch");
+
+        t1_hidden_dev = mtp->enable_t1_hidden_dev(this->params.ctx_dft);
+
+        block_state.reserve((size_t) n_seq * block_size * n_embd_dec);
+
+        LOG_INF("%s: DMTP 2-stage drafter active (block_size=%d, tail_slots=%u, consecutive_mask=%s, n_max=%d, t1_hidden_dev=%s)\n",
+                __func__, block_size, tail_slots, mask_consecutive ? "true" : "false", this->n_max, t1_hidden_dev ? "yes" : "no");
+    }
+
+    ~common_speculative_impl_draft_dmtp() override {
+        if (n_device_updates_early > 0) {
+            LOG_INF("%s: DMTP queued %llu early device state updates\n", __func__, (unsigned long long) n_device_updates_early);
+        }
+        llama_set_dflash_max_tail(this->params.ctx_dft, 0);
+        if (t1_hidden_dev) {
+            llama_set_ctx_state_src(this->params.ctx_dft, nullptr);
+        }
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        mtp->begin(seq_id, prompt);
+        common_speculative_impl_draft_dflash2::begin(seq_id, prompt);
+    }
+
+    bool process(const common_batch & batch_in) override {
+        if (!mtp->process(batch_in)) {
+            return false;
+        }
+        return common_speculative_impl_draft_dflash2::process(batch_in);
+    }
+
+    std::optional<bool> queue_device_state(const common_batch & batch_in) {
+        if (n_seq != 1 || !use_dev_features || !batch_in.has_token() || batch_in.has_embd() ||
+                batch_in.size() > 16 || batch_in.size() > (int32_t) llama_n_ubatch(params.ctx_dft)) {
+            return std::nullopt;
+        }
+        for (const auto & token : batch_in.tokens) {
+            if (token.seq_id != 0 || !token.seq_ids_extra.empty() || !token.output || token.id == LLAMA_TOKEN_NULL) {
+                return std::nullopt;
+            }
+        }
+
+        if (n_device_updates_early++ == 0) {
+            LOG_INF("%s: DMTP early device state update active\n", __func__);
+        }
+        return common_speculative_impl_draft_dflash2::process(batch_in);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        mtp->accept(seq_id, n_accepted, is_other);
+        common_speculative_impl_draft_dflash2::accept(seq_id, n_accepted, is_other);
+    }
+
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        return mtp->get_state(seq_id, data);
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        mtp->set_state(seq_id, data);
+    }
+
+    void reset_state(llama_seq_id seq_id) override {
+        mtp->reset_state(seq_id);
+        common_speculative_impl_draft_dflash2::reset_state(seq_id);
+    }
+
+    // ctx_dft uses temporary block K/V trimmed by caller; ctx_mtp manages its own deferred KV via mtp->flush()
+    bool manages_draft_kv() const override {
+        return false;
+    }
+
+    void flush(llama_seq_id seq_id) override {
+        mtp->flush(seq_id);
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        auto * ctx_dft = params.ctx_dft;
+
+        // Stage 1: draft T1 + capture MTP head_mix state
+        common_speculative_draft_params_vec dparams_mtp(n_seq);
+        std::vector<llama_tokens> res_mtp(n_seq);
+        std::vector<std::vector<std::vector<llama_token_data>>> res_q_mtp(n_seq);
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            dparams_mtp[seq_id] = dp;
+            dparams_mtp[seq_id].n_max    = 1;
+            dparams_mtp[seq_id].result   = &res_mtp[seq_id];
+            dparams_mtp[seq_id].result_q = (params.probabilistic && dp.result_q) ? &res_q_mtp[seq_id] : nullptr;
+        }
+
+        mtp->draft(dparams_mtp);
+
+        // Stage 2: run DFlash2 block [A, T1, MASK...] with T1 conditioned on mtp head_mix state
+        batch.clear();
+        block_state.clear();
+
+        std::vector<int32_t> i_block_beg(n_seq, -1);
+        const int32_t n_ubatch_dft = (int32_t) llama_n_ubatch(ctx_dft);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || res_mtp[seq_id].empty()) {
+                continue;
+            }
+            const int32_t t1_row    = t1_hidden_dev ? mtp->get_t1_hidden_row(seq_id) : -1;
+            const float * t1_hidden = t1_hidden_dev ? nullptr : mtp->get_t1_hidden(seq_id);
+            if (t1_hidden_dev ? t1_row < 0 : t1_hidden == nullptr) {
+                continue;
+            }
+            if (batch.size() + block_size > n_ubatch_dft || (uint64_t) dp.pos0 + block_size > llama_n_ctx_seq(ctx_dft)) {
+                continue;
+            }
+
+            const llama_token t1 = res_mtp[seq_id][0];
+            i_block_beg[seq_id] = batch.size();
+
+            const int32_t n = (int32_t) dp.pos0;
+            for (int32_t i = 0; i < block_size; ++i) {
+                llama_token tok = dp.id_last;
+                if (i == 1) {
+                    tok = t1;
+                } else if (i >= 2) {
+                    tok = mask_consecutive ? (mask_token_id + i - 1) : mask_token_id;
+                }
+
+                const int32_t idx = batch.add(tok, n + i, seq_id, false);
+                if (t1_hidden_dev) {
+                    batch.set_embd_state_row(idx, t1_row);
+                } else {
+                    GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
+                    float * row = block_state.data() + block_state.size();
+                    if (i == 1) {
+                        block_state.insert(block_state.end(), t1_hidden, t1_hidden + n_embd_dec);
+                    } else {
+                        block_state.resize(block_state.size() + n_embd_dec, 0.0f);
+                    }
+                    batch.set_embd_state(idx, { row, 1, (size_t) n_embd_dec });
+                }
+            }
+        }
+
+        if (batch.size() == 0) {
+            return;
+        }
+
+        const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (ret != 0) {
+            LOG_WRN("%s: llama_process(ctx_dft) returned %d\n", __func__, ret);
+            return;
+        }
+
+        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+        GGML_ASSERT(lattice && "DMTP DFlash2 selector produced no lattice");
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const int32_t beg = i_block_beg[seq_id];
+            if (beg < 0) {
+                continue;
+            }
+            auto & dp = dparams[seq_id];
+            auto & result = *dp.result;
+            const bool sample = params.probabilistic && dp.result_q;
+
+            result.push_back(res_mtp[seq_id][0]);
+            if (sample && !res_q_mtp[seq_id].empty()) {
+                dp.result_q->push_back(std::move(res_q_mtp[seq_id][0]));
+            }
+
+            const int32_t n_tail_max = std::min<int32_t>((int32_t) tail_slots, std::max<int32_t>(0, this->params.n_max - 1));
+            walk_lattice(seq_id, lattice, beg, 1, 1 + n_tail_max, 0, dp);
+
+            if (result.size() < (size_t) params.n_min) {
+                result.clear();
+                if (sample) {
+                    dp.result_q->clear();
+                }
+            }
+        }
     }
 };
 
@@ -3261,6 +4143,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     if (params_spec.n_ubatch > 0) {
         result.n_ubatch = params_spec.n_ubatch;
+    } else if (result.split_mode == LLAMA_SPLIT_MODE_TENSOR &&
+            std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end()) {
+        constexpr uint32_t dflash2_block_size = 8;
+        result.n_ubatch = std::max<uint32_t>(64, params.n_parallel*dflash2_block_size);
     }
 
     // the MoE cache is only used by the target context
@@ -3279,6 +4165,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
     if (has_block_draft) {
+        if (result.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            // block drafts (DFlash/DSpark) do not support Meta tensor splitting; keep on one GPU
+            result.split_mode = LLAMA_SPLIT_MODE_NONE;
+        }
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);
         result.n_outputs_max = params.n_parallel * per_seq;
@@ -3297,6 +4187,7 @@ struct common_speculative_init_result::impl {
     // note: the order in which model, context, etc. are declared matters because their destructors will be called bottom-to-top
     llama_model_ptr   model;
     llama_context_ptr context;
+    llama_context_ptr context_mtp;
 };
 
 common_speculative_init_result::common_speculative_init_result(
@@ -3344,6 +4235,24 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->context.reset(ctx_dft);
+
+        if (llama_model_dflash_has_mtp_prefix(model_dft)) {
+            if (llama_model_n_layer_nextn(model_tgt) == 0) {
+                LOG_ERR("%s: DMTP draft model requires target model with NextN/MTP layers\n", __func__);
+                return;
+            }
+            LOG_INF("%s: creating DMTP Stage-1 MTP context against the target model '%s'\n", __func__, params.model.path.c_str());
+            llama_context_params cparams_mtp = cparams;
+            cparams_mtp.ctx_type              = LLAMA_CONTEXT_TYPE_MTP;
+            cparams_mtp.n_outputs_max         = params.n_parallel;
+            cparams_mtp.n_outputs_max_per_seq = 1;
+            llama_context * ctx_mtp = llama_init_from_model(model_tgt, cparams_mtp);
+            if (ctx_mtp == nullptr) {
+                LOG_ERR("%s: failed to create DMTP Stage-1 MTP context\n", __func__);
+                return;
+            }
+            pimpl->context_mtp.reset(ctx_mtp);
+        }
     } else if (spec_mtp) {
         model_path = params.model.path;
 
@@ -3367,6 +4276,10 @@ llama_model * common_speculative_init_result::model() {
 
 llama_context * common_speculative_init_result::context() {
     return pimpl->context.get();
+}
+
+llama_context * common_speculative_init_result::context_mtp() {
+    return pimpl->context_mtp.get();
 }
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt) {
@@ -3472,7 +4385,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                         impls.push_back(std::make_unique<common_speculative_impl_draft_dspark>(config.params, n_seq));
                         break;
                     case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
-                        impls.push_back(std::make_unique<common_speculative_impl_draft_dflash2>(config.params, n_seq));
+                        if (llama_model_dflash_has_mtp_prefix(llama_get_model(config.params.draft.ctx_dft))) {
+                            impls.push_back(std::make_unique<common_speculative_impl_draft_dmtp>(config.params, n_seq));
+                        } else {
+                            impls.push_back(std::make_unique<common_speculative_impl_draft_dflash2>(config.params, n_seq));
+                        }
                         break;
                     case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
                         impls.push_back(std::make_unique<common_speculative_impl_draft_lilicorr>(config.params, n_seq));
@@ -3630,6 +4547,24 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     return result;
 }
 
+static common_speculative_impl_draft_dmtp * common_speculative_single_dmtp(common_speculative * spec) {
+    return spec && spec->impls.size() == 1
+        ? dynamic_cast<common_speculative_impl_draft_dmtp *>(spec->impls.front().get())
+        : nullptr;
+}
+
+std::optional<bool> common_speculative_queue_device_state(common_speculative * spec, const common_batch & batch) {
+    auto * dmtp = common_speculative_single_dmtp(spec);
+    return dmtp ? dmtp->queue_device_state(batch) : std::nullopt;
+}
+
+bool common_speculative_finish_device_state(common_speculative * spec, const common_batch & batch) {
+    auto * dmtp = common_speculative_single_dmtp(spec);
+    GGML_ASSERT(dmtp);
+    // The MTP update can read the pending verifier row back to the host.
+    return dmtp->mtp->process(batch);
+}
+
 void common_speculative_draft(common_speculative * spec) {
     if (spec == nullptr) {
         return;
@@ -3778,6 +4713,40 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 
     for (auto & impl : spec->impls) {
         impl->set_state(seq_id, data);
+    }
+}
+
+void common_speculative_reset_state(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->reset_state(seq_id);
+    }
+}
+
+bool common_speculative_manages_draft_kv(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->manages_draft_kv()) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    for (auto & impl : spec->impls) {
+        impl->flush(seq_id);
     }
 }
 

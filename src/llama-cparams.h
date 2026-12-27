@@ -8,6 +8,18 @@
 
 #define LLAMA_MAX_SEQ 256
 
+enum llama_layer_input : uint8_t {
+    LLAMA_LAYER_INPUT_NONE,
+    LLAMA_LAYER_INPUT_DEFAULT,
+    LLAMA_LAYER_INPUT_ATTN_MIX,
+};
+
+enum class llama_qsa_rows_mode : uint8_t {
+    disabled,
+    all,
+    prefill,
+};
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -22,6 +34,7 @@ struct llama_cparams {
     int32_t  n_threads_batch; // number of threads to use for batch processing
 
     int32_t  nextn_layer_offset = 0;
+    int32_t  dflash_max_tail    = 0;
 
     float rope_freq_base;
     float rope_freq_scale;
@@ -54,9 +67,15 @@ struct llama_cparams {
     bool auto_fop;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
+    llama_qsa_rows_mode qsa_rows;
     bool no_perf;
     bool op_offload;
     bool kv_unified;
+    bool meta_mtp_cache;     // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts
+    bool batch_candidates;   // batch multi-row vocabulary-sharded backend sampling candidates
+    bool dflash_local_h_nextn;
+    bool dflash_meta_async_copy;
+    bool qwen4_indexer_indirect;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
@@ -67,10 +86,11 @@ struct llama_cparams {
 
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
-    std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+    std::vector<llama_layer_input> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
     bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
     bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    bool embeddings_mtp_head;       // output normalized MTP head input (before lm_head) in h_nextn
 
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;

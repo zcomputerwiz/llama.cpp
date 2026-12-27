@@ -392,6 +392,17 @@ public:
         return seq_pos[seq_id];
     }
 
+    const std::vector<uint64_t> & seq_bits_get(llama_seq_id seq_id) const {
+        assert(seq_id >= 0);
+        assert(seq_id < LLAMA_MAX_SEQ);
+
+        return seq_bits[seq_id];
+    }
+
+    const llama_pos * pos_data() const {
+        return pos.data();
+    }
+
     // the token of the cell of sequence seq_id at the largest position <= p
     // when several cells share that position, the one with the highest index wins
     // return LLAMA_TOKEN_NULL if the sequence has no cell at or before p

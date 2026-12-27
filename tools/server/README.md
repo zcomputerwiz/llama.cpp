@@ -23,6 +23,75 @@ For the full list of features, please refer to [server's changelog](https://gith
 
 ## Usage
 
+On Windows, standalone `llama-server` requests Above Normal process priority at startup. Use `--prio 0` to request Normal or `--prio -1` to request Below Normal.
+
+### Qwen4 long-context options
+
+- `--loop N` (`LLAMA_ARG_LOOP`, `1..8`) sets Qwen4 (`qwen4exp`) recurrent depth (`1` = plain model, `2` = recommended, `3` = deepest). Requires loop weights inside the model or `--loop-file FNAME` (`LLAMA_ARG_LOOP_FILE`, alias for `--shard`).
+- `--loop-cd W` (`LLAMA_ARG_LOOP_CD`) extrapolates the final hidden state away from the first pass on every token (`0 = off`, default loaded from model or loop file).
+- `--no-loop-pp` (`LLAMA_ARG_NO_LOOP_PP`) uses a single pass for fresh single-sequence prompt batches in an empty context.
+- `--loop-prefill-tail N` runs one loop pass on the prefix of a fresh single-slot text prompt and the full depth on its last `N` tokens and during generation. The prefix cache seeds the later loops, so this option can change the output. Cached, shared, multimodal, and embedding requests use full-depth prefill.
+- `--qwen4-loop-final-taps` taps DFlash/layer hidden inputs from the final loop pass instead of pass 0 (`LLAMA_QWEN4_LOOP_FINAL_TAPS`, default off). Enable only with a draft model trained on final-loop taps.
+- `--qwen4-kv-bucket N` accepts 256, 512, 1024, or 2048 for tensor-split Qwen4. The default is 1024 for single-sequence caches of at least 128 Ki tokens and 512 otherwise. Larger buckets can reduce CUDA graph captures while processing more masked KV rows.
+- `--qwen4-qsa-rows MODE` selects `off`, `prefill`, or `all` (`LLAMA_QWEN4_QSA_ROWS`, default `off`) for QSA K/V row-list selection (`prefill` reduces prefill compute VRAM at the cost of a small FP order difference).
+- `--qwen4-reclaim-prefill` (`LLAMA_ARG_QWEN4_RECLAIM_PREFILL`) and `--qwen4-reclaim-mtp` (`LLAMA_ARG_QWEN4_RECLAIM_MTP`) release Qwen4 prefill and DMTP stage-1 / DFlash2 compute buffers after prompt processing in single-slot server mode (`-np 1`) to lower peak VRAM.
+- `--meta-mtp-cache-mib N` sets the target device scheduler MiB budget for Meta MTP graph cache growth (`LLAMA_META_MTP_CACHE_MIB`, `0` keeps the 12-slot cap).
+- Eligible Ampere GA10x workloads use tiled sparse attention masks and selected-row Q8_0 V conversion by default. Use `--no-cuda-fa-long-mask-tiles` or `--no-cuda-fa-q8-selected-rows` (or set `GGML_CUDA_FA_LONG_MASK_TILES=0` / `GGML_CUDA_FA_Q8_SELECTED_ROWS=0`) to disable the respective path for comparisons.
+
+### Tensor-split DFlash2 defaults
+
+Using `-sm tensor --spec-type draft-dflash2` selects the dual-GPU defaults. Use `--no-tensor-dflash-defaults` to skip the additions in this table. This preserves explicit settings and existing backend defaults. The positive form `--tensor-dflash-defaults` forces the profile. Select loop depth, prefill tail, context size, cache types, and draft depth separately.
+
+| Automatic setting | Disable |
+| --- | --- |
+| Backend sampling and MTP graph cache | `--no-backend-sampling`, `--no-meta-mtp-cache` |
+| Indirect pooled keys and asynchronous selector copies | `--no-qwen4-indexer-indirect`, `--no-dflash-meta-async-copy` |
+| Bounded hidden-state copies and early device updates | `--no-dflash-state-prefix`, `--no-dmtp-device-state-early` |
+| Grouped MoE down and gate/up kernels from four tokens | `--cuda-moe-grouped-min 0`, `--cuda-moe-grouped-glu-min 0` |
+| Peer access and 4x CUDA launch queues | `--no-cuda-p2p`, `--no-cuda-launch-queues` |
+
+CUDA runtime and graph environment switches apply to the process at startup. Restart the server to change them. Existing environment settings take precedence over automatic values. Explicit command-line switches override those settings. Peer access for model buffers and direct AllReduce transfers are separate options.
+
+For Qwen4-35B-A3B on two Windows RTX 3090s, eligible eight-row verifier graphs fork Q8_0 shared expert projections onto a second stream by default (`GGML_CUDA_META_SHARED_BRANCH=1`). The log reports the number of captured branches on each GPU. Other shapes retain the original schedule. Use `--no-cuda-meta-shared-branch` (or set `GGML_CUDA_META_SHARED_BRANCH=0`) for the serial schedule.
+
+Experimental adaptive Qwen4 expert residency controls (`--cuda-qwen4-expert-cache 160|192`, `--cuda-expert-layout`, `--cuda-expert-predictor`, `--cuda-expert-trace`, `--cuda-expert-stats`, and policy flags) are documented in [tools/qwen4-experts/README.md](../../tools/qwen4-experts/README.md).
+
+Other optimizations already enabled on eligible paths have individual controls:
+
+- Attention, MMQ, and packing: `--no-cuda-fa-long-mask-tiles`, `--no-cuda-fa-q8-selected-rows`, `--no-cuda-fa-stream-k-shared`, `--no-cuda-hc-norm-pack`, `--no-qwen4-hc-mmq`, `--no-qwen4-hc-fuse`, `--no-cuda-mmq-few-single-stage`.
+- CUDA scheduling, allocator, and transfers: `--no-cuda-blocking-sync`, `--no-cuda-meta-graph`, `--no-cuda-meta-prepare-warmup`, `--no-cuda-meta-early-ready`, `--no-cuda-meta-parallel-capture`, `--no-cuda-meta-shared-branch`, `--no-cuda-ar-p2p`, `--no-cuda-ar-pingpong`, `--no-cuda-ar-bf16`, `--no-sched-pinned-growth`, `--meta-sync-host-input`, `--no-meta-share-split-state`.
+- Speculation and indexing: `--no-batch-candidates`, `--no-mtp-batch-accept-readback`, `--no-dflash-state-prefix`, `--no-dmtp-device-state-early`, `--no-qwen4-pool-input-delta`.
+
+### Qwen4 Ubuntu quick start
+
+Use the `cuda-allreduce-p2p-loop` branch and build with CUDA enabled:
+
+```sh
+git clone -b cuda-allreduce-p2p-loop https://github.com/zcomputerwiz/llama.cpp.git
+cd llama.cpp
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86
+cmake --build build --config Release -j
+```
+
+Dual-GPU `--loop 3` Thinking preset (with the loop-3 fine-tuned DFlash2 draft and reasoning-loop guardrails):
+
+```sh
+./build/bin/llama-server \
+  -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --loop-file looped-qwen4-loop.gguf --loop 3 --qwen4-loop-final-taps \
+  -md Qwen4-35B-A3B-DFlash-b8-loop3-v2-Q8_0.gguf \
+  --spec-type draft-dflash2 --spec-draft-n-max 7 \
+  --spec-draft-sampling probabilistic --spec-draft-p-min 0 \
+  -sm tensor -ngl 999 -ngld 999 -fa 1 \
+  -c 256000 -np 1 -b 2048 -ub 2048 -t 4 -tb 4 \
+  -ctk q4_0 -ctv q8_0 \
+  --reasoning on --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 \
+  --reasoning-loop-break --reasoning-loop-temp 1.4 --reasoning-loop-pivot
+```
+
+- For maximum speed (`--loop 1`), drop `--loop-file`, `--loop 3`, and `--qwen4-loop-final-taps`, pass `--loop 1`, and use the standard `Qwen4-35B-A3B-DFlash-b8-Q8_0.gguf` draft model.
+- For deterministic non-thinking runs (`--reasoning off --temp 0`), omit `--spec-draft-sampling probabilistic` and `--reasoning-loop-*`.
+
 <!-- HELP_START -->
 
 <!-- IMPORTANT: The list below is auto-generated by llama-gen-docs; do NOT modify it manually -->
@@ -250,6 +319,9 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--reasoning-effort LEVEL` | reasoning effort level given to the chat template: 'default' to keep the template default,<br/>or a level such as 'minimal', 'low', 'medium', 'high', 'xhigh' or 'max' (default: default)<br/>(env: LLAMA_ARG_REASONING_EFFORT) |
 | `--reasoning-budget N` | token budget for thinking: -1 for unrestricted, 0 for immediate end, N>0 for token budget (default: -1)<br/>(env: LLAMA_ARG_THINK_BUDGET) |
 | `--reasoning-budget-message MESSAGE` | message injected before the end-of-thinking tag when reasoning budget is exhausted (default: none)<br/>(env: LLAMA_ARG_THINK_BUDGET_MESSAGE) |
+| `--reasoning-loop-break, --no-reasoning-loop-break` | automatically detect repetitive reasoning loops or sustained backtrack thrashing inside thinking blocks and force exit (default: disabled)<br/>(env: LLAMA_ARG_REASONING_LOOP_BREAK) |
+| `--reasoning-loop-pivot, --no-reasoning-loop-pivot` | inject a one-shot mid-think strategy pivot inside thinking blocks when spinning persists (default: disabled)<br/>(env: LLAMA_ARG_REASONING_LOOP_PIVOT) |
+| `--reasoning-loop-temp N` | temporarily boost sampling temperature inside thinking blocks when early loop signals appear until thinking closes (default: 0, disabled)<br/>(env: LLAMA_ARG_REASONING_LOOP_TEMP) |
 | `--reasoning-preserve, --no-reasoning-preserve` | preserve reasoning trace in the full history, not just the last assistant message (default: enabled)<br/>compatible with certain templates having 'supports_preserve_reasoning' capability<br/>example: https://docs.z.ai/guides/capabilities/thinking-mode#preserved-thinking<br/>(env: LLAMA_ARG_REASONING_PRESERVE) |
 | `--chat-template JINJA_TEMPLATE` | set custom jinja chat template (default: template taken from model's metadata)<br/>if suffix/prefix are specified, template will be disabled<br/>only commonly used templates are accepted (unless --jinja is set before this flag):<br/>list of built-in templates:<br/>bailing, bailing-think, bailing2, chatglm3, chatglm4, chatml, command-r, deepseek, deepseek-ocr, deepseek2, deepseek3, exaone-moe, exaone3, exaone4, falcon3, gemma, gigachat, glmedge, gpt-oss, granite, granite-4.0, granite-4.1, grok-2, hunyuan-dense, hunyuan-moe, hunyuan-vl, kimi-k2, llama2, llama2-sys, llama2-sys-bos, llama2-sys-strip, llama3, llama4, megrez, minicpm, mistral-v1, mistral-v3, mistral-v3-tekken, mistral-v7, mistral-v7-tekken, monarch, openchat, orion, pangu-embedded, phi3, phi4, rwkv-world, seed_oss, smolvlm, solar-open, vicuna, vicuna-orca, yandex, zephyr<br/>(env: LLAMA_ARG_CHAT_TEMPLATE) |
 | `--chat-template-file JINJA_TEMPLATE_FILE` | set custom jinja chat template file (default: template taken from model's metadata)<br/>if suffix/prefix are specified, template will be disabled<br/>only commonly used templates are accepted (unless --jinja is set before this flag):<br/>list of built-in templates:<br/>bailing, bailing-think, bailing2, chatglm3, chatglm4, chatml, command-r, deepseek, deepseek-ocr, deepseek2, deepseek3, exaone-moe, exaone3, exaone4, falcon3, gemma, gigachat, glmedge, gpt-oss, granite, granite-4.0, granite-4.1, grok-2, hunyuan-dense, hunyuan-moe, hunyuan-vl, kimi-k2, llama2, llama2-sys, llama2-sys-bos, llama2-sys-strip, llama3, llama4, megrez, minicpm, mistral-v1, mistral-v3, mistral-v3-tekken, mistral-v7, mistral-v7-tekken, monarch, openchat, orion, pangu-embedded, phi3, phi4, rwkv-world, seed_oss, smolvlm, solar-open, vicuna, vicuna-orca, yandex, zephyr<br/>(env: LLAMA_ARG_CHAT_TEMPLATE_FILE) |

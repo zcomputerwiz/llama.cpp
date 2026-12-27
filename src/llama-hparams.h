@@ -318,6 +318,12 @@ struct llama_hparams {
     uint32_t dflash_selector_top_k   = 0;
     bool     dflash_softcap_post     = false; // DFlash2 softcaps the selector scores instead of the logits
     bool     dspark_f_rnn            = false; // rnn markov head reads f_rnn from embd_state
+    float    dflash_clip_attn_output = 0.0f;
+    float    dflash_clip_mlp_output  = 0.0f;
+    bool     dflash_mask_consecutive = false;
+    uint32_t dflash_mtp_prefix_rank  = 0;
+    float    dflash_mtp_prefix_eps   = 0.0f;
+    uint32_t dflash_tail_slots       = 0;
     uint32_t lilicorr_hidden_size    = 0;
     uint32_t lilicorr_candidate_topk = 0;
     uint32_t lilicorr_num_heads      = 0;
@@ -551,10 +557,10 @@ struct llama_hparams {
 
     // dimension of the rolling state embeddings
     // corresponds to Mamba's conv_states size or RWKV's token_shift states size
-    uint32_t n_embd_r() const;
+    uint32_t n_embd_r(uint32_t il = 0) const;
 
     // dimension of the recurrent state embeddings
-    uint32_t n_embd_s() const;
+    uint32_t n_embd_s(uint32_t il = 0) const;
 
     uint32_t n_pos_per_embd() const;
 

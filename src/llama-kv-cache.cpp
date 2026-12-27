@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -624,6 +625,30 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     }
 
     return true;
+}
+
+void llama_kv_cache::copy_layer_state(int32_t src_il, int32_t dst_il) {
+    const auto it_src = map_layer_ids.find(src_il);
+    const auto it_dst = map_layer_ids.find(dst_il);
+    if (it_src == map_layer_ids.end() || it_dst == map_layer_ids.end()) {
+        return;
+    }
+    const auto & src_layer = layers[it_src->second];
+    const auto & dst_layer = layers[it_dst->second];
+    for (size_t s = 0; s < src_layer.k_stream.size(); ++s) {
+        const int64_t n_kv = std::min<int64_t>((int64_t) v_cells[s].used_max_p1(), (int64_t) get_size());
+        if (n_kv <= 0) {
+            continue;
+        }
+        ggml_backend_tensor_copy_rows(src_layer.k_stream[s], dst_layer.k_stream[s], n_kv);
+        if (src_layer.v_stream[s] && dst_layer.v_stream[s]) {
+            if (!v_trans) {
+                ggml_backend_tensor_copy_rows(src_layer.v_stream[s], dst_layer.v_stream[s], n_kv);
+            } else {
+                ggml_backend_tensor_copy(src_layer.v_stream[s], dst_layer.v_stream[s]);
+            }
+        }
+    }
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
@@ -1448,17 +1473,61 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+void llama_kv_cache::set_qwen4_kv_options(uint32_t bucket_size, int8_t lookahead) {
+    qwen4_kv_bucket    = bucket_size;
+    qwen4_kv_lookahead = lookahead;
+}
+
+uint32_t llama_kv_cache::get_kv_bucket_size() const {
+    if (other) {
+        return other->get_kv_bucket_size();
+    }
+    if (model.arch != LLM_ARCH_QWEN4EXP || model.split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        return 256;
+    }
+    if (qwen4_kv_bucket == 256 || qwen4_kv_bucket == 512 || qwen4_kv_bucket == 1024 || qwen4_kv_bucket == 2048) {
+        return qwen4_kv_bucket;
+    }
+    static const uint32_t env_bucket = []() -> uint32_t {
+        const char * value = std::getenv("LLAMA_QWEN4_KV_BUCKET");
+        if (value) {
+            if (std::strcmp(value, "256") == 0)  { return 256; }
+            if (std::strcmp(value, "512") == 0)  { return 512; }
+            if (std::strcmp(value, "1024") == 0) { return 1024; }
+            if (std::strcmp(value, "2048") == 0) { return 2048; }
+        }
+        return 0;
+    }();
+    if (env_bucket != 0) {
+        return env_bucket;
+    }
+    return n_seq_max == 1 && get_size() >= 128 * 1024 ? 1024 : 512;
+}
+
+uint32_t llama_kv_cache::pad_kv_extent(uint32_t used, uint32_t capacity) const {
+    static const bool lookahead_env = [] {
+        const char * value = std::getenv("LLAMA_QWEN4_KV_LOOKAHEAD");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    const bool lookahead = qwen4_kv_lookahead >= 0 ? (qwen4_kv_lookahead != 0) : lookahead_env;
+    const uint32_t bucket = get_kv_bucket_size();
+    used = std::min(used, capacity);
+    if (bucket == 512 && lookahead && used >= bucket) {
+        // Select the next extent early. The attention mask still excludes inactive cells.
+        used += std::min<uint32_t>(16, capacity - used);
+    }
+    return std::min(capacity, std::max(bucket, GGML_PAD(used, bucket)));
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
-
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
 
-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
+        result = std::max(pad_kv_extent(cells.used_max_p1(), cells.size()), result);
     }
 
     return result;
@@ -1536,7 +1605,6 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
 
     uint32_t n_max = 0;
 
@@ -1554,7 +1622,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
-    return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+    return pad_kv_extent(n_max, get_size());
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -1883,9 +1951,31 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
         seq_first[seq_id]   = std::min(seq_first[seq_id],   i);
     }
 
+    // Stage prototype rows in cached host memory to avoid reading back from pinned buffers.
+    static thread_local std::vector<T> row_stage;
+
     for (uint32_t s = 0; s < n_stream; ++s) {
+        int32_t seq_slot[LLAMA_MAX_SEQ];
+        std::fill(seq_slot, seq_slot + LLAMA_MAX_SEQ, -1);
+        uint32_t n_seq_slots = 0;
+
+        if (!alibi) {
+            uint32_t max_unique = 0;
+            bool seen[LLAMA_MAX_SEQ] = {};
+            for (uint32_t ii = 0; ii < n_tps; ++ii) {
+                const llama_seq_id sid = ubatch->seq_id[s*n_tps + ii][0];
+                if (!seen[sid]) {
+                    seen[sid] = true;
+                    ++max_unique;
+                }
+            }
+            const size_t needed = (size_t) max_unique * (size_t) n_kv;
+            if (row_stage.size() < needed) {
+                row_stage.resize(needed);
+            }
+        }
+
         // bookkeeping of the KQ mask cells that could change for other tokens of the same sequence
-        std::unordered_map<llama_seq_id, uint32_t>              seq_srct;
         std::unordered_map<llama_seq_id, std::vector<uint32_t>> seq_idxs;
 
         const int32_t * rows = rows_all ? rows_all + s*n_kv : nullptr;
@@ -1918,21 +2008,85 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
             bool prev = false;
 
             auto & idxs = seq_idxs[seq_id];
+            T * stage_base = row_stage.data();
+            T * row_out = data + idst;
 
             if (!alibi) {
-                if (seq_srct.find(seq_id) != seq_srct.end()) {
-                    const uint32_t srct = seq_srct[seq_id];
-
-                    const uint64_t idst_prev = n_kv*srct;
-
-                    std::copy(data + idst_prev, data + idst_prev + n_kv, data + idst);
-
+                if (seq_slot[seq_id] >= 0) {
+                    const T * cached_row = stage_base + (size_t) seq_slot[seq_id] * (size_t) n_kv;
+                    std::memcpy(row_out, cached_row, (size_t) n_kv * sizeof(T));
+                    if (!causal && !swa) {
+                        continue;
+                    }
                     prev = true;
                 } else {
                     idxs.clear();
                     idxs.reserve(ubatch->n_tokens + n_swa + 32);
 
-                    seq_srct[seq_id] = i;
+                    const uint32_t slot = n_seq_slots++;
+                    seq_slot[seq_id] = (int32_t) slot;
+                    row_out = stage_base + (size_t) slot * (size_t) n_kv;
+
+                    if (rows == nullptr && !swa && (!causal || !is_2d)) {
+                        const auto & sbits = cells.seq_bits_get(seq_id);
+                        if (sbits.empty()) {
+                            std::fill_n(row_out, n_kv, mask_drop);
+                        } else {
+                            const llama_pos * p_arr = cells.pos_data();
+                            const llama_pos idx_thresh = seq_pos_min[seq_id] - 32;
+                            const size_t n_words = sbits.size();
+                            uint32_t c0 = 0;
+                            for (; c0 + 64 <= (uint32_t) n_kv; c0 += 64) {
+                                const size_t w = c0 / 64;
+                                const uint64_t word = w < n_words ? sbits[w] : 0ull;
+                                if (word == 0ull) {
+                                    std::fill_n(row_out + c0, 64, mask_drop);
+                                    continue;
+                                }
+                                if (word == ~0ull) {
+                                    if (!causal) {
+                                        std::memset(row_out + c0, 0, 64 * sizeof(T));
+                                        continue;
+                                    }
+                                    llama_pos max_p = p_arr[c0];
+                                    for (uint32_t b = 1; b < 64; ++b) {
+                                        max_p = p_arr[c0 + b] > max_p ? p_arr[c0 + b] : max_p;
+                                    }
+                                    if (max_p < idx_thresh) {
+                                        std::memset(row_out + c0, 0, 64 * sizeof(T));
+                                        continue;
+                                    }
+                                }
+                                for (uint32_t b = 0; b < 64; ++b) {
+                                    const uint32_t c = c0 + b;
+                                    if (!(word & (1ull << b))) {
+                                        row_out[c] = mask_drop;
+                                        continue;
+                                    }
+                                    const llama_pos pc = p_arr[c];
+                                    if (causal && pc >= idx_thresh) {
+                                        idxs.push_back(c);
+                                    }
+                                    row_out[c] = (!causal || pc <= p1) ? mask_keep : mask_drop;
+                                }
+                            }
+                            for (uint32_t c = c0; c < (uint32_t) n_kv; ++c) {
+                                const size_t w = c / 64;
+                                const bool has = w < n_words && ((sbits[w] & (1ull << (c % 64))) != 0);
+                                if (!has) {
+                                    row_out[c] = mask_drop;
+                                    continue;
+                                }
+                                const llama_pos pc = p_arr[c];
+                                if (causal && pc >= idx_thresh) {
+                                    idxs.push_back(c);
+                                }
+                                row_out[c] = (!causal || pc <= p1) ? mask_keep : mask_drop;
+                            }
+                        }
+                        std::memcpy(data + idst, row_out, (size_t) n_kv * sizeof(T));
+                        continue;
+                    }
                 }
             }
 
@@ -2002,14 +2156,18 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 }
 
                 if (alibi) {
-                    data[idst + c] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
+                    row_out[c] = llama_cast<T>(static_cast<float>(-std::abs(p0 - p1)));
                 } else {
-                    data[idst + c] = mask_keep;
+                    row_out[c] = mask_keep;
                 }
 
                 continue;
 skip:
-                data[idst + c] = mask_drop;
+                row_out[c] = mask_drop;
+            }
+
+            if (!alibi && !prev) {
+                std::memcpy(data + idst, row_out, (size_t) n_kv * sizeof(T));
             }
         }
     }

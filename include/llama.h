@@ -431,6 +431,13 @@ extern "C" {
         bool kv_unified;  // use a unified buffer across the input sequences when computing the attention
                           // try to disable when n_seq_max > 1 for improved performance when the sequences do not share a large prefix
                           // ref: https://github.com/ggml-org/llama.cpp/pull/14363
+        bool meta_mtp_cache;   // cache allocated Meta graphs for single-sequence Qwen4 MTP contexts [EXPERIMENTAL]
+        bool batch_candidates; // batch multi-row vocabulary-sharded backend sampling candidates [EXPERIMENTAL]
+        bool dflash_local_h_nextn; // use the local GPU hidden-state input for DFlash [EXPERIMENTAL]
+        bool dflash_meta_async_copy; // order small DFlash Meta-to-CUDA copies with events [EXPERIMENTAL]
+        bool qwen4_indexer_indirect; // read pooled indexer keys through cell indices [EXPERIMENTAL]
+        uint32_t qwen4_kv_bucket;    // Qwen4 tensor-split KV bucket size (0 = default/512, 256, 512, 1024 or 2048) [EXPERIMENTAL]
+        int8_t   qwen4_kv_lookahead; // Qwen4 KV bucket lookahead (-1 = env/default, 0 = off, 1 = on) [EXPERIMENTAL]
 
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
@@ -718,6 +725,11 @@ extern "C" {
     // DFlash2 selector: number of candidate tokens the draft keeps per block position from its logits
     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
     LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
+
+    // DMTP draft model queries: true when the DFlash draft conditions slot 1 on a target MTP head state
+    LLAMA_API bool     llama_model_dflash_has_mtp_prefix(const struct llama_model * model);
+    LLAMA_API bool     llama_model_dflash_mask_consecutive(const struct llama_model * model);
+    LLAMA_API uint32_t llama_model_dflash_tail_slots(const struct llama_model * model);
 
     // returns pointer to the target-model layer indices
     LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);
@@ -1157,6 +1169,9 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // Release Qwen4 prefill compute buffers after all output consumers have finished.
+    LLAMA_API bool llama_reclaim_prefill_compute(struct llama_context * ctx);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.
@@ -1207,6 +1222,12 @@ extern "C" {
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
 
+    // Cap the number of DFlash2 tail slots scored per draft block (0 = full model default).
+    LLAMA_API void llama_set_dflash_max_tail(struct llama_context * ctx, int32_t max_tail);
+
+    // Output the normalized MTP head input (before lm_head) in h_nextn instead of the post-layer HC residual
+    LLAMA_API void llama_set_embeddings_mtp_head(struct llama_context * ctx, bool value);
+
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);
 
@@ -1215,6 +1236,9 @@ extern "C" {
 
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+
+    // Enable the input feature at lid for the given DFlash variant. The regular setter restores the default layer input.
+    LLAMA_API void llama_set_embeddings_layer_inp_for_draft(struct llama_context * ctx, uint32_t lid, enum llama_dflash_variant variant);
 
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);

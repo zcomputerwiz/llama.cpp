@@ -774,7 +774,7 @@ static void migrate_legacy_config(const std::filesystem::path & from, const std:
 // apply config files (if present), a later file overrides an earlier one:
 // 1. system-wide: /etc/llama/config.ini (%PROGRAMDATA%\llama\config.ini on windows), after the old llama.cpp folder
 // 2. user-level: ${XDG_CONFIG_HOME:-~/.config}/llama/config.ini (%APPDATA%\llama\config.ini on windows)
-static void common_params_apply_system_config(common_params & params, llama_example ex) {
+static void common_params_apply_system_config(common_params & params, llama_example ex, std::set<std::string> & configured) {
     std::vector<std::filesystem::path> paths;
 
 #if defined(_WIN32)
@@ -814,16 +814,24 @@ static void common_params_apply_system_config(common_params & params, llama_exam
         return;
     }
 
+    const auto apply = [&](const common_preset & preset) {
+        preset.apply_to_params(params);
+        for (const auto & entry : preset.options) {
+            if (entry.first.env) {
+                configured.insert(entry.first.env);
+            }
+        }
+    };
     common_preset_context ctx(ex);
     ctx.ignore_unknown_keys = true; // the same config file is shared by all programs
     for (const auto & path : found) {
         LOG_INF("using config file: %s\n", path.string().c_str());
         common_preset global;
         common_presets presets = ctx.load_from_ini(path, global);
-        global.apply_to_params(params);
+        apply(global);
         auto it = presets.find(COMMON_PRESET_DEFAULT_NAME);
         if (it != presets.end()) {
-            it->second.apply_to_params(params);
+            apply(it->second);
         }
     }
 }
@@ -835,7 +843,8 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     common_log_set_verbosity_thold(params.verbosity);
 
     // config file applies first, so env variables and CLI arguments override it
-    common_params_apply_system_config(params, ctx_arg.ex);
+    std::set<std::string> configured;
+    common_params_apply_system_config(params, ctx_arg.ex, configured);
 
     std::unordered_map<std::string, std::pair<common_arg *, bool>> arg_to_options;
     for (auto & opt : ctx_arg.options) {
@@ -847,30 +856,34 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
-    // handle environment variables
-    for (auto & opt : ctx_arg.options) {
-        std::string value;
-        if (opt.get_value_from_env(value)) {
-            try {
-                if (opt.handler_void && is_truthy(value)) {
-                    opt.handler_void(params);
+    auto parse_env = [&](bool startup) {
+        for (auto & opt : ctx_arg.options) {
+            if (opt.is_startup != startup) {
+                continue;
+            }
+            std::string value;
+            if (opt.get_value_from_env(value)) {
+                try {
+                    if (opt.handler_void && is_truthy(value)) {
+                        opt.handler_void(params);
+                    }
+                    if (opt.handler_int) {
+                        opt.handler_int(params, std::stoi(value));
+                    }
+                    if (opt.handler_bool) {
+                        opt.handler_bool(params, parse_bool_value(value));
+                    }
+                    if (opt.handler_string) {
+                        opt.handler_string(params, value);
+                        continue;
+                    }
+                } catch (std::exception & e) {
+                    throw std::invalid_argument(string_format(
+                        "error while handling environment variable \"%s\": %s\n\n", opt.env, e.what()));
                 }
-                if (opt.handler_int) {
-                    opt.handler_int(params, std::stoi(value));
-                }
-                if (opt.handler_bool) {
-                    opt.handler_bool(params, parse_bool_value(value));
-                }
-                if (opt.handler_string) {
-                    opt.handler_string(params, value);
-                    continue;
-                }
-            } catch (std::exception & e) {
-                throw std::invalid_argument(string_format(
-                    "error while handling environment variable \"%s\": %s\n\n", opt.env, e.what()));
             }
         }
-    }
+    };
 
     // handle command line arguments
     auto check_arg = [&](int i) {
@@ -879,7 +892,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     };
 
-    auto parse_cli_args = [&]() {
+    auto parse_cli_args = [&](bool startup) {
         std::set<std::string> seen_args;
 
         for (int i = 1; i < argc; i++) {
@@ -891,6 +904,11 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
             if (arg_to_options.find(arg) == arg_to_options.end()) {
                 throw std::invalid_argument(string_format("error: invalid argument: %s", arg.c_str()));
+            }
+            const auto & option = *arg_to_options.at(arg).first;
+            if (option.is_startup != startup) {
+                i += option.handler_str_str ? 2 : (option.handler_string || option.handler_int ? 1 : 0);
+                continue;
             }
             if (!seen_args.insert(arg).second) {
                 const bool skip = (arg == "--spec-type");
@@ -943,8 +961,49 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     };
 
-    // parse all CLI args now, so that -hf is available below for remote preset resolution
-    parse_cli_args();
+    // Device options can initialize CUDA. Resolve startup settings before those handlers run.
+    parse_env(true);
+    parse_cli_args(true);
+    const auto & types = params.speculative.types;
+    const bool tensor_dflash = params.split_mode == LLAMA_SPLIT_MODE_TENSOR &&
+        std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != types.end();
+    if (params.tensor_dflash_defaults.value_or(tensor_dflash)) {
+        if (!configured.count("LLAMA_ARG_BACKEND_SAMPLING")) {
+            params.sampling.backend_sampling = true;
+        }
+        if (!configured.count("LLAMA_ARG_META_MTP_CACHE")) {
+            params.meta_mtp_cache = true;
+        }
+        if (!configured.count("LLAMA_ARG_DFLASH_META_ASYNC_COPY")) {
+            params.dflash_meta_async_copy = true;
+        }
+        if (!configured.count("LLAMA_ARG_QWEN4_INDEXER_INDIRECT")) {
+            params.qwen4_indexer_indirect = true;
+        }
+        if (params.cuda_moe_grouped_min < 0 && !std::getenv("GGML_CUDA_MOE_GROUPED_MIN")) {
+            params.cuda_moe_grouped_min = 4;
+        }
+        if (params.cuda_moe_grouped_glu_min < 0 && !std::getenv("GGML_CUDA_MOE_GROUPED_GLU_MIN")) {
+            params.cuda_moe_grouped_glu_min = 4;
+        }
+        const auto set_default = [&](const char * key, const char * value) {
+            if (!std::getenv(key)) {
+                params.startup_env.emplace(key, value);
+            }
+        };
+        set_default("LLAMA_DFLASH_STATE_PREFIX", "1");
+        set_default("LLAMA_DMTP_DEVICE_STATE_EARLY", "1");
+        set_default("GGML_CUDA_P2P", "1");
+        set_default("CUDA_SCALE_LAUNCH_QUEUES", "4x");
+    }
+    for (const auto & entry : params.startup_env) {
+        common_set_env(entry.first, entry.second);
+    }
+    if (params.split_mode != LLAMA_SPLIT_MODE_LAYER && !llama_supports_gpu_offload()) {
+        fprintf(stderr, "warning: llama.cpp was compiled without support for GPU offload. Setting the split mode has no effect.\n");
+    }
+    parse_env(false);
+    parse_cli_args(false);
 
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
@@ -2397,9 +2456,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"-bs", "--backend-sampling"},
-        "enable backend sampling (experimental) (default: disabled)",
-        [](common_params & params) {
-            params.sampling.backend_sampling = true;
+        {"--no-backend-sampling"},
+        "enable backend sampling (experimental, default on for tensor-split DFlash2)",
+        [](common_params & params, bool value) {
+            params.sampling.backend_sampling = value;
         }
     ).set_sampling().set_env("LLAMA_ARG_BACKEND_SAMPLING"));
     add_opt(common_arg(
@@ -2936,11 +2996,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             } else {
                 throw std::invalid_argument("invalid value");
             }
-            if (!llama_supports_gpu_offload()) {
-                fprintf(stderr, "warning: llama.cpp was compiled without support for GPU offload. Setting the split mode has no effect.\n");
-            }
         }
-    ).set_env("LLAMA_ARG_SPLIT_MODE"));
+    ).set_startup().set_env("LLAMA_ARG_SPLIT_MODE"));
     add_opt(common_arg(
         {"-ts", "--tensor-split"}, "N0,N1,N2,...",
         "fraction of the model to offload to each GPU, comma-separated list of proportions, e.g. 3,1",
@@ -3058,6 +3115,54 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--loop"}, "N",
+        "Qwen4 (qwen4exp) recurrent depth: passes through the core layers (1 = plain model, 2 = recommended, 3 = deepest).\n"
+        "needs the loop tensors: a model with the loop inside, or --loop-file",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 8) {
+                throw std::invalid_argument("--loop must be between 1 and 8");
+            }
+            string_parse_kv_override(string_format("qwen4exp.loop.count=int:%d", value).c_str(), params.kv_overrides);
+        }
+    ).set_env("LLAMA_ARG_LOOP"));
+    add_opt(common_arg(
+        {"--loop-file"}, "FNAME",
+        "Qwen4 loop tensors as a separate GGUF (looped-qwen4-loop.gguf), loaded next to the model; same as --shard FNAME",
+        [](common_params & params, const std::string & value) {
+            params.model.shards.push_back(value);
+        }
+    ).set_env("LLAMA_ARG_LOOP_FILE"));
+    add_opt(common_arg(
+        {"--loop-cd"}, "W",
+        "Qwen4 loop: extrapolate the final hidden state away from the first pass on every token (default from model or loop file, 0 = off)",
+        [](common_params & params, const std::string & value) {
+            string_parse_kv_override(string_format("qwen4exp.loop.cd_omega=float:%s", value.c_str()).c_str(), params.kv_overrides);
+        }
+    ).set_env("LLAMA_ARG_LOOP_CD"));
+    add_opt(common_arg(
+        {"--no-loop-pp"},
+        "Qwen4 loop: use a single pass for fresh single-sequence prompt batches in an empty context",
+        [](common_params & params) {
+            string_parse_kv_override("qwen4exp.loop.no_pp=bool:true", params.kv_overrides);
+        }
+    ).set_env("LLAMA_ARG_NO_LOOP_PP"));
+    add_opt(common_arg(
+        {"--loop-prefill-tail"}, "N",
+        "Qwen4 loop: run one pass on the prefix of a fresh single-slot text prompt and all passes on its last N tokens",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--loop-prefill-tail must be positive");
+            }
+            params.loop_prefill_tail = value;
+            string_parse_kv_override("qwen4exp.loop.no_pp=bool:true", params.kv_overrides);
+        }
+    ).set_env("LLAMA_ARG_LOOP_PREFILL_TAIL").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
+        {"--qwen4-loop-final-taps"}, {"--no-qwen4-loop-final-taps"},
+        "Qwen4 loop: tap DFlash/layer hidden inputs from the final loop pass instead of pass 0",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_QWEN4_LOOP_FINAL_TAPS"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--op-offload"},
         {"--no-op-offload"},
         string_format("whether to offload host tensor operations to device (default: %s)", params.no_op_offload ? "false" : "true"),
@@ -3065,6 +3170,408 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.no_op_offload = !value;
         }
     ));
+    add_opt(common_arg(
+        {"--tensor-dflash-defaults"}, {"--no-tensor-dflash-defaults"},
+        "apply the dual-GPU decode defaults (automatic with -sm tensor and --spec-type draft-dflash2)",
+        [](common_params & params, bool value) { params.tensor_dflash_defaults = value; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-p2p"}, {"--no-cuda-p2p"},
+        "enable CUDA peer access for model buffers",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_P2P"] = value ? "1" : ""; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-launch-queues"}, {"--no-cuda-launch-queues"},
+        "scale CUDA launch queues to 4x",
+        [](common_params & params, bool value) { params.startup_env["CUDA_SCALE_LAUNCH_QUEUES"] = value ? "4x" : ""; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-blocking-sync"}, {"--no-cuda-blocking-sync"},
+        "sleep during CUDA host waits on Windows",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_BLOCKING_SYNC"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-ar-p2p"}, {"--no-cuda-ar-p2p"},
+        "use direct peer transfers for CUDA reductions",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_AR_P2P"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-ar-pingpong"}, {"--no-cuda-ar-pingpong"},
+        "alternate CUDA reduction receive buffers",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_AR_GRAPH_PINGPONG"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-ar-peer-read-bytes"}, "N",
+        "max byte size for direct peer reads in captured CUDA reductions (0 = use copy engine)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--cuda-ar-peer-read-bytes must be non-negative");
+            }
+            params.startup_env["GGML_CUDA_AR_GRAPH_PEER_READ_BYTES"] = std::to_string(value);
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-ar-bf16"}, {"--no-cuda-ar-bf16"},
+        "allow BF16 CUDA reduction transfers",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_AR_BF16_THRESHOLD"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-meta-graph"}, {"--no-cuda-meta-graph"},
+        "capture unified CUDA tensor graphs",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_GRAPH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-meta-early-ready"}, {"--no-cuda-meta-early-ready"},
+        "signal CUDA graph readiness early",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_GRAPH_EARLY_READY"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-meta-shared-branch"}, {"--no-cuda-meta-shared-branch"},
+        "fork Q8_0 shared expert projections onto a second CUDA stream during unified graph capture (enabled by default on Windows GA10x)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_META_SHARED_BRANCH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--sched-pinned-growth"}, {"--no-sched-pinned-growth"},
+        "align 1-8 MiB Windows pinned host scheduler buffers to 256 KiB",
+        [](common_params & params, bool value) { params.startup_env["GGML_SCHED_PINNED_GROWTH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--meta-sync-host-input"}, {"--no-meta-sync-host-input"},
+        "use synchronous host input copies on Meta devices",
+        [](common_params & params, bool value) { params.startup_env["GGML_META_SYNC_HOST_INPUT"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--meta-share-split-state"}, {"--no-meta-share-split-state"},
+        "share split state across compatible tensors on Meta devices",
+        [](common_params & params, bool value) { params.startup_env["GGML_META_SHARE_SPLIT_STATE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-fa-long-mask-tiles"}, {"--no-cuda-fa-long-mask-tiles"},
+        "tile long CUDA attention masks",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_LONG_MASK_TILES"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-fa-q8-selected-rows"}, {"--no-cuda-fa-q8-selected-rows"},
+        "convert only selected Q8 attention rows",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_FA_Q8_SELECTED_ROWS"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-hc-norm-pack"}, {"--no-cuda-hc-norm-pack"},
+        "pack normalized Qwen4 hyper-connection activations",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_HC_NORM_PACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-mmq-few-single-stage"}, {"--no-cuda-mmq-few-single-stage"},
+        "use single-stage shared memory for eligible SM86 few-row MMQ kernels",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_MMQ_FEW_SINGLE_STAGE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-qwen4-expert-cache"}, "N",
+        "enable adaptive two-rank Qwen4 expert residency cache on Windows GA10x CUDA (0 = off, 160 or 192 primary slots plus 32 spare slots)",
+        [](common_params & params, int value) {
+            if (value != 0 && value != 160 && value != 192) {
+                throw std::invalid_argument("--cuda-qwen4-expert-cache must be 0, 160 or 192");
+            }
+            params.startup_env["GGML_CUDA_QWEN4_EXPERT_CACHE"] = value == 0 ? "" : std::to_string(value);
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-layout"}, "COUNTS",
+        "40 comma-separated Qwen4 expert cache slot counts (160..252 per layer, empty to reset to uniform)",
+        [](common_params & params, const std::string & value) {
+            if (!value.empty()) {
+                const auto parts = string_split<std::string>(value, ',');
+                bool valid = parts.size() == 40;
+                for (const auto & item : parts) {
+                    if (!valid || item.empty() || item[0] < '0' || item[0] > '9') {
+                        valid = false;
+                        break;
+                    }
+                    size_t pos = 0;
+                    const int slots = std::stoi(item, &pos);
+                    if (pos != item.size() || slots < 160 || slots > 252) {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (!valid) {
+                    throw std::invalid_argument("--cuda-expert-layout must be 40 comma-separated slot counts between 160 and 252");
+                }
+            }
+            params.startup_env["GGML_CUDA_EXPERT_LAYOUT"] = value;
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-reuse"}, {"--no-cuda-expert-reuse"},
+        "reuse Qwen4 expert cache plans across matching gate/up and down projections",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_REUSE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-prefetch"}, {"--no-cuda-expert-prefetch"},
+        "prefetch next-layer Qwen4 expert tails during bulk prefill",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_PREFETCH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-history"}, {"--no-cuda-expert-history"},
+        "increase Qwen4 expert cache eviction decay retention from 0.93 to 0.99",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_HISTORY"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-early"}, {"--no-cuda-expert-early"},
+        "start down-projection expert refills alongside gate/up refills",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_EARLY"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-serial"}, {"--no-cuda-expert-serial"},
+        "disable second-stream down refill overlap in Qwen4 expert cache",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_SERIAL"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-hot-first"}, {"--no-cuda-expert-hot-first"},
+        "split grouped gate/up Qwen4 expert dispatches into resident and cold batches",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_HOT_FIRST"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-predictor"}, "FNAME",
+        "path to a Qwen4 expert predictor file for adaptive eviction scoring (empty to disable)",
+        [](common_params & params, const std::string & value) { params.startup_env["GGML_CUDA_EXPERT_PREDICTOR"] = value; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-fuse-feedback"}, {"--no-cuda-expert-fuse-feedback"},
+        "publish Qwen4 expert predictor routes directly from CUDA0 top-k",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_FUSE_FEEDBACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--moe-predictor-threads"}, "N",
+        "CPU threads for async Qwen4 expert prediction (default: 4)",
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("--moe-predictor-threads must be at least 1");
+            }
+            params.startup_env["LLAMA_MOE_PREDICTOR_THREADS"] = std::to_string(value);
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-stats"}, {"--no-cuda-expert-stats"},
+        "log cumulative Qwen4 expert cache, predictor, and Meta MTP growth statistics",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_EXPERT_STATS"] = value ? "1" : ""; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-expert-trace"}, "FNAME",
+        "write a Qwen4 expert routing and hidden-tap trace to FNAME on single-slot completion (empty to disable)",
+        [](common_params & params, const std::string & value) { params.startup_env["GGML_CUDA_EXPERT_TRACE"] = value; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--qwen4-pool-input-delta"}, {"--no-qwen4-pool-input-delta"},
+        "update only changed Qwen4 pooled index inputs",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_QSA_POOL_INPUT_DELTA"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--mtp-batch-accept-readback"}, {"--no-mtp-batch-accept-readback"},
+        "batch MTP accepted-row readback",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_MTP_BATCH_ACCEPT_READBACK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--dmtp-device-state-early"}, {"--no-dmtp-device-state-early"},
+        "queue single-slot DMTP device state early (enabled by default)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DMTP_DEVICE_STATE_EARLY"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--dflash-state-prefix"}, {"--no-dflash-state-prefix"},
+        "limit single-sequence DFlash state transfers to the active prefix (enabled by default)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_STATE_PREFIX"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--meta-mtp-cache"},
+        {"--no-meta-mtp-cache"},
+        "cache allocated Meta graphs for single-sequence Qwen4 MTP contexts (default on for tensor-split DFlash2)",
+        [](common_params & params, bool value) {
+            params.meta_mtp_cache = value;
+        }
+    ).set_env("LLAMA_ARG_META_MTP_CACHE"));
+    add_opt(common_arg(
+        {"--meta-mtp-cache-mib"}, "N",
+        "target device scheduler MiB budget for Meta MTP graph cache growth (0 = 12-slot cap)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--meta-mtp-cache-mib must be non-negative");
+            }
+            params.startup_env["LLAMA_META_MTP_CACHE_MIB"] = std::to_string(value);
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--batch-candidates"},
+        {"--no-batch-candidates"},
+        string_format("batch multi-row vocabulary-sharded backend sampling candidates (default: %s)", params.batch_candidates ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.batch_candidates = value;
+        }
+    ).set_env("LLAMA_ARG_BATCH_CANDIDATES"));
+    add_opt(common_arg(
+        {"--dflash-local-h-nextn"},
+        {"--no-dflash-local-h-nextn"},
+        "use the local GPU copy of the DFlash hidden-state input",
+        [](common_params & params, bool value) {
+            params.dflash_local_h_nextn = value;
+        }
+    ).set_env("LLAMA_ARG_DFLASH_LOCAL_H_NEXTN"));
+    add_opt(common_arg(
+        {"--dflash-meta-async-copy"},
+        {"--no-dflash-meta-async-copy"},
+        "order small DFlash Meta-to-CUDA copies with stream events (default on for tensor-split DFlash2)",
+        [](common_params & params, bool value) {
+            params.dflash_meta_async_copy = value;
+        }
+    ).set_env("LLAMA_ARG_DFLASH_META_ASYNC_COPY"));
+    add_opt(common_arg(
+        {"--cuda-ar-peer-slots"},
+        {"--no-cuda-ar-peer-slots"},
+        "use alternating outbound buffers for 32 KiB CUDA peer reductions",
+        [](common_params & params, bool value) {
+            params.cuda_ar_peer_slots = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_AR_PEER_SLOTS"));
+    add_opt(common_arg(
+        {"--qwen4-indexer-indirect"},
+        {"--no-qwen4-indexer-indirect"},
+        "read pooled Qwen4 indexer keys through their cell indices (default on for tensor-split DFlash2)",
+        [](common_params & params, bool value) {
+            params.qwen4_indexer_indirect = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_INDEXER_INDIRECT"));
+    add_opt(common_arg(
+        {"--qwen4-reclaim-prefill"},
+        {"--no-qwen4-reclaim-prefill"},
+        "release the Qwen4 prefill compute buffer after prompt sampling (single-slot server)",
+        [](common_params & params, bool value) {
+            params.qwen4_reclaim_prefill = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_RECLAIM_PREFILL").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
+        {"--qwen4-reclaim-mtp"},
+        {"--no-qwen4-reclaim-mtp"},
+        "release Qwen4 DMTP stage 1 and DFlash2 compute buffers after prompt processing (single-slot server)",
+        [](common_params & params, bool value) {
+            params.qwen4_reclaim_mtp = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_RECLAIM_MTP").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
+        {"--mmproj-reclaim-compute"},
+        {"--no-mmproj-reclaim-compute"},
+        "release vision encoder compute buffers after prompt processing (single-slot server)",
+        [](common_params & params, bool value) {
+            params.mmproj_reclaim_compute = value;
+        }
+    ).set_env("LLAMA_ARG_MMPROJ_RECLAIM_COMPUTE").set_examples({ LLAMA_EXAMPLE_SERVER }));
+    add_opt(common_arg(
+        {"--qwen4-hc-mmq"},
+        {"--no-qwen4-hc-mmq"},
+        "use MMQ dispatch for Q8_0 Qwen4 hyper-connection up-projections on GA10x CUDA (enabled by default)",
+        [](common_params & params, bool value) {
+            params.qwen4_hc_mmq = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_HC_MMQ"));
+    add_opt(common_arg(
+        {"--qwen4-hc-fuse"},
+        {"--no-qwen4-hc-fuse"},
+        "fuse Qwen4 hyper-connection activation packing and gated Q8_0 projections on GA10x CUDA (enabled by default)",
+        [](common_params & params, bool value) {
+            params.qwen4_hc_fuse = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_HC_FUSE"));
+    add_opt(common_arg(
+        {"--cuda-fa-stream-k-shared"},
+        {"--no-cuda-fa-stream-k-shared"},
+        "share merge factors in the CUDA SM86 uniform Flash Attention Stream-K fixup (enabled by default)",
+        [](common_params & params, bool value) {
+            params.cuda_fa_stream_k_shared = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_FA_STREAM_K_SHARED"));
+    add_opt(common_arg(
+        {"--cuda-ar-fuse-add"},
+        {"--no-cuda-ar-fuse-add"},
+        "fuse eligible residual and Qwen4 hyper-connection ops into captured CUDA P2P AllReduce",
+        [](common_params & params, bool value) {
+            params.cuda_ar_fuse_add = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_AR_FUSE_ADD"));
+    add_opt(common_arg(
+        {"--cuda-meta-parallel-capture"},
+        {"--no-cuda-meta-parallel-capture"},
+        "prepare multi-GPU CUDA unified graphs across ranks in parallel (enabled by default)",
+        [](common_params & params, bool value) {
+            params.cuda_meta_parallel_capture = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_META_PARALLEL_CAPTURE"));
+    add_opt(common_arg(
+        {"--cuda-meta-prepare-warmup"},
+        {"--no-cuda-meta-prepare-warmup"},
+        "warm up CUDA unified graph executables on the host in the background after the first eager pass",
+        [](common_params & params, bool value) {
+            params.cuda_meta_prepare_warmup = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_META_PREPARE_WARMUP"));
+    add_opt(common_arg(
+        {"--cuda-meta-prep-stats"},
+        {"--no-cuda-meta-prep-stats"},
+        "log CUDA unified graph capture, instantiation, and deferred-preparation wait timings",
+        [](common_params & params, bool value) {
+            params.cuda_meta_prep_stats = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_META_PREP_STATS"));
+    add_opt(common_arg(
+        {"--cuda-moe-grouped-min"}, "N",
+        "min tokens (0 = off, 2..8, default 4 for tensor-split DFlash2) for grouped SM86 MoE down-projection MMQ",
+        [](common_params & params, int value) {
+            if (value != 0 && (value < 2 || value > 8)) {
+                throw std::invalid_argument("--cuda-moe-grouped-min must be 0 or between 2 and 8");
+            }
+            params.cuda_moe_grouped_min = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_MOE_GROUPED_MIN"));
+    add_opt(common_arg(
+        {"--cuda-moe-grouped-glu-min"}, "N",
+        "min tokens (0 = off, 2..8, default 4 for tensor-split DFlash2) for grouped SM86 MoE gate/up/GLU fusion",
+        [](common_params & params, int value) {
+            if (value != 0 && (value < 2 || value > 8)) {
+                throw std::invalid_argument("--cuda-moe-grouped-glu-min must be 0 or between 2 and 8");
+            }
+            params.cuda_moe_grouped_glu_min = value;
+        }
+    ).set_env("LLAMA_ARG_CUDA_MOE_GROUPED_GLU_MIN"));
+    add_opt(common_arg(
+        {"--qwen4-kv-bucket"}, "N",
+        "Qwen4 tensor-split KV extent bucket size (256, 512, 1024 or 2048, default 1024 for single-sequence contexts of at least 128K, 512 otherwise)",
+        [](common_params & params, int value) {
+            if (value != 256 && value != 512 && value != 1024 && value != 2048) {
+                throw std::invalid_argument("--qwen4-kv-bucket must be 256, 512, 1024 or 2048");
+            }
+            params.qwen4_kv_bucket = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_KV_BUCKET"));
+    add_opt(common_arg(
+        {"--qwen4-kv-lookahead"},
+        {"--no-qwen4-kv-lookahead"},
+        "select the next 512-token Qwen4 KV bucket up to 16 cells early for background graph warmup",
+        [](common_params & params, bool value) {
+            params.qwen4_kv_lookahead = value;
+        }
+    ).set_env("LLAMA_ARG_QWEN4_KV_LOOKAHEAD"));
+    add_opt(common_arg(
+        {"--qwen4-qsa-rows"}, "MODE",
+        "Qwen4 QSA K/V row-list selection mode (off, prefill, or all; default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value == "off" || value == "0") {
+                params.startup_env["LLAMA_QWEN4_QSA_ROWS"] = "";
+            } else if (value == "prefill") {
+                params.startup_env["LLAMA_QWEN4_QSA_ROWS"] = "prefill";
+            } else if (value == "all" || value == "1") {
+                params.startup_env["LLAMA_QWEN4_QSA_ROWS"] = "1";
+            } else {
+                throw std::invalid_argument("--qwen4-qsa-rows must be off, prefill or all");
+            }
+        }
+    ).set_startup());
     add_opt(common_arg(
         {"--lora"}, "FNAME",
         "path to LoRA adapter (use comma-separated values to load multiple adapters)",
@@ -3958,6 +4465,31 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_MESSAGE"));
     add_opt(common_arg(
+        {"--reasoning-loop-break"},
+        {"--no-reasoning-loop-break"},
+        "automatically detect repetitive reasoning cycles or sustained backtrack thrashing inside thinking blocks and force exit (server only)",
+        [](common_params & params, bool value) {
+            params.sampling.reasoning_loop_break = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_LOOP_BREAK"));
+    add_opt(common_arg(
+        {"--reasoning-loop-pivot"},
+        {"--no-reasoning-loop-pivot"},
+        "inject a one-shot mid-think strategy pivot inside thinking blocks when spinning persists (server only)",
+        [](common_params & params, bool value) {
+            params.sampling.reasoning_loop_pivot = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_LOOP_PIVOT"));
+    add_opt(common_arg(
+        {"--reasoning-loop-temp"}, "N",
+        "temporarily boost sampling temperature inside thinking blocks when early loop signals appear until thinking closes (0 = disabled; server only)",
+        [](common_params & params, const std::string & value) {
+            float v = std::stof(value);
+            if (!std::isfinite(v) || v < 0.0f) { throw std::invalid_argument("invalid value"); }
+            params.sampling.reasoning_loop_temp = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_LOOP_TEMP"));
+    add_opt(common_arg(
         {"--reasoning-preserve"},
         {"--no-reasoning-preserve"},
         "preserve reasoning trace in the full history, not just the last assistant message (default: enabled)\n"
@@ -4514,7 +5046,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             auto types = common_speculative_types_from_names(types_str);
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
         }
-    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_startup().set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),

@@ -163,6 +163,15 @@ void llama_memory_hybrid::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
     mem_recr->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
+void llama_memory_hybrid::copy_layer_state(int32_t src_il, int32_t dst_il) {
+    mem_attn->copy_layer_state(src_il, dst_il);
+    mem_recr->copy_layer_state(src_il, dst_il);
+}
+
+void llama_memory_hybrid::set_qwen4_kv_options(uint32_t bucket_size, int8_t lookahead) {
+    mem_attn->set_qwen4_kv_options(bucket_size, lookahead);
+}
+
 void llama_memory_hybrid::seq_keep(llama_seq_id seq_id) {
     mem_attn->seq_keep(seq_id);
     mem_recr->seq_keep(seq_id);

@@ -7,6 +7,7 @@
 #include "llama-adapter.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
+#include "ggml-backend-meta-graph.h"
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
@@ -26,6 +27,8 @@ class llama_io_write_i;
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
 struct llama_memory_context_i;
+
+enum class llama_loop_prefill_mode { legacy, full, prefix };
 
 // stores copy of the memory in device buffer. used for fast state save/load
 struct llama_memory_buffer {
@@ -59,6 +62,8 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    bool reclaim_prefill_compute();
+    void synchronize_sampling();
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -125,7 +130,7 @@ struct llama_context {
 
     void set_embeddings (bool value);
     void set_embeddings_nextn(bool value, bool masked);
-    void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_embeddings_layer_inp(uint32_t lid, llama_layer_input source);
     void set_embeddings_layer_inp_dev(bool value);
     bool set_embeddings_layer_inp_attn(bool value);
 
@@ -141,6 +146,8 @@ struct llama_context {
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
+    void set_dflash_max_tail(int32_t max_tail);
+    void set_embeddings_mtp_head(bool value);
     void set_causal_attn(bool value);
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -162,10 +169,11 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                              bool   skip_loop_pp = false);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -274,9 +282,11 @@ private:
 
     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
     void layer_inp_dev_alloc();
+    ggml_tensor * resolve_layer_inp_src() const;
 
     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
     bool h_nextn_dev_alloc();
+    ggml_tensor * resolve_h_nextn_src() const;
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 
@@ -300,13 +310,17 @@ public:
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
+    ggml_backend_sched_t active_sched() const;
+    void gf_cache_reset();
+
     llm_graph_result * get_gf_res_prev();
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                                    bool   skip_loop_pp = false) const;
 
     llm_graph_cb graph_get_cb() const;
 
@@ -348,6 +362,7 @@ private:
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
+    void finish_loop_pp_state();
     size_t state_read_data (llama_io_read_i  & io);
 
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
@@ -493,6 +508,23 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // Multi-shape cache for small contexts whose alternating batch shapes thrash single-slot reuse.
+    struct graph_cache_slot {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched; // null for slot 0, which reuses primary sched
+        std::unique_ptr<ggml_backend_meta_graph_storage, decltype(&ggml_backend_meta_graph_storage_free)> meta_storage{
+            nullptr, ggml_backend_meta_graph_storage_free};
+        uint64_t               last_use        = 0;
+        bool                   valid           = false;
+        bool                   had_first_alloc = false;
+    };
+    std::vector<graph_cache_slot> gf_cache;
+    ggml_backend_sched_t          sched_active     = nullptr;
+    uint64_t                      gf_cache_tick    = 0;
+    bool                          gf_cache_enabled = false;
+    bool                          gf_cache_meta = false;
+    bool                          gf_cache_meta_mtp = false;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -542,6 +574,8 @@ private:
 
     mutable int64_t t_compute_start_us = 0;
     mutable int64_t n_queued_tokens    = 0;
+    bool sampling_pending = false;
+    int64_t loop_pp_pending_tokens = 0;
 
     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)
     mutable int32_t n_eval   = 0; // number of eval calls

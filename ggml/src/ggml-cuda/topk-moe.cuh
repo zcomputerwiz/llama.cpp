@@ -1,7 +1,13 @@
 #include "common-context.cuh"
 #include "ggml.h"
+#include "ggml-cuda-expert.h"
 
 #include <initializer_list>
+
+void ggml_cuda_expert_trace_init();
+ggml_cuda_expert_feedback * ggml_cuda_expert_feedback_get();
+void ggml_cuda_expert_trace_save();
+void ggml_cuda_expert_trace_node(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
 
 // Rows that one CUDA block handles.
 #define TOPK_MOE_ROWS_PER_BLOCK 8

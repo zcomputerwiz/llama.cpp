@@ -1,4 +1,7 @@
 #include "server-context.h"
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+#include "../qwen4-experts/live-predictor.h"
+#endif
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -26,13 +29,18 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <memory>
 #include <filesystem>
 #include <random>
+#include <unordered_map>
 #include <utility>
 #include <fstream>
 
@@ -149,6 +157,530 @@ enum slot_state {
     SLOT_STATE_PREEMPTED,  // KV cells freed because the cache was full
 };
 
+// Online detector for reasoning loops (verbatim cycles and sustained backtrack thrashing) inside thinking blocks.
+struct server_reasoning_loop_detector {
+    static constexpr int32_t k_ngram                 = 12;
+    static constexpr int32_t k_window                = 1024;
+    static constexpr int32_t k_min_lag               = 32;
+    static constexpr int32_t k_min_think_toks        = 4096;
+    static constexpr int32_t k_stride                = 256;
+    static constexpr double  k_threshold             = 0.75;
+    static constexpr int32_t k_consec_needed         = 2;
+    static constexpr int32_t k_thrash_buckets         = 64; // 64 * 256 = 16384 think tokens
+    static constexpr int32_t k_early2k_buckets        = 8;  // 8 * 256 = 2048 think tokens
+    static constexpr int32_t k_early4k_buckets        = 16; // 16 * 256 = 4096 think tokens
+    static constexpr int32_t k_early_thrash_buckets   = 32; // 32 * 256 = 8192 think tokens
+    static constexpr int32_t k_early2k_min_think_toks = 2048;
+    static constexpr int32_t k_early4k_min_think_toks = 4096;
+    static constexpr int32_t k_early_min_think_toks   = 8192;
+    static constexpr int32_t k_early2k_hmm_threshold  = 32;
+    static constexpr int32_t k_early4k_hmm_threshold  = 38;
+    static constexpr int32_t k_early4k_open_threshold = 20;
+    static constexpr int32_t k_early4k_open_min_hmm   = 30;
+    static constexpr int32_t k_early8_ngram           = 8;
+    static constexpr int32_t k_early8_window          = 2048;
+    static constexpr int32_t k_early8_min_lag         = 16;
+    static constexpr double  k_early8_hr_threshold    = 0.12;
+    static constexpr int32_t k_early4_ngram           = 4;
+    static constexpr double  k_early4_uniq_threshold  = 0.70;
+    static constexpr double  k_early_hr_threshold     = 0.45;
+    static constexpr int32_t k_early_consec_hr        = 2;
+    static constexpr int32_t k_early_hmm_threshold    = 60;
+    static constexpr int32_t k_early_open_threshold   = 32;
+    static constexpr int32_t k_early_open_min_hmm     = 48;
+    static constexpr int32_t k_min_thrash_toks          = 24576;
+    static constexpr int32_t k_thrash_hmm_threshold     = 145;
+    static constexpr int32_t k_thrash_open_threshold    = 70;
+    static constexpr int32_t k_thrash_open_min_hmm      = 110;
+    static constexpr int32_t k_thrash_consec_needed     = 2;
+    static constexpr int32_t k_pivot_min_think_toks     = 12288;
+    static constexpr int32_t k_pivot_post_boost_toks    = 4096;
+    static constexpr double  k_pivot_uniq_threshold     = 0.68;
+    static constexpr double  k_pivot_hr_threshold       = 0.35;
+
+    enum inject_action {
+        INJECT_NONE = 0,
+        INJECT_PIVOT,
+        INJECT_BREAK,
+    };
+
+    bool enabled            = false;
+    bool break_enabled      = false;
+    bool pivot_enabled      = false;
+    bool temp_boost_enabled = false;
+    bool in_think           = false;
+    bool tripped            = false;
+    bool pivot_injected     = false;
+    bool temp_boosted       = false;
+
+    float   base_temp        = 0.0f;
+    float   boost_temp       = 0.0f;
+    float   target_temp      = 0.0f;
+    int32_t boost_think_toks = 0;
+
+    llama_tokens              start_seq;
+    std::vector<llama_tokens> end_seqs;
+    llama_tokens              break_tokens;
+    llama_tokens              pivot_tokens;
+
+    llama_tokens                          think_tokens;
+    std::unordered_map<uint64_t, int32_t> seen12;
+    std::unordered_map<uint64_t, int32_t> seen8;
+    std::array<uint8_t, k_window>         win{};
+    std::array<uint8_t, k_early8_window>  win8{};
+    std::vector<std::pair<uint64_t, uint64_t>> ngrams4_scratch;
+    int32_t win_pos       = 0;
+    int32_t win_sum       = 0;
+    int32_t win8_pos      = 0;
+    int32_t win8_sum      = 0;
+    int32_t consec_hits   = 0;
+    int32_t early_hr_hits = 0;
+    double  last_hr       = 0.0;
+    double  last_hr8      = 0.0;
+    double  last_uniq4    = 1.0;
+
+    std::array<uint16_t, k_thrash_buckets> thrash_hmm{};
+    std::array<uint16_t, k_thrash_buckets> thrash_open{};
+    std::string  text_tail;
+    int32_t      thrash_consec = 0;
+    int32_t      last_hmm2k    = 0;
+    int32_t      last_hmm4k    = 0;
+    int32_t      last_open4k   = 0;
+    int32_t      last_hmm8     = 0;
+    int32_t      last_open8    = 0;
+    int32_t      last_hmm16    = 0;
+    int32_t      last_open16   = 0;
+    const char * trip_reason   = "none";
+    const char * boost_reason  = "none";
+    const char * pivot_reason  = "none";
+
+    static bool is_ascii_alpha(unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    static uint64_t hash_ngram(const llama_token * p, int32_t n) {
+        uint64_t h = 0x9e3779b97f4a7c15ULL;
+        for (int32_t i = 0; i < n; ++i) {
+            uint64_t k = (uint32_t) p[i];
+            k = (k ^ (k >> 16)) * 0x45d9f3bULL;
+            h ^= k + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        }
+        return h;
+    }
+
+    static bool has_suffix(const llama_tokens & hist, const llama_tokens & pat) {
+        if (pat.empty() || hist.size() < pat.size()) {
+            return false;
+        }
+        const size_t off = hist.size() - pat.size();
+        for (size_t i = 0; i < pat.size(); ++i) {
+            if (hist[off + i] != pat[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void clear_think_state() {
+        think_tokens.clear();
+        seen12.clear();
+        seen8.clear();
+        win.fill(0);
+        win8.fill(0);
+        win_pos       = 0;
+        win_sum       = 0;
+        win8_pos      = 0;
+        win8_sum      = 0;
+        consec_hits   = 0;
+        early_hr_hits = 0;
+        last_hr       = 0.0;
+        last_hr8      = 0.0;
+        last_uniq4    = 1.0;
+        thrash_hmm.fill(0);
+        thrash_open.fill(0);
+        text_tail.clear();
+        thrash_consec = 0;
+        last_hmm2k    = 0;
+        last_hmm4k    = 0;
+        last_open4k   = 0;
+        last_hmm8     = 0;
+        last_open8    = 0;
+        last_hmm16    = 0;
+        last_open16   = 0;
+        temp_boosted     = false;
+        pivot_injected   = false;
+        boost_think_toks = 0;
+        target_temp      = base_temp;
+        trip_reason      = "none";
+        boost_reason     = "none";
+        pivot_reason     = "none";
+    }
+
+    void reset_all() {
+        enabled            = false;
+        break_enabled      = false;
+        pivot_enabled      = false;
+        temp_boost_enabled = false;
+        in_think           = false;
+        tripped            = false;
+        base_temp          = 0.0f;
+        boost_temp         = 0.0f;
+        target_temp        = 0.0f;
+        start_seq.clear();
+        end_seqs.clear();
+        break_tokens.clear();
+        pivot_tokens.clear();
+        clear_think_state();
+    }
+
+    void init(const llama_vocab * vocab, const common_params_sampling & sparams, const server_tokens & prompt_tokens) {
+        reset_all();
+        break_enabled      = sparams.reasoning_loop_break;
+        pivot_enabled      = sparams.reasoning_loop_pivot;
+        base_temp          = sparams.temp;
+        boost_temp         = sparams.reasoning_loop_temp;
+        target_temp        = base_temp;
+        temp_boost_enabled = boost_temp > 0.0f && std::fabs(boost_temp - base_temp) > 1e-5f;
+        if ((!break_enabled && !pivot_enabled && !temp_boost_enabled) || vocab == nullptr) {
+            return;
+        }
+
+        start_seq = !sparams.reasoning_budget_start.empty()
+            ? sparams.reasoning_budget_start
+            : common_tokenize(vocab, "<think>", false, true);
+        if (!sparams.reasoning_budget_end.empty()) {
+            end_seqs = sparams.reasoning_budget_end;
+        } else {
+            auto def_end = common_tokenize(vocab, "</think>", false, true);
+            if (!def_end.empty()) {
+                end_seqs.push_back(std::move(def_end));
+            }
+        }
+        if (start_seq.empty() || end_seqs.empty()) {
+            return;
+        }
+
+        if (break_enabled) {
+            const std::string & msg = !sparams.reasoning_budget_message.empty()
+                ? sparams.reasoning_budget_message
+                : "\n\nWait - I am repeating myself in a reasoning loop. Let me exit thinking now and provide the final answer directly.\n";
+            break_tokens = common_tokenize(vocab, msg, false, true);
+            break_tokens.insert(break_tokens.end(), end_seqs.front().begin(), end_seqs.front().end());
+            auto nl = common_tokenize(vocab, "\n", false, true);
+            break_tokens.insert(break_tokens.end(), nl.begin(), nl.end());
+        }
+        if (pivot_enabled) {
+            const std::string pmsg = "\n\nWait, this approach is getting bogged down in details. Let me step back and summarize the core structural insight instead.\n\nKey insight:";
+            pivot_tokens = common_tokenize(vocab, pmsg, false, true);
+        }
+
+        // For distinct single-token markers, only the last marker matters.
+        if (start_seq.size() == 1 && end_seqs.size() == 1 && end_seqs.front().size() == 1 &&
+                start_seq.front() != end_seqs.front().front() &&
+                start_seq.front() != LLAMA_TOKEN_NULL && end_seqs.front().front() != LLAMA_TOKEN_NULL) {
+            for (size_t i = prompt_tokens.size(); i > 0; --i) {
+                const llama_token tok = prompt_tokens[i - 1];
+                if (tok == start_seq.front() || tok == end_seqs.front().front()) {
+                    in_think = tok == start_seq.front();
+                    break;
+                }
+            }
+            enabled = true;
+            return;
+        }
+
+        llama_tokens scan;
+        scan.reserve(prompt_tokens.size());
+        for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+            const llama_token tok = prompt_tokens[i];
+            if (tok == LLAMA_TOKEN_NULL) {
+                continue;
+            }
+            scan.push_back(tok);
+            if (!in_think) {
+                if (has_suffix(scan, start_seq)) {
+                    in_think = true;
+                }
+            } else {
+                for (const auto & es : end_seqs) {
+                    if (has_suffix(scan, es)) {
+                        in_think = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        enabled = true;
+    }
+
+    void scan_thrash_markers(const std::string & piece, int32_t tok_idx) {
+        if (piece.empty()) {
+            return;
+        }
+        static constexpr const char * k_markers[] = { "Hmm", "Wait", "Hold on", "Actually", "But wait" };
+        const size_t old_len = text_tail.size();
+        text_tail.append(piece);
+        const int32_t bucket = (tok_idx / k_stride) % k_thrash_buckets;
+
+        for (size_t pos = old_len; pos < text_tail.size(); ++pos) {
+            if (is_ascii_alpha((unsigned char) text_tail[pos])) {
+                continue;
+            }
+            for (const char * marker : k_markers) {
+                const size_t mlen = std::strlen(marker);
+                if (pos < mlen) {
+                    continue;
+                }
+                const size_t start = pos - mlen;
+                if (std::memcmp(text_tail.data() + start, marker, mlen) != 0) {
+                    continue;
+                }
+                const bool word_start = (start == 0) || !is_ascii_alpha((unsigned char) text_tail[start - 1]);
+                if (!word_start) {
+                    continue;
+                }
+                ++thrash_hmm[bucket];
+                const bool para_start = (start == 0 && tok_idx < 16) ||
+                        (start >= 2 && text_tail[start - 2] == '\n' && text_tail[start - 1] == '\n');
+                if (para_start) {
+                    ++thrash_open[bucket];
+                }
+                break;
+            }
+        }
+
+        if (text_tail.size() > 16) {
+            text_tail.erase(0, text_tail.size() - 16);
+        }
+    }
+
+    template <size_t W>
+    void update_ngram_window(
+            std::unordered_map<uint64_t, int32_t> & seen,
+            std::array<uint8_t, W> & win_buf,
+            int32_t & w_pos,
+            int32_t & w_sum,
+            int32_t idx,
+            int32_t ngram_len,
+            int32_t min_lag) const {
+        uint8_t hit = 0;
+        if ((int32_t) think_tokens.size() >= ngram_len) {
+            const uint64_t h = hash_ngram(&think_tokens[idx - (ngram_len - 1)], ngram_len);
+            auto it = seen.find(h);
+            if (it != seen.end()) {
+                const int32_t prev = it->second;
+                const int32_t lag  = idx - prev;
+                if (lag >= min_lag &&
+                        std::memcmp(&think_tokens[prev - (ngram_len - 1)], &think_tokens[idx - (ngram_len - 1)], (size_t) ngram_len * sizeof(llama_token)) == 0) {
+                    hit = 1;
+                }
+                if (lag >= min_lag) {
+                    it->second = idx;
+                }
+            } else {
+                seen.emplace(h, idx);
+            }
+        }
+
+        w_sum -= win_buf[w_pos];
+        win_buf[w_pos] = hit;
+        w_sum += hit;
+        w_pos = (w_pos + 1) & (int32_t) (W - 1);
+    }
+
+    void sum_thrash_buckets(int32_t cur_b, int32_t n_buckets, int32_t & out_hmm, int32_t & out_open) const {
+        out_hmm  = 0;
+        out_open = 0;
+        for (int32_t j = 0; j < n_buckets; ++j) {
+            const int32_t b = (cur_b - j + k_thrash_buckets) % k_thrash_buckets;
+            out_hmm  += thrash_hmm[b];
+            out_open += thrash_open[b];
+        }
+    }
+
+    double compute_recent_uniq4() {
+        const size_t n_toks = think_tokens.size();
+        if ((int32_t) n_toks < k_early8_window) {
+            return 1.0;
+        }
+        const llama_token * base = think_tokens.data() + (n_toks - k_early8_window);
+        const int32_t n_ngrams   = k_early8_window - (k_early4_ngram - 1);
+        ngrams4_scratch.resize(n_ngrams);
+        for (int32_t i = 0; i < n_ngrams; ++i) {
+            const uint64_t lo = ((uint64_t) (uint32_t) base[i + 0] << 32) | (uint32_t) base[i + 1];
+            const uint64_t hi = ((uint64_t) (uint32_t) base[i + 2] << 32) | (uint32_t) base[i + 3];
+            ngrams4_scratch[i] = { lo, hi };
+        }
+        std::sort(ngrams4_scratch.begin(), ngrams4_scratch.end());
+        const auto unique_end = std::unique(ngrams4_scratch.begin(), ngrams4_scratch.end());
+        return (double) (unique_end - ngrams4_scratch.begin()) / (double) n_ngrams;
+    }
+
+    static bool is_bt4k_thrash(int32_t sum_hmm4k, int32_t sum_open4k) {
+        return sum_hmm4k >= k_early4k_hmm_threshold ||
+                (sum_open4k >= k_early4k_open_threshold && sum_hmm4k >= k_early4k_open_min_hmm);
+    }
+
+    static bool is_bt8k_thrash(int32_t sum_hmm8, int32_t sum_open8) {
+        return sum_hmm8 >= k_early_hmm_threshold ||
+                (sum_open8 >= k_early_open_threshold && sum_hmm8 >= k_early_open_min_hmm);
+    }
+
+    inject_action on_token(llama_token tok, const std::string & piece) {
+        if (!enabled || tok == LLAMA_TOKEN_NULL) {
+            return INJECT_NONE;
+        }
+        think_tokens.push_back(tok);
+        if (!in_think) {
+            if (has_suffix(think_tokens, start_seq)) {
+                in_think = true;
+                tripped  = false;
+                clear_think_state();
+            }
+            return INJECT_NONE;
+        }
+        for (const auto & es : end_seqs) {
+            if (has_suffix(think_tokens, es)) {
+                in_think = false;
+                clear_think_state();
+                return INJECT_NONE;
+            }
+        }
+        if (tripped) {
+            return INJECT_NONE;
+        }
+
+        const int32_t idx = (int32_t) think_tokens.size() - 1;
+        scan_thrash_markers(piece, idx);
+        update_ngram_window(seen12, win, win_pos, win_sum, idx, k_ngram, k_min_lag);
+        if (temp_boost_enabled && !temp_boosted) {
+            update_ngram_window(seen8, win8, win8_pos, win8_sum, idx, k_early8_ngram, k_early8_min_lag);
+        }
+
+        inject_action action = INJECT_NONE;
+        if ((think_tokens.size() & (k_stride - 1)) == 0) {
+            const int32_t n_think = (int32_t) think_tokens.size();
+            if (n_think >= k_min_think_toks) {
+                last_hr = (double) win_sum / (double) k_window;
+                if (break_enabled) {
+                    consec_hits = last_hr >= k_threshold ? (consec_hits + 1) : 0;
+                    if (consec_hits >= k_consec_needed) {
+                        tripped     = true;
+                        trip_reason = "verbatim-cycle";
+                        action      = INJECT_BREAK;
+                    }
+                }
+            }
+
+            if (action == INJECT_NONE && break_enabled && n_think >= k_min_thrash_toks) {
+                int32_t sum_hmm  = 0;
+                int32_t sum_open = 0;
+                for (int32_t b = 0; b < k_thrash_buckets; ++b) {
+                    sum_hmm  += thrash_hmm[b];
+                    sum_open += thrash_open[b];
+                }
+                last_hmm16  = sum_hmm;
+                last_open16 = sum_open;
+                const bool thrashing = sum_hmm >= k_thrash_hmm_threshold ||
+                        (sum_open >= k_thrash_open_threshold && sum_hmm >= k_thrash_open_min_hmm);
+                thrash_consec = thrashing ? (thrash_consec + 1) : 0;
+                if (thrash_consec >= k_thrash_consec_needed) {
+                    tripped     = true;
+                    trip_reason = "backtrack-thrash";
+                    action      = INJECT_BREAK;
+                }
+            }
+
+            const bool check_boost = temp_boost_enabled && !temp_boosted && n_think >= k_early2k_min_think_toks;
+            const bool check_pivot = action == INJECT_NONE && pivot_enabled && !pivot_injected &&
+                    n_think >= k_pivot_min_think_toks &&
+                    (!temp_boosted || n_think - boost_think_toks >= k_pivot_post_boost_toks);
+
+            if (check_boost || check_pivot) {
+                const int32_t cur_b = (idx / k_stride) % k_thrash_buckets;
+                int32_t sum_hmm2k   = 0;
+                int32_t sum_open2k  = 0;
+                sum_thrash_buckets(cur_b, k_early2k_buckets, sum_hmm2k, sum_open2k);
+                last_hmm2k = sum_hmm2k;
+                if (check_boost) {
+                    last_hr8 = (double) win8_sum / (double) k_early8_window;
+                }
+                last_uniq4 = compute_recent_uniq4();
+
+                int32_t sum_hmm4k  = 0;
+                int32_t sum_open4k = 0;
+                if (n_think >= k_early4k_min_think_toks) {
+                    sum_thrash_buckets(cur_b, k_early4k_buckets, sum_hmm4k, sum_open4k);
+                    last_hmm4k  = sum_hmm4k;
+                    last_open4k = sum_open4k;
+                }
+
+                int32_t sum_hmm8  = 0;
+                int32_t sum_open8 = 0;
+                if (n_think >= k_early_min_think_toks) {
+                    sum_thrash_buckets(cur_b, k_early_thrash_buckets, sum_hmm8, sum_open8);
+                    last_hmm8  = sum_hmm8;
+                    last_open8 = sum_open8;
+                }
+
+                if (check_boost) {
+                    bool should_boost = false;
+                    if (sum_hmm2k >= k_early2k_hmm_threshold) {
+                        should_boost = true;
+                        boost_reason = "early-bt2k";
+                    } else if (n_think >= k_early4k_min_think_toks && is_bt4k_thrash(sum_hmm4k, sum_open4k)) {
+                        should_boost = true;
+                        boost_reason = "early-bt4k";
+                    } else if (last_uniq4 < k_early4_uniq_threshold) {
+                        should_boost = true;
+                        boost_reason = "early-uniq4";
+                    } else if (n_think < k_early_min_think_toks && last_hr8 >= k_early8_hr_threshold) {
+                        should_boost = true;
+                        boost_reason = "early-hr8";
+                    }
+
+                    if (n_think >= k_early_min_think_toks) {
+                        early_hr_hits = last_hr >= k_early_hr_threshold ? (early_hr_hits + 1) : 0;
+                        if (!should_boost && (early_hr_hits >= k_early_consec_hr || is_bt8k_thrash(sum_hmm8, sum_open8))) {
+                            should_boost = true;
+                            boost_reason = early_hr_hits >= k_early_consec_hr ? "early-hr12" : "early-bt8k";
+                        }
+                    }
+
+                    if (should_boost) {
+                        temp_boosted     = true;
+                        boost_think_toks = n_think;
+                        target_temp      = boost_temp;
+                        seen8.clear();
+                    }
+                }
+
+                if (check_pivot) {
+                    if (last_hr >= k_pivot_hr_threshold) {
+                        pivot_reason = "pivot-hr12";
+                    } else if (last_uniq4 < k_pivot_uniq_threshold) {
+                        pivot_reason = "pivot-uniq4";
+                    } else if (is_bt4k_thrash(sum_hmm4k, sum_open4k)) {
+                        pivot_reason = "pivot-bt4k";
+                    } else if (is_bt8k_thrash(sum_hmm8, sum_open8)) {
+                        pivot_reason = "pivot-bt8k";
+                    }
+                    if (std::strcmp(pivot_reason, "none") != 0) {
+                        pivot_injected = true;
+                        action         = INJECT_PIVOT;
+                    }
+                }
+            }
+
+            const int32_t next_bucket = (n_think / k_stride) % k_thrash_buckets;
+            thrash_hmm[next_bucket]  = 0;
+            thrash_open[next_bucket] = 0;
+        }
+        return action;
+    }
+};
+
 struct server_slot; // forward declaration
 
 struct server_mbatch {
@@ -206,6 +738,7 @@ struct server_batch {
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
     int32_t n_embd = 0;
+    bool loop_prefill_prefix = false;
 
     // track if given slot can be batched with slots already in the batch
     server_slot * slot_batched = nullptr;
@@ -267,6 +800,7 @@ struct server_batch {
         view.clear();
         media.clear();
         slot_batched      = nullptr;
+        loop_prefill_prefix = false;
         alora_scale       = -1.0f;
         alora_disabled_id = 0;
     }
@@ -482,6 +1016,7 @@ struct server_slot {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
+        common_speculative_reset_state(spec, id);
 
         prompt.clear();
 
@@ -497,6 +1032,12 @@ struct server_slot {
     common_sampler_ptr smpl;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
+
+    server_reasoning_loop_detector loop_detector;
+    std::deque<llama_token>        inject_tokens;
+    bool                           loop_break_active = false;
+    float                          active_temp       = 0.0f;
+    bool                           use_backend_sampling = false;
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
     // corresponding to one token position (size = n_embd)
@@ -578,6 +1119,11 @@ struct server_slot {
         audio_commit_rows.clear();
         inp_embd.clear();
         rt.reset();
+        loop_detector.reset_all();
+        inject_tokens.clear();
+        loop_break_active = false;
+        active_temp       = 0.0f;
+        use_backend_sampling = false;
     }
 
     void init_sampler() const {
@@ -696,7 +1242,7 @@ struct server_slot {
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
     bool use_spec_rejection() const {
-        return task && task->params.sampling.temp > 0.0f;
+        return task && active_temp > 0.0f;
     }
 
     void add_token(const completion_token_output & token) {
@@ -1111,6 +1657,9 @@ static int process_mtmd_chunk(const server_slot & slot, server_mbatch & mbatch, 
 //
 
 struct server_context_impl {
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+    std::unique_ptr<live_expert_predictor> forecast;
+#endif
     friend struct server_context;
 
 public:
@@ -1184,6 +1733,8 @@ private:
 
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
+    llama_context * ctx_mtp   = nullptr;
+    bool reclaim_before_prefill = false;
 
     common_speculative_init_result_ptr spec_init;
 
@@ -1244,6 +1795,25 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    void reclaim_decode_before_prefill() {
+        if (!reclaim_before_prefill || slots.size() != 1) {
+            return;
+        }
+        if (ctx_dft) {
+            llama_synchronize(ctx_dft);
+        }
+        if (ctx_mtp && ctx_mtp != ctx_dft) {
+            llama_synchronize(ctx_mtp);
+            if (!llama_reclaim_prefill_compute(ctx_mtp)) {
+                SRV_WRN("%s", "MTP compute reclamation unavailable before prefill\n");
+            }
+        }
+        if (params_base.qwen4_reclaim_prefill && !llama_reclaim_prefill_compute(ctx_tgt)) {
+            SRV_WRN("%s", "target compute reclamation unavailable before prefill\n");
+        }
+        reclaim_before_prefill = false;
+    }
+
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache() {
         if (!prompt_cache || !prompt_cache->disk) {
@@ -1260,12 +1830,13 @@ private:
     }
 
     void destroy() {
+        reclaim_before_prefill = false;
         flush_prompt_cache();
-
         spec.reset();
         spec_init.reset();
 
         ctx_dft   = nullptr;
+        ctx_mtp   = nullptr;
         model_dft = nullptr;
 
         llama_init.reset();
@@ -1484,6 +2055,7 @@ private:
                 spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
                 model_dft = spec_init->model();
                 ctx_dft   = spec_init->context();
+                ctx_mtp   = spec_init->context_mtp();
 
                 if (has_draft && model_dft == nullptr) {
                     SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
@@ -1497,6 +2069,7 @@ private:
 
                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
+                params_base.speculative.draft.ctx_mtp = ctx_mtp;
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
@@ -1648,9 +2221,17 @@ private:
         } else {
             spec_init.reset();
             ctx_dft   = nullptr;
+            ctx_mtp   = nullptr;
             model_dft = nullptr;
         }
 
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+        forecast.reset();
+        if (slots.size() == 1 && ctx_dft && model_dft && params_base.speculative.draft.n_max <= 7 &&
+                llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+            forecast = live_expert_predictor::create();
+        }
+#endif
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
@@ -1707,7 +2288,7 @@ private:
             slot.id      = i;
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft;
-            slot.mem.init(ctx_tgt, ctx_dft);
+            slot.mem.init(ctx_tgt, ctx_dft, ctx_mtp);
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
 
@@ -2109,6 +2690,7 @@ private:
             if (slot.id != id_slot_keep && !slot.is_processing()) {
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
+                common_speculative_flush(spec.get(), slot.id);
                 if (slot.prompt_save(*prompt_cache)) {
                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                     prompt_cache->update();
@@ -2128,6 +2710,7 @@ private:
 
         const int64_t t_start = ggml_time_us();
 
+        common_speculative_flush(spec.get(), slot.id);
         slot.prompt_save(*prompt_cache);
 
         const auto lora = get_task_lora(task);
@@ -2346,6 +2929,8 @@ private:
             } else {
                 llama_set_sampler(ctx_tgt, slot.id, nullptr);
             }
+            slot.active_temp          = task.params.sampling.temp;
+            slot.use_backend_sampling = use_backend_sampling;
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
@@ -2358,12 +2943,17 @@ private:
             }
         } else {
             slot.smpl.reset();
+            slot.active_temp          = 0.0f;
+            slot.use_backend_sampling = false;
         }
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.loop_detector.init(vocab, slot.task->params.sampling, slot.task->tokens);
+        slot.inject_tokens.clear();
+        slot.loop_break_active = false;
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -2528,6 +3118,48 @@ private:
             slot.has_next_token = false;
 
             SLT_DBG(slot, "%s", "stopped by EOS\n");
+        } else if (slot.loop_detector.enabled) {
+            const size_t n_think_prev = slot.loop_detector.think_tokens.size();
+            const auto action = slot.loop_detector.on_token(result.tok, token_str);
+            if (action == server_reasoning_loop_detector::INJECT_BREAK) {
+                if (slot.loop_detector.break_enabled && slot.inject_tokens.empty() && slot.has_budget() &&
+                        (params_base.ctx_shift || slot.prompt.n_tokens() + (int32_t) slot.loop_detector.break_tokens.size() + 2 < slot.n_ctx)) {
+                    slot.inject_tokens.assign(slot.loop_detector.break_tokens.begin(), slot.loop_detector.break_tokens.end());
+                    SLT_INF(slot, "reasoning loop detected (%s) at %zu think tokens (hr12=%.3f, hmm16=%d, open16=%d), breaking out with %zu tokens\n",
+                            slot.loop_detector.trip_reason, slot.loop_detector.think_tokens.size(), slot.loop_detector.last_hr,
+                            slot.loop_detector.last_hmm16, slot.loop_detector.last_open16, slot.inject_tokens.size());
+                }
+            } else if (action == server_reasoning_loop_detector::INJECT_PIVOT) {
+                if (slot.loop_detector.pivot_enabled && slot.inject_tokens.empty() && slot.has_budget() &&
+                        (params_base.ctx_shift || slot.prompt.n_tokens() + (int32_t) slot.loop_detector.pivot_tokens.size() + 2 < slot.n_ctx)) {
+                    slot.inject_tokens.assign(slot.loop_detector.pivot_tokens.begin(), slot.loop_detector.pivot_tokens.end());
+                    SLT_INF(slot, "reasoning loop pivot (%s) at %zu think tokens (hr12=%.3f, uniq4=%.3f, hmm4k=%d, hmm8=%d), injecting %zu tokens\n",
+                            slot.loop_detector.pivot_reason, slot.loop_detector.think_tokens.size(), slot.loop_detector.last_hr,
+                            slot.loop_detector.last_uniq4, slot.loop_detector.last_hmm4k, slot.loop_detector.last_hmm8,
+                            slot.inject_tokens.size());
+                }
+            } else if (!slot.loop_detector.in_think && !slot.inject_tokens.empty() && !slot.loop_break_active) {
+                // Exited thinking naturally before the queued injection sequence started.
+                slot.inject_tokens.clear();
+            }
+
+            if (slot.smpl && slot.task && slot.task->need_sampling()) {
+                const float desired_temp = slot.loop_detector.target_temp;
+                if (std::fabs(slot.active_temp - desired_temp) > 1e-5f &&
+                        common_sampler_set_temp(model_tgt, slot.smpl.get(), desired_temp)) {
+                    slot.active_temp = desired_temp;
+                    if (slot.use_backend_sampling) {
+                        llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                    }
+                    const size_t n_think_log = slot.loop_detector.temp_boosted ? slot.loop_detector.think_tokens.size() : n_think_prev;
+                    SLT_INF(slot, "reasoning loop temp %s to %.2f at %zu think tokens (reason=%s, hr12=%.3f, hr8=%.3f, uniq4=%.3f, hmm2k=%d, hmm4k=%d, open4k=%d, hmm8=%d, open8=%d)\n",
+                            slot.loop_detector.temp_boosted ? "boosted" : "restored",
+                            desired_temp, n_think_log, slot.loop_detector.boost_reason,
+                            slot.loop_detector.last_hr, slot.loop_detector.last_hr8, slot.loop_detector.last_uniq4,
+                            slot.loop_detector.last_hmm2k, slot.loop_detector.last_hmm4k, slot.loop_detector.last_open4k,
+                            slot.loop_detector.last_hmm8, slot.loop_detector.last_open8);
+                }
+            }
         }
 
         SLT_DBG(slot, "n_gen = %d, n_remaining = %d, next token: %5d '%s'\n", (int) slot.stats.n_gen, slot.n_remaining(), result.tok, token_str.c_str());
@@ -2673,6 +3305,25 @@ private:
     }
 
     void send_final_response(server_slot & slot) {
+        if (slots.size() == 1 && std::getenv("GGML_CUDA_EXPERT_STATS")) {
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+            if (forecast) {
+                SRV_INF("expert forecasts applied: %d, accepted route hash: %016" PRIx64 "\n", forecast->forecasts(), forecast->route_hash());
+            }
+#endif
+            if (auto reg = ggml_backend_reg_by_name("CUDA")) {
+                if (auto stats = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_expert_cache_stats")) {
+                    stats();
+                }
+            }
+        }
+        if (slots.size() == 1 && std::getenv("GGML_CUDA_EXPERT_TRACE")) {
+            if (auto reg = ggml_backend_reg_by_name("CUDA")) {
+                if (auto save = (void (*)()) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_expert_trace_save")) {
+                    save();
+                }
+            }
+        }
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -2999,8 +3650,11 @@ private:
         GGML_ASSERT(child_slots.size() == parent_task.child_tasks.size());
         for (auto * slot : child_slots) {
             // keep the state that the child task is about to overwrite
-            if (prompt_cache && slot->prompt_save(*prompt_cache)) {
-                prompt_cache->update();
+            if (prompt_cache) {
+                common_speculative_flush(spec.get(), slot->id);
+                if (slot->prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
             }
 
             int id_child = parent_task.child_tasks[idx].id;
@@ -3088,6 +3742,7 @@ private:
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        common_speculative_flush(spec.get(), slot.id);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -3245,6 +3900,7 @@ private:
         std::vector<uint8_t> data_dft;
         std::vector<uint8_t> data_spec;
         if (ctx_dft != nullptr) {
+            common_speculative_flush(spec.get(), slot.id);
             data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
             llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
         }
@@ -3278,6 +3934,10 @@ private:
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
+        if (ctx_mtp != nullptr) {
+            llama_memory_seq_rm(llama_get_memory(ctx_mtp), slot.id, -1, -1);
+        }
+        common_speculative_reset_state(spec.get(), slot.id);
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
         if (!ifs || file_size < offset || !ifs.seekg(offset)) {
@@ -4214,7 +4874,22 @@ private:
 
             generating.push_back(&slot);
 
-            if (spec) {
+            if (!slot.inject_tokens.empty() && !slot.loop_break_active && slot.spec_draft.empty() && !slot.spec_is_replay) {
+                if (spec) {
+                    common_speculative_flush(spec.get(), slot.id);
+                }
+                if (ctx_dft) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, slot.prompt.tokens.pos_next(), -1);
+                }
+                if (ctx_mtp && ctx_mtp != ctx_dft) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_mtp), slot.id, slot.prompt.tokens.pos_next(), -1);
+                }
+                slot.loop_break_active = true;
+            } else if (slot.inject_tokens.empty()) {
+                slot.loop_break_active = false;
+            }
+
+            if (spec && slot.inject_tokens.empty()) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4257,8 +4932,15 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .temp            = */ slot.active_temp,
+                            /* .seed            = */ slot.task->params.sampling.seed,
+                            /* .top_p           = */ slot.task->params.sampling.top_p,
+                            /* .min_p           = */ slot.task->params.sampling.min_p,
+                            /* .top_k           = */ slot.task->params.sampling.top_k,
+                            /* .penalty_last_n  = */ slot.task->params.sampling.penalty_last_n,
+                            /* .penalty_repeat  = */ slot.task->params.sampling.penalty_repeat,
+                            /* .penalty_freq    = */ slot.task->params.sampling.penalty_freq,
+                            /* .penalty_present = */ slot.task->params.sampling.penalty_present,
                         };
 
                         drafting.push_back(&slot);
@@ -4284,7 +4966,7 @@ private:
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-            if (ctx_dft) {
+            if (ctx_dft && !common_speculative_manages_draft_kv(spec.get())) {
                 if (use_ckpt_dft) {
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
@@ -4436,6 +5118,7 @@ private:
                             return;
                         }
 
+                        bool restored_ckpt = false;
                         if (!slot.can_split()) {
                             if (slot.task->n_tokens() > n_ubatch) {
                                 send_error(slot,
@@ -4644,6 +5327,7 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        restored_ckpt = true;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
@@ -4679,7 +5363,17 @@ private:
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
+                        if (!restored_ckpt && (n_past == 0 || n_past < slot.prompt.n_tokens())) {
+                            common_speculative_reset_state(spec.get(), slot.id);
+                        }
+
                         slot.stats.n_prompt_cached    = n_past;
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+                        if (forecast) {
+                            llama_synchronize(ctx_tgt);
+                            forecast->begin();
+                        }
+#endif
                         slot.stats.n_prompt_processed = 0;
 
                         metrics.add_prompt_cached(n_past);
@@ -4754,7 +5448,14 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    const int32_t prompt_tokens = slot.task->n_tokens();
+                    const int32_t prefix_end = prompt_tokens - params_base.loop_prefill_tail;
+                    const bool loop_prefix = params_base.loop_prefill_tail > 0 && slots.size() == 1 &&
+                        batch.size() == 0 && slot.stats.n_prompt_cached == 0 && slot.prompt.n_tokens() < prefix_end &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->n_tokens_shared == 0 &&
+                        !input_tokens.has_mtmd && !slot.need_embd();
+                    const int32_t prompt_batch_end = loop_prefix ? prefix_end : prompt_tokens;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && !loop_prefix;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -4798,6 +5499,7 @@ private:
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
                         queue_tasks.yield_to_queue([&]() {
+                            reclaim_decode_before_prefill();
                             res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
                         });
 
@@ -4828,7 +5530,7 @@ private:
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < prompt_batch_end && batch.size() < n_batch) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
@@ -4903,6 +5605,9 @@ private:
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+                    if (loop_prefix && n_tokens_cur > 0) {
+                        batch.loop_prefill_prefix = true;
+                    }
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
 
@@ -5005,6 +5710,7 @@ private:
             if (!slot.mbatch.contains(cur_token_idx)) {
                 // encode on the worker thread, so we can still handle metrics tasks
                 queue_tasks.yield_to_queue([&]() {
+                    reclaim_decode_before_prefill();
                     res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
                 });
             }
@@ -5133,12 +5839,30 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        static const bool dmtp_device_state_early = [] {
+            const char * value = std::getenv("LLAMA_DMTP_DEVICE_STATE_EARLY");
+            return value == nullptr || (value[0] == '1' && value[1] == '\0');
+        }();
+        const bool queue_device_state = dmtp_device_state_early && slots.size() == 1 &&
+            slots.front().state == SLOT_STATE_GENERATING && !slots.front().spec_draft.empty();
+        std::optional<bool> device_state;
+        int ret = 0;
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
-        int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (reclaim_before_prefill && slots.size() == 1 && batch.view.size() > 16 &&
+                    (slots.front().state == SLOT_STATE_PROCESSING_PROMPT || slots.front().state == SLOT_STATE_DONE_PROMPT)) {
+                reclaim_decode_before_prefill();
+            }
+            if (params_base.loop_prefill_tail > 0) {
+                ret = llama_decode_loop_prefill(ctx_tgt, batch.view.get(), batch.loop_prefill_prefix);
+            } else {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            }
             if (ret == 0 && has_output) {
+                if (queue_device_state) {
+                    device_state = common_speculative_queue_device_state(spec.get(), batch.view);
+                }
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -5214,7 +5938,9 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
+                ok = device_state.has_value()
+                    ? (*device_state && common_speculative_finish_device_state(spec.get(), batch.view))
+                    : common_speculative_process(spec.get(), batch.view);
             });
 
             if (!ok) {
@@ -5244,6 +5970,7 @@ private:
                     // children with their own prompt are started at the end of the shared prefix
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
+                    common_speculative_flush(spec.get(), slot.id);
                     slot.copy_state_to(*child);
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
@@ -5254,6 +5981,7 @@ private:
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        bool reclaim_prefill = false;
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
@@ -5313,6 +6041,7 @@ private:
                 GGML_ASSERT(slot.task->need_sampling());
 
                 // prompt evaluated for next-token prediction
+                reclaim_prefill = (params_base.qwen4_reclaim_prefill || params_base.qwen4_reclaim_mtp || params_base.mmproj_reclaim_compute) && slots.size() == 1;
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
@@ -5330,7 +6059,11 @@ private:
             const int tok_idx = slot.i_batch - off;
 
             llama_token id;
-            {
+            const bool injected_tok = !slot.inject_tokens.empty();
+            if (injected_tok) {
+                id = slot.inject_tokens.front();
+                slot.inject_tokens.pop_front();
+            } else {
                 scoped_timer timer(t_sampl, n_sampl);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
@@ -5357,7 +6090,7 @@ private:
             result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
             result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
 
-            if (slot.task->params.sampling.n_probs > 0) {
+            if (!injected_tok && slot.task->params.sampling.n_probs > 0) {
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
@@ -5390,7 +6123,12 @@ private:
 
             // verify and try to accept the draft
             {
-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
+                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                const bool use_ckpt_tgt =
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
+                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
 
                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
@@ -5416,11 +6154,6 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5457,6 +6190,11 @@ private:
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
+#ifdef LLAMA_SERVER_EXPERT_PREDICTOR
+                if (forecast) {
+                    forecast->accept(accepted.size());
+                }
+#endif
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5519,6 +6257,39 @@ private:
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
         });
+        if (reclaim_prefill && slots.front().state == SLOT_STATE_GENERATING) {
+            if (params_base.mmproj_reclaim_compute && mctx && !mtmd_reclaim_compute(mctx)) {
+                SRV_WRN("%s", "vision compute reclamation unavailable\n");
+            }
+            if (!params_base.qwen4_reclaim_prefill && !params_base.qwen4_reclaim_mtp) {
+                return;
+            }
+            if (ctx_dft) {
+                llama_synchronize(ctx_dft);
+            }
+            if (ctx_mtp && ctx_mtp != ctx_dft) {
+                llama_synchronize(ctx_mtp);
+            }
+            if (params_base.qwen4_reclaim_mtp && ctx_mtp && ctx_mtp != ctx_dft) {
+                if (ctx_dft && llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                        !llama_reclaim_prefill_compute(ctx_dft)) {
+                    SRV_WRN("%s", "DFlash2 compute reclamation unavailable\n");
+                }
+                if (!llama_reclaim_prefill_compute(ctx_mtp)) {
+                    SRV_WRN("%s", "Qwen4 MTP compute reclamation unavailable\n");
+                } else {
+                    reclaim_before_prefill = true;
+                }
+            }
+            if (params_base.qwen4_reclaim_prefill) {
+                if (!llama_reclaim_prefill_compute(ctx_tgt)) {
+                    SRV_WRN("%s", "Qwen4 prefill compute reclamation unavailable\n");
+                } else {
+                    reclaim_before_prefill = true;
+                    SRV_INF("%s", "Qwen4 prefill compute buffers released\n");
+                }
+            }
+        }
     }
 
     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model

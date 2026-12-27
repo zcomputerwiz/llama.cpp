@@ -40,6 +40,8 @@ irm https://llama.app/install.ps1 | iex
 - Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
 - Build from source by cloning this repository - check out [our build guide](docs/build.md)
 
+> **Fork branch (`cuda-allreduce-p2p-loop`):** To build on Ubuntu with CUDA, Qwen4 loop/DFlash2 tensor-parallel optimizations, and reasoning-loop guardrails, clone `-b cuda-allreduce-p2p-loop`, build with `cmake -B build -DGGML_CUDA=ON && cmake --build build --config Release -j`, and see [Qwen4 server options](tools/server/README.md#qwen4-long-context-options).
+
 Once installed:
 
 ```sh

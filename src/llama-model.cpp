@@ -452,7 +452,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const llama_hparams & hparams = ud->model->hparams;
     const std::string tensor_name = tensor->name;
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
-        (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
+        (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0 && hparams.hc_low_rank == 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
 
     // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
@@ -467,6 +467,25 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
         }
         return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
+
+    if (tensor_name.find("meta_split0_") != std::string::npos) {
+        GGML_ASSERT(tensor->ne[0] % (int64_t) ud->n_devices == 0);
+        ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
+        const int64_t ne_shard = tensor->ne[0] / (int64_t) ud->n_devices;
+        for (size_t j = 0; j < ud->n_devices; j++) {
+            ss.ne[j] = ne_shard;
+        }
+        return ss;
+    }
+    if (tensor_name.find("meta_split1_") != std::string::npos) {
+        GGML_ASSERT(tensor->ne[1] % (int64_t) ud->n_devices == 0);
+        ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
+        const int64_t ne_shard = tensor->ne[1] / (int64_t) ud->n_devices;
+        for (size_t j = 0; j < ud->n_devices; j++) {
+            ss.ne[j] = ne_shard;
+        }
+        return ss;
     }
 
     static const std::regex pattern_q_weight        ("blk\\.\\d*\\.attn_q.weight");
@@ -490,6 +509,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_q_b_weight ("blk\\.\\d*\\.attn_q_b\\.weight");
     static const std::regex pattern_attn_kv_b_weight("blk\\.\\d*\\.attn_(k|v)_b\\.weight");
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
+    static const std::regex pattern_attn_q_clip     ("blk\\.\\d*\\.attn_q_clip\\.weight");
+    static const std::regex pattern_attn_rel        ("blk\\.\\d*\\.attn_rel\\.weight");
+    static const std::regex pattern_attn_rel_clip   ("blk\\.\\d*\\.attn_rel_clip\\.weight");
+    static const std::regex pattern_attn_sink_proj  ("blk\\.\\d*\\.attn_sink_proj\\.weight");
+    static const std::regex pattern_attn_kv_conv    ("blk\\.\\d*\\.attn_(k|v)_conv\\.weight");
+    static const std::regex pattern_attn_kv_conv_prj("blk\\.\\d*\\.attn_(k|v)_conv_proj\\.weight");
 
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
     static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a");
@@ -580,7 +605,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         } else if (tensor_name.substr(0, 6) == "cache_") {
             const size_t layer_index_start = tensor_name.find("_l", 6);
             GGML_ASSERT(layer_index_start != std::string::npos);
-            il = std::stoull(tensor_name.substr(layer_index_start + 2));
+            il = ud->model->layer_phys(std::stoull(tensor_name.substr(layer_index_start + 2)));
             prefix = "blk." + std::to_string(il) + ".";
             rotation = get_il_eff_kv(il) % ud->n_devices;
         } else {
@@ -692,6 +717,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         if (std::regex_match(tensor_name, pattern_attn_gate_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight", "ssm_out.weight");
         }
+        if (std::regex_match(tensor_name, pattern_attn_q_clip) ||
+                std::regex_match(tensor_name, pattern_attn_rel) ||
+                std::regex_match(tensor_name, pattern_attn_rel_clip) ||
+                std::regex_match(tensor_name, pattern_attn_sink_proj) ||
+                std::regex_match(tensor_name, pattern_attn_kv_conv) ||
+                std::regex_match(tensor_name, pattern_attn_kv_conv_prj)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+        }
         if (std::regex_match(tensor_name, pattern_ssm_dt) || std::regex_match(tensor_name, pattern_ssm_a)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
         }
@@ -706,7 +739,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 // the LFM2 shortconv block runs fully mirrored, so its conv state must be mirrored too
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED, "");
             }
-            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight", "attn_output.weight");
         }
         if (std::regex_match(tensor_name, pattern_ssm_conv1d)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight");
@@ -737,7 +770,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
         // output
         if (std::regex_match(tensor_name, pattern_output_weight)) {
-            if (is_dsv4) {
+            if (is_dsv4 || hparams.n_vocab_unpadded > 0) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
@@ -985,6 +1018,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 }
                 return {granularity_head};
             }
+            if (std::regex_match(tensor_name, pattern_attn_q_clip) ||
+                    std::regex_match(tensor_name, pattern_attn_rel_clip) ||
+                    std::regex_match(tensor_name, pattern_attn_sink_proj)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {granularity_head};
+            }
+            if (std::regex_match(tensor_name, pattern_attn_rel)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {granularity_head * hparams.n_relative};
+            }
 
             if (is_dsv4) {
                 if (std::regex_match(tensor_name, pattern_attn_q_b_weight)) {
@@ -1034,10 +1077,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_kv_weight) ||
                 std::regex_match(tensor_name, pattern_v_exps_weight) ||
                 std::regex_match(tensor_name, pattern_kv_bias) ||
-                std::regex_match(tensor_name, pattern_kv_cache)) {
+                std::regex_match(tensor_name, pattern_kv_cache) ||
+                std::regex_match(tensor_name, pattern_attn_kv_conv)) {
                 GGML_ASSERT(segments.size() == 1);
                 const bool is_v = tensor_name.find("attn_v") != std::string::npos || tensor_name.find("cache_v") != std::string::npos;
                 return {is_v ? granularity_v : granularity_kv};
+            }
+            if (std::regex_match(tensor_name, pattern_attn_kv_conv_prj)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {(granularity_kv / hparams.n_embd_head_k(il)) * hparams.n_shortconv_l_cache};
+            }
+            if (std::regex_match(tensor_name, pattern_r_cache)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {granularity_kv * (hparams.n_shortconv_l_cache - 1)};
+            }
+            if (std::regex_match(tensor_name, pattern_s_cache)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {granularity_v * (hparams.n_shortconv_l_cache - 1)};
             }
             if (std::regex_match(tensor_name, pattern_qkv_weight) || std::regex_match(tensor_name, pattern_qkv_bias)) {
                 // fused full attention layers need Q gate tensors handled like above:
@@ -1120,7 +1176,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         memset(split_state.ne, 0, sizeof(split_state.ne));
         split_state.nr[0] = 1;
         split_state.n_segments = 1;
-        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+        if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_NONE) {
+            const float * tensor_split = ud->model->tensor_split();
+            size_t j_owner = 0;
+            if (tensor_split != nullptr) {
+                for (size_t j = 1; j < ud->n_devices; j++) {
+                    if (tensor_split[j] > tensor_split[j_owner]) {
+                        j_owner = j;
+                    }
+                }
+            }
+            split_state.ne[j_owner] = 1;
+        } else if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
             GGML_ASSERT(tc.tensor_axis_0 != tensor);
             const ggml_backend_meta_split_state source_split_state = llama_meta_device_get_split_state(tc.tensor_axis_0, userdata);
             GGML_ASSERT(source_split_state.axis >= 0 && source_split_state.axis < GGML_MAX_DIMS);
@@ -2584,8 +2651,13 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    // keep token_embd on Meta() in tensor-parallel mode so MTP and draft contexts stay single-split
+    const buft_list_t * buft_list_input =
+        tn.tensor == LLM_TENSOR_TOKEN_EMBD && params.split_mode == LLAMA_SPLIT_MODE_TENSOR
+        ? pimpl->dev_output.buft_list
+        : pimpl->dev_input.buft_list;
     ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        hparams, &pimpl->cpu_buft_list, buft_list_input, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
@@ -2619,7 +2691,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             ne = gguf_get_tensor_ne(ml.metadata, tid);
         }
         ggml_tensor * s = ml.create_tensor(
-            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            hparams, &pimpl->cpu_buft_list, buft_list_input, pimpl->dev_output.buft_list, buft_list_layer,
             tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags);
         if (t != nullptr && s != nullptr) {
             if (s->type != GGML_TYPE_F32) {
@@ -3397,6 +3469,18 @@ int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
 }
 
+bool llama_model_dflash_has_mtp_prefix(const llama_model * model) {
+    return model && model->arch == LLM_ARCH_DFLASH && model->hparams.dflash_mtp_prefix_rank > 0;
+}
+
+bool llama_model_dflash_mask_consecutive(const llama_model * model) {
+    return model && model->hparams.dflash_mask_consecutive;
+}
+
+uint32_t llama_model_dflash_tail_slots(const llama_model * model) {
+    return model ? model->hparams.dflash_tail_slots : 0;
+}
+
 int32_t llama_model_n_head(const llama_model * model) {
     return model->hparams.n_head();
 }
@@ -3638,7 +3722,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
                 return LLAMA_ROPE_TYPE_MROPE;
             }
             // DSV4 and ML4 DSpark drafters use normal RoPE; legacy DFlash backbones are NeoX
-            return model->hparams.dsv4_hc_mult > 0 || model->hparams.n_lora_kv > 0 ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NEOX;
+            return (model->hparams.dsv4_hc_mult > 0 && model->hparams.hc_low_rank == 0) || model->hparams.n_lora_kv > 0 ? LLAMA_ROPE_TYPE_NORM : LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_SENSENOVA_U1:
         case LLM_ARCH_QWEN2VL:

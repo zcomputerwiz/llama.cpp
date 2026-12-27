@@ -1689,6 +1689,7 @@ struct llama_model_dflash : public llama_model_base {
         BACKBONE_DSV4,
         BACKBONE_DSV41,
         BACKBONE_MISTRAL_LARGE4,
+        BACKBONE_QWEN4_HC,
     };
 
     variant_type  variant  = VARIANT_DFLASH;
@@ -1701,9 +1702,11 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
     void load_tensors_lilicorr();
+    void load_tensors_dmtp_prefix();
     void load_tensors_layers_base();
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
+    void load_tensors_layers_qwen4_hc();
 
     template <bool is_enc>
     struct graph : public llm_graph_context {
@@ -1729,7 +1732,8 @@ struct llama_model_dflash : public llama_model_base {
         void          build_inject_ctx_mix();
         void          store_inject_kv(ggml_tensor * Kcur, ggml_tensor * Vcur, int il);
         ggml_tensor * build_inp_tokens();
-        ggml_tensor * build_layers(ggml_tensor * inp_tokens);
+        ggml_tensor * build_layers(ggml_tensor * inp_tokens, ggml_tensor * inp_mtp_state = nullptr);
+        ggml_tensor * build_layers_qwen4_hc(ggml_tensor * inp_tokens, ggml_tensor * inp_mtp_state);
         ggml_tensor * build_logits(ggml_tensor * cur);
         ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il);
     };
@@ -2815,7 +2819,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void post_arch_tensors(llama_model_loader & ml) override;
 
     int n_layer_phys() const override { return n_phys; }
-    int layer_phys(int il) const;
+    int layer_phys(int il) const override;
 
     int      n_phys     = 0;
     uint32_t core_start = 0;
@@ -3389,6 +3393,52 @@ struct llama_model_qwen4exp : public llama_model_base {
     // MTP draft head: one QSA block after the trunk, fed by the trunk's hc-wide residual
     struct graph_mtp : public graph {
         graph_mtp(const llm_graph_params & params);
+    };
+
+    // optional recurrent depth (Open-Channel v4 loop): the core [loop_start, loop_end) runs loop_passes times,
+    // later passes get their own cache slots after the physical layers and share the physical weights
+    void post_arch_tensors(llama_model_loader & ml) override;
+    bool shares_layer_weights() const override { return loop_passes > 1; }
+    void load_phys_tensors(llama_model_loader & ml);
+    int  layer_phys(int il) const override {
+        if (loop_passes <= 1 || loop_end <= loop_start || il < n_phys) {
+            return il;
+        }
+        const int n_slot = n_phys + (int) (loop_passes - 1) * (int) (loop_end - loop_start);
+        if (il >= n_slot) {
+            return n_phys + (il - n_slot);
+        }
+        return (int) loop_start + (il - n_phys) % (int) (loop_end - loop_start);
+    }
+    bool supports_loop_pp_skip() const override { return loop_no_pp && loop_passes > 1; }
+    void copy_loop_pp_state(llama_memory_i * memory) const override;
+
+    struct loop_mixer {
+        int il = -1;                  // physical layer the mixer runs before
+        ggml_tensor * norm  = nullptr; // [n_embd, hc], already 1 + w
+        ggml_tensor * mix_a = nullptr; // [hc*n_embd, rank]
+        ggml_tensor * mix_b = nullptr; // [rank, hc*n_embd]
+        ggml_tensor * gamma = nullptr; // [n_embd, hc, passes - 1], tanh folded
+        ggml_tensor * opd   = nullptr; // [n_embd, hc, passes - 1], 1 + tanh(.) folded
+    };
+
+    int      n_phys        = 0;
+    uint32_t loop_start    = 0;
+    uint32_t loop_end      = 0;
+    uint32_t loop_passes   = 1;
+    bool     loop_no_pp    = false;
+    float    loop_cd_omega = 0.0f;
+    ggml_tensor * loop_norm_s  = nullptr; // [n_embd, hc], already 1 + w
+    ggml_tensor * loop_norm_a  = nullptr;
+    ggml_tensor * loop_entry_a = nullptr; // [2*hc*n_embd, rank]
+    ggml_tensor * loop_entry_b = nullptr; // [rank, hc*n_embd]
+    ggml_tensor * loop_gs      = nullptr; // [n_embd, hc, passes - 1]
+    ggml_tensor * loop_gm      = nullptr; // [n_embd, hc, passes - 1]
+    std::vector<loop_mixer> loop_mixers;
+    llama_hparams hparams_file; // hparams as stored in the file, for loading the physical tensors
+
+    struct graph_loop : public graph {
+        graph_loop(const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

@@ -90,6 +90,10 @@ struct ggml_cuda_device_info {
 const ggml_cuda_device_info & ggml_cuda_info();
 
 bool ggml_cuda_pool_debug_enabled();
+bool ggml_cuda_qwen4_hc_mmq_enabled();
+bool ggml_cuda_qwen4_hc_fuse_enabled();
+int  ggml_cuda_moe_grouped_min();
+int  ggml_cuda_moe_grouped_glu_min();
 
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
@@ -196,6 +200,59 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    static constexpr size_t H2D_STAGE_CHUNK_BYTES = 512 * 1024;
+    static constexpr int    H2D_STAGE_NCHUNKS     = 4;
+    static constexpr size_t H2D_STAGE_MAX_COPY    = 256 * 1024;
+
+    char *       h2d_stage_buf = nullptr;
+    size_t       h2d_stage_off = 0;
+    int          h2d_stage_chunk = 0;
+    cudaEvent_t  h2d_stage_events[H2D_STAGE_NCHUNKS] = {};
+    bool         h2d_stage_chunk_active[H2D_STAGE_NCHUNKS] = {};
+    cudaStream_t h2d_stage_stream = nullptr;
+
+    void * stage_h2d(const void * data, size_t row_bytes, cudaStream_t s, size_t rows = 1, size_t pitch = 0) {
+        GGML_ASSERT(row_bytes && rows && rows <= H2D_STAGE_MAX_COPY / row_bytes);
+        const size_t size = row_bytes * rows;
+        if (h2d_stage_buf == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaMallocHost(&h2d_stage_buf, H2D_STAGE_CHUNK_BYTES * H2D_STAGE_NCHUNKS));
+            for (int i = 0; i < H2D_STAGE_NCHUNKS; ++i) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&h2d_stage_events[i], cudaEventDisableTiming));
+            }
+        }
+        if (h2d_stage_stream != nullptr && h2d_stage_stream != s) {
+            CUDA_CHECK(cudaStreamSynchronize(h2d_stage_stream));
+            for (int i = 0; i < H2D_STAGE_NCHUNKS; ++i) {
+                h2d_stage_chunk_active[i] = false;
+            }
+            h2d_stage_off = 0;
+        }
+        h2d_stage_stream = s;
+
+        const size_t padded = (size + 63) & ~size_t(63);
+        if (h2d_stage_off + padded > H2D_STAGE_CHUNK_BYTES) {
+            CUDA_CHECK(cudaEventRecord(h2d_stage_events[h2d_stage_chunk], s));
+            h2d_stage_chunk_active[h2d_stage_chunk] = true;
+            h2d_stage_chunk = (h2d_stage_chunk + 1) % H2D_STAGE_NCHUNKS;
+            if (h2d_stage_chunk_active[h2d_stage_chunk]) {
+                CUDA_CHECK(cudaEventSynchronize(h2d_stage_events[h2d_stage_chunk]));
+                h2d_stage_chunk_active[h2d_stage_chunk] = false;
+            }
+            h2d_stage_off = 0;
+        }
+        char * dst_host = h2d_stage_buf + size_t(h2d_stage_chunk) * H2D_STAGE_CHUNK_BYTES + h2d_stage_off;
+        if (rows == 1 || pitch == row_bytes) {
+            memcpy(dst_host, data, size);
+        } else {
+            for (size_t i = 0; i < rows; ++i) {
+                memcpy(dst_host + i * row_bytes, static_cast<const char *>(data) + i * pitch, row_bytes);
+            }
+        }
+        h2d_stage_off += padded;
+        return dst_host;
+    }
+
     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
     std::vector<ggml_tensor *> convert_written;
 
@@ -222,6 +279,7 @@ struct ggml_backend_cuda_context {
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
+    uint64_t cuda_graph_invalidation_gen = 0;
 
     // defined in ggml-cuda.cu, which includes graph.cuh
     ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());

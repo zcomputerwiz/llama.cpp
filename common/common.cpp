@@ -252,8 +252,8 @@ int32_t common_cpu_get_num_math() {
 
 #if defined(_WIN32)
 
-bool set_process_priority(enum ggml_sched_priority prio) {
-    if (prio == GGML_SCHED_PRIO_NORMAL) {
+bool set_process_priority(enum ggml_sched_priority prio, bool apply_normal) {
+    if (prio == GGML_SCHED_PRIO_NORMAL && !apply_normal) {
         return true;
     }
 
@@ -278,8 +278,8 @@ bool set_process_priority(enum ggml_sched_priority prio) {
 #include <sys/types.h>
 #include <sys/resource.h>
 
-bool set_process_priority(enum ggml_sched_priority prio) {
-    if (prio == GGML_SCHED_PRIO_NORMAL) {
+bool set_process_priority(enum ggml_sched_priority prio, bool apply_normal) {
+    if (prio == GGML_SCHED_PRIO_NORMAL && !apply_normal) {
         return true;
     }
 
@@ -714,7 +714,14 @@ bool string_parse_kv_override(const char * data, std::vector<llama_model_kv_over
         COM_ERR("%s: invalid type for KV override '%s'\n", __func__, data);
         return false;
     }
-    overrides.emplace_back(std::move(kvo));
+    const auto existing = std::find_if(overrides.begin(), overrides.end(), [&](const auto & item) {
+        return std::strcmp(item.key, kvo.key) == 0;
+    });
+    if (existing != overrides.end()) {
+        *existing = std::move(kvo);
+    } else {
+        overrides.emplace_back(std::move(kvo));
+    }
     return true;
 }
 
@@ -1793,6 +1800,33 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    if (ggml_backend_reg_t cuda_reg = ggml_backend_reg_by_name("CUDA")) {
+        const auto option_value = [](std::optional<bool> value) -> int {
+            return value.has_value() ? int(*value) : -1;
+        };
+        using set_qwen4_hc_fn = void (*)(int, int);
+        if (auto fn = (set_qwen4_hc_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_qwen4_hc_options_v2")) {
+            fn(option_value(params.qwen4_hc_mmq), option_value(params.qwen4_hc_fuse));
+        }
+        using set_ampere_options_fn = void (*)(int, int);
+        if (auto fn = (set_ampere_options_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_ampere_options")) {
+            fn(option_value(params.cuda_fa_stream_k_shared), option_value(params.cuda_ar_fuse_add));
+        }
+        using set_meta_graph_options_fn = void (*)(int, int, int);
+        if (auto fn = (set_meta_graph_options_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_meta_graph_options")) {
+            fn(option_value(params.cuda_meta_parallel_capture),
+               option_value(params.cuda_meta_prepare_warmup),
+               option_value(params.cuda_meta_prep_stats));
+        }
+        using set_moe_grouped_options_fn = void (*)(int, int);
+        if (auto fn = (set_moe_grouped_options_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_moe_grouped_options")) {
+            fn(params.cuda_moe_grouped_min, params.cuda_moe_grouped_glu_min);
+        }
+        using set_ar_peer_slots_fn = void (*)(bool);
+        if (auto fn = (set_ar_peer_slots_fn) ggml_backend_reg_get_proc_address(cuda_reg, "ggml_backend_cuda_set_ar_peer_slots")) {
+            fn(params.cuda_ar_peer_slots);
+        }
+    }
     common_moe_cache_fit(params);
 
     auto mparams = common_model_params_to_llama(params);
@@ -2171,15 +2205,19 @@ static void common_context_seq_add(llama_context * ctx, llama_seq_id seq_id, lla
     llama_memory_seq_add(mem, seq_id, p0, p1, delta);
 }
 
-void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft) {
+void common_memory::init(llama_context * ctx_tgt, llama_context * ctx_dft, llama_context * ctx_mtp) {
     this->ctx_tgt = ctx_tgt;
     this->ctx_dft = ctx_dft;
+    this->ctx_mtp = ctx_mtp;
 }
 
 void common_memory::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
     common_context_seq_rm(ctx_tgt, seq_id, p0, p1);
     if (ctx_dft) {
         common_context_seq_rm(ctx_dft, seq_id, p0, p1);
+    }
+    if (ctx_mtp) {
+        common_context_seq_rm(ctx_mtp, seq_id, p0, p1);
     }
 }
 
@@ -2188,12 +2226,18 @@ void common_memory::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, lla
     if (ctx_dft) {
         common_context_seq_cp(ctx_dft, seq_id_src, seq_id_dst, p0, p1);
     }
+    if (ctx_mtp) {
+        common_context_seq_cp(ctx_mtp, seq_id_src, seq_id_dst, p0, p1);
+    }
 }
 
 void common_memory::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos delta) const {
     common_context_seq_add(ctx_tgt, seq_id, p0, p1, delta);
     if (ctx_dft) {
         common_context_seq_add(ctx_dft, seq_id, p0, p1, delta);
+    }
+    if (ctx_mtp) {
+        common_context_seq_add(ctx_mtp, seq_id, p0, p1, delta);
     }
 }
 
@@ -2207,6 +2251,29 @@ void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adap
     }
 
     llama_set_adapters_lora(ctx, loras.data(), loras.size(), scales.data());
+}
+
+static bool common_draft_needs_mtp(const common_params & params) {
+    if (!params.speculative.has_dft()) {
+        return false;
+    }
+    const std::string & path = params.speculative.draft.mparams.path;
+    if (path.empty()) {
+        return false;
+    }
+    struct gguf_init_params gguf_params = {
+        /*.no_alloc = */ true,
+        /*.ctx      = */ nullptr,
+    };
+    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    if (!gguf_ctx) {
+        return false;
+    }
+    const int64_t key_id = gguf_find_key(gguf_ctx.get(), "dflash.mtp_prefix_rank");
+    if (key_id < 0 || gguf_get_kv_type(gguf_ctx.get(), key_id) != GGUF_TYPE_UINT32) {
+        return false;
+    }
+    return gguf_get_val_u32(gguf_ctx.get(), key_id) > 0;
 }
 
 struct llama_model_params common_model_params_to_llama(common_params & params) {
@@ -2243,7 +2310,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback           = params.load_progress_callback;
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
-    mparams.load_mtp                    = params.load_mtp || std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    mparams.load_mtp                    = params.load_mtp ||
+            std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end() ||
+            common_draft_needs_mtp(params);
 
     return mparams;
 }
@@ -2293,6 +2362,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.meta_mtp_cache    = params.meta_mtp_cache;
+    cparams.batch_candidates  = params.batch_candidates;
+    cparams.dflash_local_h_nextn = params.dflash_local_h_nextn;
+    cparams.dflash_meta_async_copy = params.dflash_meta_async_copy;
+    cparams.qwen4_indexer_indirect = params.qwen4_indexer_indirect;
+    cparams.qwen4_kv_bucket   = params.qwen4_kv_bucket;
+    cparams.qwen4_kv_lookahead = params.qwen4_kv_lookahead.has_value() ? (int8_t) int(*params.qwen4_kv_lookahead) : (int8_t) -1;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
