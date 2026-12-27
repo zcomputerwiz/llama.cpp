@@ -9310,6 +9310,10 @@ static void ggml_vk_preload_row_pipeline(ggml_backend_vk_context * ctx, vk_conte
 
 static vk_pipeline ggml_vk_mat_vec_row_pipeline(const vk_device & device, const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * dst) {
     // For one column the other shaders are a little faster, but products of the same input need the same format of the activations.
+    // For small M, NUM_ROWS=32 launches too few workgroups to fill the GPU.
+    if (a->type == GGML_TYPE_Q8_0 && a->ne[1] <= 512) {
+        return nullptr;
+    }
     const bool has_reordered = device->weight_order_version != 0;
     if ((b->ne[1] == 1 && !has_reordered) || !ggml_vk_mat_vec_supports_q8_x8(a, b, dst)) {
         return nullptr;
