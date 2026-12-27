@@ -4545,7 +4545,52 @@ struct test_l2_norm_batch : public test_case {
 #pragma optimize("", off)
 #endif
 
+// DFlash2 two-tap dynamic convolution, including a partial last CUDA block.
+struct test_dflash_conv : public test_case {
+    int64_t width;
+    int64_t rows;
+    int side;
+    bool project;
+
+    test_dflash_conv(int64_t width, int64_t rows, int side, bool project = false) : width(width), rows(rows), side(side), project(project) {}
+
+    std::string vars() override { return VARS_TO_STR4(width, rows, side, project); }
+    std::string op_desc(ggml_tensor *) override { return "DFLASH_CONV"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return project ? 5e-4 : 1e-12; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t groups = width/16;
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows);
+        ggml_tensor * base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 2, 2);
+        ggml_tensor * coeff = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, groups, 2, 2, rows);
+        ggml_tensor * selected = ggml_view_4d(ctx, coeff, 1, groups, 2, rows,
+                coeff->nb[0], coeff->nb[1], coeff->nb[3], side*coeff->nb[2]);
+        ggml_tensor * weights = ggml_add(ctx, ggml_repeat_4d(ctx, selected, 16, groups, 2, rows),
+                ggml_reshape_4d(ctx, ggml_view_1d(ctx, base, 2*width, side*base->nb[2]), 16, groups, 2, 1));
+        ggml_tensor * blocks = ggml_reshape_3d(ctx, x, width, rows, 1);
+        ggml_tensor * prev = ggml_view_3d(ctx, blocks, width, rows - 1, 1, blocks->nb[1], blocks->nb[2], 0);
+        ggml_tensor * padded = ggml_pad_ext(ctx, prev, 0, 0, 1, 0, 0, 0, 0, 0);
+        auto term = [&](int tap, ggml_tensor * input) {
+            return ggml_mul(ctx, ggml_view_2d(ctx, weights, width, rows, weights->nb[3], tap*weights->nb[2]),
+                    ggml_reshape_2d(ctx, input, width, rows));
+        };
+        ggml_tensor * conv = ggml_add(ctx, term(0, blocks), term(1, padded));
+        if (side == 1) {
+            return ggml_add(ctx, conv, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, rows));
+        }
+        if (project) {
+            return ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, width, 512), conv);
+        }
+        return conv;
+    }
+};
+
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    test_cases.emplace_back(new test_dflash_conv(6656, 16, 0));
+    test_cases.emplace_back(new test_dflash_conv(432, 2, 1));
+    test_cases.emplace_back(new test_dflash_conv(6656, 13, 0, true));
+    test_cases.emplace_back(new test_dflash_conv(6656, 16, 0, true));
 
     // fused relu + sqr (squared ReLU)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
@@ -4637,6 +4682,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_few_group(type, 2048, n, { 1024, 64, 64, 1024 }));
         }
     }
+    // Two full feed-forward projections and a partial final tile in an otherwise aligned group.
+    test_cases.emplace_back(new test_mul_mat_few_group(GGML_TYPE_Q4_K, 6656, 16, { 9984, 9984, 0, 0 }));
+    test_cases.emplace_back(new test_mul_mat_few_group(GGML_TYPE_Q4_K, 2048, 13, { 2048, 128, 128, 2047 }));
     for (int64_t k : { 256, 2048, 6656 }) {
         for (int64_t n : { 10, 16 }) {
             test_cases.emplace_back(new test_mul_mat_few_group(GGML_TYPE_Q4_K, k, n, { 2048,  128, 128, 2048 }));

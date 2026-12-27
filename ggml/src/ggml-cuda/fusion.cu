@@ -18,6 +18,7 @@
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "quantize.cuh"
+#include "quantize-mmq-few.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2823,7 +2824,141 @@ static bool ggml_cuda_try_fuse_rms_norm_add_rms_norm(ggml_backend_cuda_context *
     return true;
 }
 
+// Two causal taps, with one dynamic coefficient per group of 16 channels.
+template<bool pack>
+static __global__ void dflash_conv_2(const float * x, const float * coeff, const float * base, float * dst, int width, int rows, int4 * packed, const float * residual) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (i >= width) {
+        return;
+    }
+    float value = 0.0f;
+    if (row < rows) {
+        const int idx = row*width + i;
+        const int group = (row*4*width + i)/16;
+        const float w0 = coeff[group] + base[i];
+        const float w1 = coeff[group + width/16] + base[i + width];
+        // Preserve the separate rounding of the two products before the add.
+        value = __fmul_rn(w0, x[idx]) + __fmul_rn(w1, row ? x[idx - width] : 0.0f);
+        if constexpr (!pack) {
+            if (residual) {
+                value += residual[idx];
+            }
+        }
+        dst[idx] = value;
+    }
+    if constexpr (pack) {
+        // Incomplete column groups need zero rows in the packed buffer only.
+        quantize_mmq_few_store_q4_K(value, packed, i, row, gridDim.y/MMQ_FEW_NCOLS);
+    }
+}
+
+static int ggml_cuda_try_fuse_dflash_conv(ggml_backend_cuda_context * ctx, const ggml_cgraph * graph, int i) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_DFLASH_CONV");
+        return env && atoi(env) != 0;
+    }();
+    if (!enabled || i + 14 > graph->n_nodes) {
+        return 0;
+    }
+    const auto n = graph->nodes + i;
+    const ggml_op ops[] = {
+        GGML_OP_REPEAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_VIEW,
+        GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW,
+        GGML_OP_PAD, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_ADD,
+    };
+    for (int j = 0; j < 14; ++j) {
+        if (n[j]->op != ops[j] || n[j]->type != GGML_TYPE_F32 ||
+                (j < 13 && (n[j]->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+            return 0;
+        }
+    }
+    for (int j : { 0, 3, 7, 10, 12, 13 }) {
+        if (!(n[j]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            return 0;
+        }
+    }
+    const ggml_tensor * coeff = n[0]->src[0];
+    const ggml_tensor * base = n[2];
+    const ggml_tensor * x = n[6];
+    const ggml_tensor * dst = n[13];
+    const int64_t width = x->ne[0];
+    const int64_t rows = x->ne[1];
+    if (width <= 0 || width > 65536 || width % 16 || rows < 2 || rows > 64 || !ggml_is_matrix(x) ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(dst) || !ggml_are_same_shape(x, dst) ||
+            coeff->type != GGML_TYPE_F32 || coeff->ne[0] != 1 || coeff->ne[1] != width/16 ||
+            coeff->ne[2] != 2 || coeff->ne[3] != rows || coeff->nb[1] != sizeof(float) ||
+            coeff->nb[2] != width/16*sizeof(float) || coeff->nb[3] != width/4*sizeof(float) ||
+            base->ne[0] != 16 || base->ne[1] != width/16 || base->ne[2] != 2 || base->ne[3] != 1 ||
+            !ggml_is_contiguous(base) || n[0]->ne[0] != 16 || !ggml_are_same_shape(n[0], n[3]) ||
+            n[0]->ne[1] != width/16 || n[0]->ne[2] != 2 || n[0]->ne[3] != rows || !ggml_is_contiguous(n[3])) {
+        return 0;
+    }
+    // The first five nodes build the tap weights. The two products use the input and its left-padded prefix.
+    if (n[2]->src[0] != n[1] || n[3]->src[0] != n[0] || n[3]->src[1] != base ||
+            x->src[0] != n[5] || n[9]->src[0] != n[5] || n[9]->data != x->data ||
+            !ggml_is_contiguous(n[9]) || !ggml_is_matrix(n[9]) || n[9]->ne[0] != width || n[9]->ne[1] != rows - 1 ||
+            n[10]->src[0] != n[9] || n[11]->src[0] != n[10] || !ggml_are_same_shape(n[10], x) ||
+            !ggml_are_same_shape(n[11], x) || dst->src[0] != n[7] || dst->src[1] != n[12]) {
+        return 0;
+    }
+    for (int j = 0; j < 9; ++j) {
+        if (n[10]->op_params[j] != (j == 2)) {
+            return 0;
+        }
+    }
+    for (int tap = 0; tap < 2; ++tap) {
+        const auto w = n[4 + 4*tap];
+        const auto term = n[7 + 5*tap];
+        if (w->src[0] != n[3] || w->data != (float *) n[3]->data + tap*width ||
+                w->nb[0] != sizeof(float) || w->nb[1] != 2*width*sizeof(float) ||
+                !ggml_are_same_shape(w, x) || term->src[0] != w || term->src[1] != n[6 + 5*tap]) {
+            return 0;
+        }
+    }
+    // Only the weights and the input block have two consumers. No intermediate may escape.
+    for (int j = 0; j < 13; ++j) {
+        if (ggml_node_get_use_count(graph, i + j) != (j == 3 || j == 5 ? 2 : 1)) {
+            return 0;
+        }
+    }
+    for (auto src : { x, coeff, base }) {
+        if (ggml_cuda_tensors_overlap(dst, src)) {
+            return 0;
+        }
+    }
+    static const bool pack = [] {
+        const char * env = getenv("GGML_CUDA_DFLASH_CONV_PACK");
+        return env && atoi(env) != 0;
+    }();
+    int4 * packed = pack && width % QK_K == 0 ? ggml_cuda_mmq_few_src1_dst(*ctx, graph, i + 14, dst) : nullptr;
+    // Output convolutions can write the residual sum if the intermediate has no other reader.
+    const float * residual = nullptr;
+    if (pack && !packed && i + 14 < graph->n_nodes && n[14]->op == GGML_OP_ADD && n[14]->src[0] == dst &&
+            (n[14]->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_node_has_n_uses(graph, i + 13, 1)) {
+        const ggml_tensor * sum = n[14];
+        const ggml_tensor * rhs = sum->src[1];
+        if (sum->type == GGML_TYPE_F32 && rhs->type == GGML_TYPE_F32 &&
+                ggml_are_same_shape(dst, rhs) && ggml_is_contiguous(sum) && ggml_is_contiguous(rhs) &&
+                !ggml_cuda_tensors_overlap(sum, x) && !ggml_cuda_tensors_overlap(sum, coeff) &&
+                !ggml_cuda_tensors_overlap(sum, base) && (sum->data == rhs->data || !ggml_cuda_tensors_overlap(sum, rhs))) {
+            residual = (const float *) rhs->data;
+            dst = sum;
+        }
+    }
+    const dim3 grid((width + 255)/256, packed ? GGML_PAD(rows, MMQ_FEW_NCOLS) : rows);
+    auto kernel = packed ? dflash_conv_2<true> : dflash_conv_2<false>;
+    kernel<<<grid, 256, 0, ctx->stream()>>>(
+        (const float *) x->data, (const float *) coeff->data, (const float *) base->data, (float *) dst->data, width, rows, packed, residual);
+    return residual ? 14 : 13;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->op == GGML_OP_REPEAT) {
+        if (int skip = ggml_cuda_try_fuse_dflash_conv(cuda_ctx, cgraph, i)) {
+            return skip;
+        }
+    }
     if (ggml_cuda_try_fuse_rms_norm_add_rms_norm(cuda_ctx, cgraph, i)) {
         return 4;
     }

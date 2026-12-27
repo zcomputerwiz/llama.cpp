@@ -58,6 +58,12 @@ Using `-sm tensor --spec-type draft-dflash2` selects the dual-GPU defaults. Use 
 
 If a GPU does not answer the other one within about a second, for example because another program blocks it, the server fails the current requests, turns GPU polling off, and keeps running.
 
+On Ampere GA10x, grouped Q4_K projections with 9 to 16 columns use a specialized CUDA kernel when all matrices end on a 32-row tile boundary and each block computes a complete tile. Disable it with `--no-cuda-mmq-few-whole` or `GGML_CUDA_MMQ_FEW_WHOLE=0`. Single projections, partial tiles and split reductions retain their existing paths.
+
+Use `--cuda-dflash-conv` to fuse two-tap DFlash2 convolutions on CUDA, or `--no-cuda-dflash-conv` to disable the fusion. The equivalent environment setting is `GGML_CUDA_DFLASH_CONV=1` or `0`. The fused path handles a single block of 2 to 64 tokens with 16 channels per group. Other layouts use the regular graph.
+
+The experimental `--cuda-dflash-conv-pack` enables the convolution and folds eligible Q4_K input packing and residual additions into it. An explicit `--no-cuda-dflash-conv` takes precedence. Use `--cuda-dflash-conv --no-cuda-dflash-conv-pack` for convolution alone. With environment variables, set both `GGML_CUDA_DFLASH_CONV=1` and `GGML_CUDA_DFLASH_CONV_PACK=1`.
+
 CUDA runtime and graph environment switches apply to the process at startup. Restart the server to change them. Existing environment settings take precedence over automatic values. Explicit command-line switches override those settings. Peer access for model buffers and direct AllReduce transfers are separate options.
 
 For Qwen4-35B-A3B on two Windows RTX 3090s, eligible eight-row verifier graphs fork Q8_0 shared expert projections onto a second stream by default (`GGML_CUDA_META_SHARED_BRANCH=1`). The log reports the number of captured branches on each GPU. Other shapes retain the original schedule. Use `--no-cuda-meta-shared-branch` (or set `GGML_CUDA_META_SHARED_BRANCH=0`) for the serial schedule.

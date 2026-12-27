@@ -3204,6 +3204,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.tensor_dflash_defaults = value; }
     ).set_startup());
     add_opt(common_arg(
+        {"--cuda-dflash-conv"}, {"--no-cuda-dflash-conv"},
+        "fuse two-tap DFlash2 convolutions on CUDA",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_DFLASH_CONV"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-dflash-conv-pack"}, {"--no-cuda-dflash-conv-pack"},
+        "also fuse Q4_K input packing and residual additions with --cuda-dflash-conv",
+        [](common_params & params, bool value) {
+            params.startup_env["GGML_CUDA_DFLASH_CONV_PACK"] = value ? "1" : "0";
+            if (value) {
+                params.startup_env.emplace("GGML_CUDA_DFLASH_CONV", "1");
+            }
+        }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-mmq-few-whole"}, {"--no-cuda-mmq-few-whole"},
+        "specialize complete tiles in grouped CUDA Q4_K projections (default: enabled)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_MMQ_FEW_WHOLE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--cuda-p2p"}, {"--no-cuda-p2p"},
         "enable CUDA peer access for model buffers",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_P2P"] = value ? "1" : ""; }

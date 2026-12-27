@@ -3,6 +3,8 @@
 #include "ggml-backend.h"
 #include "llama-impl.h"
 
+#include <cstdlib>
+
 void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
 
@@ -76,6 +78,11 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     }
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
+    }
+    // Keep the output projection ahead of the two-tap convolution so its ops stay together.
+    const char * fuse_conv = std::getenv("GGML_CUDA_DFLASH_CONV");
+    if (side == 1 && kernel_size == 2 && group_size == 16 && n_blocks == 1 && fuse_conv && std::atoi(fuse_conv)) {
+        ggml_build_forward_expand(g.gf, hidden);
     }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);

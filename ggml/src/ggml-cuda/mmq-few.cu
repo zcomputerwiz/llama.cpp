@@ -1599,7 +1599,7 @@ static __device__ __forceinline__ mmq_few_mat mmq_few_get_mat(const mmq_few_mats
 }
 
 // nmats: 1 or MMQ_FEW_MAX_MATS, unused matrices have tile0 = INT32_MAX
-template <ggml_type type, int ncg, int nwarps, int nmats>
+template <ggml_type type, int ncg, int nwarps, int nmats, bool whole = false>
 __launch_bounds__(nwarps*WARP_SIZE, 1)
 static __global__ void mul_mat_q_few_even(
         const mmq_few_mats mats, const int4 * __restrict__ y, float * __restrict__ tmp,
@@ -1616,20 +1616,22 @@ static __global__ void mul_mat_q_few_even(
     extern __shared__ char data_mmq_few[];
     char * ring = data_mmq_few + threadIdx.y*MMQ_FEW_EVEN_NSTAGES*nbytes_stage;
 
-    const int iu_begin = mmq_few_even_begin(ntiles*nunits, gridDim.x, blockIdx.x);
-    const int iu_end   = mmq_few_even_begin(ntiles*nunits, gridDim.x, blockIdx.x + 1);
+    const int iu_begin = whole ? 0 : mmq_few_even_begin(ntiles*nunits, gridDim.x, blockIdx.x);
+    const int iu_end   = whole ? nunits : mmq_few_even_begin(ntiles*nunits, gridDim.x, blockIdx.x + 1);
 
-    // iu counts the units of all tiles
+    // Whole blocks use tile-local unit indices. Split blocks can cross matrix boundaries.
     auto load_stage = [&](const int stage, const int iu) {
         const unsigned int dst_stage = ggml_cuda_cvta_generic_to_shared(ring + stage*nbytes_stage);
-        const mmq_few_mat mat = mmq_few_get_mat<nmats>(mats, iu / nunits);
-        const int    row0 = (iu / nunits - mat.tile0)*nrows;
-        const char * xs   = mat.x + int64_t(iu % nunits)*unit_size;
+        const int tile_idx = whole ? int(blockIdx.x) : iu / nunits;
+        const mmq_few_mat mat = mmq_few_get_mat<nmats>(mats, tile_idx);
+        const int    row0 = (tile_idx - mat.tile0)*nrows;
+        const char * xs   = mat.x + int64_t(whole ? iu : iu % nunits)*unit_size;
 #pragma unroll
         for (int c0 = 0; c0 < nrows*nchunks; c0 += WARP_SIZE) {
             const int i  = (c0 + threadIdx.x) / nchunks;
             const int ic = (c0 + threadIdx.x) % nchunks;
-            cp_async_cg_16<0>(dst_stage + i*unit_size + 16*ic, xs + int64_t(min(row0 + i, mat.nrows_x - 1))*mat.stride_row_x + 16*ic);
+            const int row = whole ? row0 + i : min(row0 + i, mat.nrows_x - 1);
+            cp_async_cg_16<whole ? 64 : 0>(dst_stage + i*unit_size + 16*ic, xs + int64_t(row)*mat.stride_row_x + 16*ic);
         }
     };
 
@@ -1637,7 +1639,7 @@ static __global__ void mul_mat_q_few_even(
     auto load_y = [&](const int iu) {
 #pragma unroll
         for (int c = 0; c < ncg; ++c) {
-            mmq_few_load_y(yf[c], y + (int64_t(iu % nunits)*ncg + c)*MMQ_FEW_Q8_1_INT4);
+            mmq_few_load_y(yf[c], y + (int64_t(whole ? iu : iu % nunits)*ncg + c)*MMQ_FEW_Q8_1_INT4);
         }
     };
 
@@ -1652,8 +1654,8 @@ static __global__ void mul_mat_q_few_even(
     }
 
     for (int it = iu_begin / nunits; it*nunits < iu_end; ++it) {
-        const int  iu_tile  = min((it + 1)*nunits, iu_end);
-        const bool complete = iu_tile == (it + 1)*nunits;
+        const int  iu_tile  = whole ? nunits : min((it + 1)*nunits, iu_end);
+        const bool complete = whole || iu_tile == (it + 1)*nunits;
 
         float sum[nmt][ncg][4] = {{{0.0f}}};
         for (; iu < iu_tile; iu += nwarps) {
@@ -1681,7 +1683,9 @@ static __global__ void mul_mat_q_few_even(
         // The ring still has copies in flight, so the reduction over the warps has its own shared memory.
         float * sum_flat = &sum[0][0][0];
         float * buf_sum  = (float *) (data_mmq_few + nwarps*MMQ_FEW_EVEN_NSTAGES*nbytes_stage);
-        __syncthreads();
+        if constexpr (!whole) {
+            __syncthreads();
+        }
         if (threadIdx.y > 0) {
 #pragma unroll
             for (int i = 0; i < nsum; ++i) {
@@ -1697,8 +1701,9 @@ static __global__ void mul_mat_q_few_even(
             sum_flat[i % nsum] += buf_sum[i*WARP_SIZE + threadIdx.x];
         }
 
-        const mmq_few_mat mat = mmq_few_get_mat<nmats>(mats, it);
-        const int row0 = (it - mat.tile0)*nrows;
+        const int tile_idx = whole ? int(blockIdx.x) : it;
+        const mmq_few_mat mat = mmq_few_get_mat<nmats>(mats, tile_idx);
+        const int row0 = (tile_idx - mat.tile0)*nrows;
 #pragma unroll
         for (int l = 0; l < nsum; ++l) {
             const int i = l/(4*ncg)*MMQ_FEW_NROWS + tile<16, 8, int>::get_i(l % 4);
@@ -1776,6 +1781,23 @@ static void launch_mul_mat_q_few_even(ggml_backend_cuda_context & ctx, ggml_tens
 
     constexpr int nbytes_shared = nwarps*MMQ_FEW_EVEN_NSTAGES*MMQ_FEW_EVEN_NROWS*mmq_few_unit_size(type) +
         (nwarps - 1)*ncg*MMQ_FEW_NCOLS*MMQ_FEW_EVEN_NROWS*int(sizeof(float));
+    if constexpr (nmats > 1) {
+        static const bool enabled = [] {
+            const char * env = std::getenv("GGML_CUDA_MMQ_FEW_WHOLE");
+            return !env || std::atoi(env) != 0;
+        }();
+        // The unclamped loads require every matrix in the group to end on a tile boundary.
+        bool whole = enabled && !fixup;
+        for (int i = 0; i < nmms && whole; ++i) {
+            whole = mats.m[i].nrows_x % MMQ_FEW_EVEN_NROWS == 0;
+        }
+        if (whole) {
+            CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few_even<type, ncg, nwarps, nmats, true>), nbytes_shared);
+            mul_mat_q_few_even<type, ncg, nwarps, nmats, true><<<nblocks, dim3(WARP_SIZE, nwarps, 1), nbytes_shared, stream>>>(
+                mats, src1_q, nullptr, nunits, ncols, ntiles);
+            return;
+        }
+    }
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few_even<type, ncg, nwarps, nmats>), nbytes_shared);
     mul_mat_q_few_even<type, ncg, nwarps, nmats><<<nblocks, dim3(WARP_SIZE, nwarps, 1), nbytes_shared, stream>>>(
         mats, src1_q, tmp.get(), nunits, ncols, ntiles);
