@@ -4640,6 +4640,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         for (uint32_t reordered : { 0, 1 }) \
         ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_cols[TYPE][reordered], "mul_mat_vec_" #NAME "_q8_x8_cols", mul_mat_vec_ ## NAME ## _q8_x8_cols_len, mul_mat_vec_ ## NAME ## _q8_x8_cols_data, \
                                 "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {32, 16, 1}, {128, 32, 16, 64 / 16, reordered}, 1, true, true, 32);
+        CREATE_MAT_VEC_COLS(GGML_TYPE_Q8_0,    q8_0)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q2_0,    q2_0)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q2_K,    q2_k)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q3_K,    q3_k)

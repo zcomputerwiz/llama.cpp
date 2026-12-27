@@ -42,7 +42,7 @@ const uint SPLIT = BLOCK_SIZE / NUM_ROWS;
 #define SCALE_STEPS 2
 #endif
 
-#if !defined(DATA_A_Q2_K) && !defined(DATA_A_Q3_K) && !defined(DATA_A_Q2_0) && !defined(DATA_A_IQ4_XS)
+#if !defined(DATA_A_Q2_K) && !defined(DATA_A_Q3_K) && !defined(DATA_A_Q2_0) && !defined(DATA_A_IQ4_XS) && !defined(DATA_A_Q8_0)
 #define UINT_SUMS
 #define SUM_TYPE uint
 #else
@@ -181,6 +181,19 @@ void unpack32(const uint e) {
 void unpack_block() {
     d.x = unpackHalf2x16(w[0]).x;
     REPEAT8(unpack32);
+}
+#elif defined(DATA_A_Q8_0)
+void unpack_block() {
+    d.x = 1.0;
+    FOR(j, 8) {
+        scales[j] = unpackHalf2x16(w[34 * j / 4] >> (16 * (j % 2))).x;
+        FOR(f, 2) {
+            FOR(k, 4) {
+                const uint o = 34 * j + 16 * f + 4 * k + 2;
+                q[2 * j + f][k] = o % 4 == 0 ? w[o / 4] : (w[o / 4] >> 16) | (w[o / 4 + 1] << 16);
+            }
+        }
+    }
 }
 #elif defined(DATA_A_Q2_0)
 void unpack_step(const uint i) {
@@ -354,7 +367,7 @@ void add_block(const uint part, const uint first_col) {
 #else
         float r = s[c];
 #endif
-#if !defined(DATA_A_IQ4_XS) && !defined(DATA_A_Q2_0) // their scales contain it
+#if !defined(DATA_A_IQ4_XS) && !defined(DATA_A_Q2_0) && !defined(DATA_A_Q8_0) // their scales contain it
         r *= d.x;
 #endif
 #if defined(DATA_A_Q2_K) || defined(DATA_A_Q4_K)
