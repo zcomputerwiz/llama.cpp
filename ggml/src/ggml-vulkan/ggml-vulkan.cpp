@@ -1423,7 +1423,8 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     }
 
     if (ggml_vk_fa_avoid_spills(device) && D % 64 == 0 && (n_rows > 8 ? hsk <= 128 || n_kv >= 1024 : n_rows > 4 && n_kv >= 1024) &&
-        (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_Q8_0) && (v_type == GGML_TYPE_F16 || v_type == GGML_TYPE_Q8_0)) {
+        (k_type == GGML_TYPE_F16 || k_type == GGML_TYPE_Q8_0 || k_type == GGML_TYPE_Q4_0) &&
+        (v_type == GGML_TYPE_F16 || v_type == GGML_TYPE_Q8_0 || v_type == GGML_TYPE_Q4_0)) {
         vk_fa_tuning_params tile = result;
         tile.subgroup_size  = 32;
         tile.block_rows     = n_rows > 8 ? 16 : 8;
@@ -2957,7 +2958,27 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     for (auto &fa : device->pipeline_flash_attn_f32_f16) {
         if (fa.first.path == FA_SCALAR_BCAST) {
-            ggml_vk_create_pipeline(device, fa.second, "flash_attn_bcast", flash_attn_bcast_len, flash_attn_bcast_data, "main", 10,
+            const char * bcast_name = "flash_attn_bcast";
+            const char * bcast_data = flash_attn_bcast_data;
+            size_t bcast_len = flash_attn_bcast_len;
+            if (fa.first.k_type == GGML_TYPE_Q8_0 && fa.first.v_type == GGML_TYPE_Q8_0) {
+                bcast_name = "flash_attn_bcast_q8_0_q8_0";
+                bcast_data = flash_attn_bcast_q8_0_q8_0_data;
+                bcast_len  = flash_attn_bcast_q8_0_q8_0_len;
+            } else if (fa.first.k_type == GGML_TYPE_Q8_0 && fa.first.v_type == GGML_TYPE_Q4_0) {
+                bcast_name = "flash_attn_bcast_q8_0_q4_0";
+                bcast_data = flash_attn_bcast_q8_0_q4_0_data;
+                bcast_len  = flash_attn_bcast_q8_0_q4_0_len;
+            } else if (fa.first.k_type == GGML_TYPE_Q4_0 && fa.first.v_type == GGML_TYPE_Q8_0) {
+                bcast_name = "flash_attn_bcast_q4_0_q8_0";
+                bcast_data = flash_attn_bcast_q4_0_q8_0_data;
+                bcast_len  = flash_attn_bcast_q4_0_q8_0_len;
+            } else if (fa.first.k_type == GGML_TYPE_Q4_0 && fa.first.v_type == GGML_TYPE_Q4_0) {
+                bcast_name = "flash_attn_bcast_q4_0_q4_0";
+                bcast_data = flash_attn_bcast_q4_0_q4_0_data;
+                bcast_len  = flash_attn_bcast_q4_0_q4_0_len;
+            }
+            ggml_vk_create_pipeline(device, fa.second, bcast_name, bcast_len, bcast_data, "main", 10,
                                     sizeof(vk_flash_attn_push_constants), {fa.first.Br, 1, 1},
                                     get_fa_spec_constants(device, fa.first), 1, true, true, fa.first.subgroup_size);
         }
@@ -11745,9 +11766,16 @@ static bool ggml_vk_fa_use_bcast(const vk_device & device, const ggml_tensor * d
     const ggml_tensor * v    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     const int64_t heads = q->ne[2] / k->ne[2];
+    const bool kv_f16_ok = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
+    static const bool disable_bcast_q = getenv("GGML_VK_FA_DISABLE_BCAST_Q") != nullptr;
+    const bool kv_q_ok = !disable_bcast_q && device->integer_dot_product && device->integer_dot_signed && device->subgroup_clustered &&
+                         (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) &&
+                         (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0) &&
+                         (k->nb[1] % 4 == 0 && k->nb[2] % 4 == 0 && k->nb[3] % 4 == 0) &&
+                         (v->nb[1] % 4 == 0 && v->nb[2] % 4 == 0 && v->nb[3] % 4 == 0);
     return ggml_vk_fa_avoid_spills(device) && device->fp16 && device->subgroup_size_control && device->subgroup_require_full_support &&
            device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32 && device->subgroup_arithmetic && device->subgroup_ballot && device->subgroup_vote &&
-           k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && k->ne[0] == 128 && v->ne[0] == 128 &&
+           (kv_f16_ok || kv_q_ok) && k->ne[0] == 128 && v->ne[0] == 128 &&
            k->ne[2] == v->ne[2] && heads * k->ne[2] == q->ne[2] && (!mask || mask->ne[2] == 1) &&
            k->ne[3] == q->ne[3] && v->ne[3] == q->ne[3] && (!mask || mask->ne[3] == 1 || mask->ne[3] == q->ne[3]) &&
            // 16 rows (heads x tokens) use the same K and V
@@ -11876,7 +11904,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
     vk_fa_fp8_sel fp8 = ggml_vk_fa_fp8_select(ctx, q, k, v, mask, dst, KV, qk_ratio, f32acc, !kv_rows || rows_compact,
                                                is_dense_kv_cache(k) && is_dense_kv_cache(v));
-    const bool use_bcast = ggml_vk_fa_use_bcast(ctx->device, dst) && tensor_aligned_with(q, 16) && tensor_aligned_with(k, 16) && tensor_aligned_with(v, 16);
+    const uint32_t kv_bcast_align = (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16) ? 16 : 4;
+    const bool use_bcast = ggml_vk_fa_use_bcast(ctx->device, dst) && tensor_aligned_with(q, 16) && tensor_aligned_with(k, kv_bcast_align) && tensor_aligned_with(v, kv_bcast_align);
     // gated to AMD, except RDNA4, which regressed in benchmarks
     const bool kv_raw_strided = (rows_compact && (kv_raw || fp8.mode != FA_FP8_NONE) && (HSK % 8) == 0 && (HSV % 8) == 0) ||
                                 (ctx->device->vendor_id == VK_VENDOR_ID_AMD &&
@@ -11909,7 +11938,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return pipeline && CEIL_DIV(n_el, pipeline->wg_denoms[0]) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
     };
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
-    const bool use_dequant_kv = (fp8.mode == FA_FP8_NONE || kv_rows) &&
+    static const bool disable_dequant_kv = getenv("GGML_VK_FA_DISABLE_DEQUANT_KV") != nullptr;
+    const bool use_dequant_kv = !disable_dequant_kv && (fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
