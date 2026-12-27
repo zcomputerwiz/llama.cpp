@@ -4210,10 +4210,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                  disable_robustness, require_full_subgroups, required_subgroup_size, true);
     };
 
-#define OCP_DMMV_SHADERS(NAME, REDUC) (device->ocp_fp4 ? NAME ## _ocp[REDUC] : NAME[REDUC])
+#define OCP_DMMV_SHADERS(NAME, REDUC) (*(device->ocp_fp4 ? &NAME ## _ocp[REDUC] : &NAME[REDUC]))
 
-#define FP8_DMMV_SHADERS(NAME, REDUC) (device->float8_native ? NAME ## _native[REDUC] : NAME[REDUC])
-#define BF16_DMMV_SHADERS(NAME, REDUC) (device->bf16_native ? NAME ## _native[REDUC] : NAME[REDUC])
+#define FP8_DMMV_SHADERS(NAME, REDUC) (*(device->float8_native ? &NAME ## _native[REDUC] : &NAME[REDUC]))
+#define BF16_DMMV_SHADERS(NAME, REDUC) (*(device->bf16_native ? &NAME ## _native[REDUC] : &NAME[REDUC]))
 
     for (uint32_t w = 0; w < DMMV_WG_SIZE_COUNT; ++w) {
         const uint32_t wg_size_subgroup   = (w == DMMV_WG_SIZE_SUBGROUP) ? subgroup_size : (subgroup_size * 4);
@@ -19561,7 +19561,7 @@ static void ggml_vk_compile_mul_mat_shaders(ggml_backend_vk_context * ctx, const
             pipeline = ggml_vk_mat_vec_pipeline(ctx, node, false, quantize_y);
         } else if (path == VK_MUL_MAT_MAT && ggml_vk_can_use_mmq(ctx->device, node)) {
             const auto * map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, node->src[0]->type, GGML_TYPE_Q8_1, ggml_prec_get_acc(node), false, false, node->type);
-            pipeline = map ? ggml_vk_guess_matmul_pipeline_map(ctx, *map, node->ne[0], node->ne[1], false, false, false) : nullptr;
+            pipeline = map ? ggml_vk_guess_matmul_pipeline_map(ctx, *map, GGML_TYPE_Q8_1, node->ne[0], node->ne[1], false, false, false) : nullptr;
         }
         if (!pipeline) {
             continue;
