@@ -1373,9 +1373,10 @@ protected:
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
         {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            // drafts that also have layers without a window (e.g. for Qwen4) need the features of the whole prompt
+            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0 &&
+                llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
             if (is_swa_bounded) {
-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
             }
         }
