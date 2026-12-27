@@ -480,6 +480,9 @@ private:
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
     llama_context * ctx_parent = nullptr;
 
+    // this model or the one of ctx_parent uses split mode tensor, a block draft of such a target runs on a single device
+    bool tensor_split = false;
+
     // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
     bool sched_child = false;
 

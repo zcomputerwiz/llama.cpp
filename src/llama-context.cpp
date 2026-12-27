@@ -258,6 +258,9 @@ llama_context::llama_context(
     // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
     ctx_parent = params.ctx_other;
 
+    tensor_split = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR ||
+        (ctx_parent != nullptr && ctx_parent->get_model().split_mode() == LLAMA_SPLIT_MODE_TENSOR);
+
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
         if (params.ctx_other == nullptr) {
@@ -1037,7 +1040,7 @@ llama_context * llama_context::sched_shared_parent() const {
 
     // the meta backend (split mode tensor) keeps the per-device tensors of a graph in the compute buffer and recycles them
     // when it builds another graph, so every allocation in a shared buffer would force both contexts to rebuild their graphs
-    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || parent->get_model().split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (tensor_split) {
         LLAMA_LOG_INFO("%s: split mode tensor, not sharing the parent compute buffers\n", __func__);
         return nullptr;
     }
@@ -1313,7 +1316,7 @@ void llama_context::sched_reserve() {
                                 return llama_sampler_backend_can_cache_graph(entry.second);
                             });
         // other split modes use graph_slots
-        gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+        gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel && tensor_split &&
                            (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp || gf_cache_muse) &&
                            (gf_cache_meta_mtp || gf_cache_muse || total_compute_bytes <= (size_t) 96 * 1024 * 1024);
         gf_cache_meta = gf_cache_enabled && has_meta;
@@ -4001,7 +4004,7 @@ void llama_context::graph_slot_select(uint32_t n_tokens, bool embd) {
     constexpr size_t   n_slots_max  = 8; // each scheduler reserves about 100 MB for the split inputs
 
     // pipeline parallelism and the MoE cache keep state in the scheduler or in the compute buffers
-    if (graph_reuse_disable || cparams.pipeline_parallel || cparams.training || moe_cache || model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+    if (graph_reuse_disable || cparams.pipeline_parallel || cparams.training || moe_cache || tensor_split) {
         return;
     }
 
