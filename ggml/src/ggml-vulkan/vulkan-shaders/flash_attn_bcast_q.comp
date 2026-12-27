@@ -10,6 +10,8 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
 
 #include "types.glsl"
 #include "flash_attn_base.glsl"
@@ -95,21 +97,21 @@ void load_q4_block_k(uint row_word, uint b, out float scale, out uint qs[4]) {
 }
 
 // Load 4 elements for a lane (elements 4*lane .. 4*lane+3) from a V row.
+// Uses subgroupShuffleUp within each 8-lane block so each lane loads only 1 word instead of 3.
 f16vec4 load_v_lane(uint row_word, uint lane) {
     const uint b = lane >> 3;
     const uint w = lane & 7u;
+    const bool even_b = (b & 1u) == 0u;
 #ifdef V_Q4_0
     const uint base = row_word + (b >> 1) * 9u;
-    float vd;
-    uint packed;
     const uint qi = w & 3u;
-    if ((b & 1u) == 0u) {
-        vd = unpackHalf2x16(data_v[base]).x;
-        packed = (data_v[base + qi] >> 16) | (data_v[base + qi + 1u] << 16);
-    } else {
-        vd = unpackHalf2x16(data_v[base + 4u]).y;
-        packed = data_v[base + 5u + qi];
-    }
+    const uint cur = data_v[base + (even_b ? 1u : 5u) + qi];
+    const uint head = (w == 0u) ? data_v[base + (even_b ? 0u : 4u)] : 0u;
+    const uint head_bcast = subgroupShuffle(head, b * 8u);
+    const uint prev = subgroupShuffleUp(cur, 1u);
+    const uint packed = even_b ? (((qi == 0u ? head_bcast : prev) >> 16) | (cur << 16)) : cur;
+    const vec2 hd = unpackHalf2x16(head_bcast);
+    const float vd = even_b ? hd.x : hd.y;
     const uint nibs = (w < 4u) ? (packed & 0x0f0f0f0fu) : ((packed >> 4) & 0x0f0f0f0fu);
     const int s = q4_sub8(nibs);
     return f16vec4(
@@ -120,15 +122,13 @@ f16vec4 load_v_lane(uint row_word, uint lane) {
     ) * float16_t(vd);
 #else
     const uint base = row_word + (b >> 1) * 17u;
-    float vd;
-    uint packed;
-    if ((b & 1u) == 0u) {
-        vd = unpackHalf2x16(data_v[base]).x;
-        packed = (data_v[base + w] >> 16) | (data_v[base + w + 1u] << 16);
-    } else {
-        vd = unpackHalf2x16(data_v[base + 8u]).y;
-        packed = data_v[base + 9u + w];
-    }
+    const uint cur = data_v[base + (even_b ? 1u : 9u) + w];
+    const uint head = (w == 0u) ? data_v[base + (even_b ? 0u : 8u)] : 0u;
+    const uint head_bcast = subgroupShuffle(head, b * 8u);
+    const uint prev = subgroupShuffleUp(cur, 1u);
+    const uint packed = even_b ? (((w == 0u ? head_bcast : prev) >> 16) | (cur << 16)) : cur;
+    const vec2 hd = unpackHalf2x16(head_bcast);
+    const float vd = even_b ? hd.x : hd.y;
     const int s = int(packed);
     return f16vec4(
         float16_t(bitfieldExtract(s, 0, 8)),
