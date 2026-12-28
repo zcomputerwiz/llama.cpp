@@ -229,9 +229,15 @@ llama_kv_cache::llama_kv_cache(
 
         if (offload) {
             auto * dev = model.dev_layer(il);
-            buft = ggml_backend_dev_buffer_type(dev);
-
-            dev_name = ggml_backend_dev_name(dev);
+            static const bool kv_full_host = getenv("LLAMA_KV_FULL_HOST") != nullptr;
+            if (kv_full_host && !hparams.is_swa(il) && name_tag[0] == '\0') {
+                auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+                buft = host_buft ? host_buft : ggml_backend_cpu_buffer_type();
+                dev_name = ggml_backend_buft_name(buft);
+            } else {
+                buft = ggml_backend_dev_buffer_type(dev);
+                dev_name = ggml_backend_dev_name(dev);
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
