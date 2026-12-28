@@ -39,6 +39,8 @@ LLAMA_API int32_t llama_decode_dflash_greedy_n_finish(struct llama_context * ctx
 // Only the candidate IDs and scores in each row are valid after a lattice read. The padding is unspecified.
 LLAMA_API int32_t llama_decode_dflash_lattice_start(struct llama_context * ctx, struct llama_batch_ext * batch);
 LLAMA_API int32_t llama_decode_dflash_lattice_finish(struct llama_context * ctx);
+// On success with selected set, nextn contains three 16-element int32 arrays: parents, depths and token IDs.
+LLAMA_API int32_t llama_decode_dflash_tree_start(struct llama_context * ctx, struct llama_batch_ext * batch, bool * selected);
 
 // Prepare a single-ubatch token verification decode ahead of launching, then patch token IDs and compute.
 LLAMA_API bool llama_decode_prepare(struct llama_context * ctx, const struct llama_batch_ext * batch);

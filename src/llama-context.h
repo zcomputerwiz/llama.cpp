@@ -182,6 +182,7 @@ struct llama_context {
         bool adaptive = false;
         bool fixed_eight = false;
         bool lattice_only = false;
+        bool tree = false;
     };
     int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy,
                dflash_selection * selection = nullptr);
@@ -646,9 +647,22 @@ private:
         llama_ubatch             ubatch        = {};
         llm_graph_result *       res           = nullptr;
 
-        // inputs that the draft tree changes, looked up while the draft runs
-        ggml_tensor *            t_pos         = nullptr;
-        ggml_tensor *            t_causal[2]   = {};
+        // Resolve the destinations while the draft runs. Only the values depend on the tree.
+        struct patch {
+            ggml_tensor * tensor = nullptr;
+            ggml_backend_t backend = nullptr;
+            size_t offset = 0;
+            size_t size = 0;
+
+            void write(const void * data) const {
+                if (backend) {
+                    ggml_backend_tensor_set_async(backend, tensor, data, offset, size);
+                } else if (tensor) {
+                    ggml_backend_tensor_set(tensor, data, offset, size);
+                }
+            }
+        };
+        patch tokens, positions, causal, causal_swa;
     };
     verify_prep_state verify_prep;
 };

@@ -2,7 +2,7 @@
 #include "../src/llama-ext.h"
 
 #include "common.h"
-#include "dflash-tree-mlp.h"
+#include "ggml-dflash-tree-mlp.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
@@ -2089,6 +2089,8 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
     int32_t async_n_selected = 0;
     bool    async_active     = false;
     bool    async_is_tree    = false;
+    bool    async_gpu_tree   = false;
+    bool    logged_gpu_tree  = false;
     bool    last_was_ngram   = false;
     float   ngram_ema        = 0.80f;
     uint64_t n_ngram_bypass  = 0;
@@ -2688,7 +2690,15 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         }
 
         if (tree) {
-            const int32_t ret = llama_decode_dflash_lattice_start(params.ctx_dft, batch.get());
+            static const bool gpu_tree = [] {
+                const auto * enabled = std::getenv("LLAMA_MUSE_GPU_TREE");
+                const auto * mlp = std::getenv("LLAMA_MUSE_TREE_MLP");
+                return enabled && std::atoi(enabled) && mlp && std::atoi(mlp);
+            }();
+            async_gpu_tree = false;
+            const int32_t ret = gpu_tree && !get_conf_rec_file() ?
+                    llama_decode_dflash_tree_start(params.ctx_dft, batch.get(), &async_gpu_tree) :
+                    llama_decode_dflash_lattice_start(params.ctx_dft, batch.get());
             if (ret != 0) {
                 LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
                 return COMMON_SPECULATIVE_DRAFT_ASYNC_COMPLETED;
@@ -2738,7 +2748,21 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
             // The embedding getter synchronizes the draft context.
             const float * lattice = llama_get_embeddings_nextn(params.ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
-            build_draft_tree_from_lattice(lattice, 0, params.n_max + 1, dparams[0]);
+            if (async_gpu_tree) {
+                draft_tree.n_nodes = 16;
+                std::memcpy(draft_tree.parents, lattice, sizeof(draft_tree.parents));
+                std::memcpy(draft_tree.depths, lattice + 16, sizeof(draft_tree.depths));
+                std::memcpy(draft_tree.tokens, lattice + 32, sizeof(draft_tree.tokens));
+                draft_tree.tokens[0] = dparams[0].id_last;
+                dparams[0].result->assign(draft_tree.tokens + 1, draft_tree.tokens + 16);
+                conf_rec_valid = false;
+                if (!logged_gpu_tree) {
+                    SPC_INF("CUDA tree selected (%d nodes)\n", draft_tree.n_nodes);
+                    logged_gpu_tree = true;
+                }
+            } else {
+                build_draft_tree_from_lattice(lattice, 0, params.n_max + 1, dparams[0]);
+            }
             return;
         }
         dparams[0].result->clear();

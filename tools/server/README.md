@@ -63,6 +63,8 @@ On Ampere GA10x, grouped Q4_K projections with 9 to 16 columns use a specialized
 
 Use `--muse-tree-early` to queue the DFlash2 KV projections for all 16 Muse tree nodes before synchronizing the target. The server keeps only the accepted path after sampling. This requires a single sequence, asynchronous tree drafting and early device updates. It can change draft proposals and generated text. The default is off. Disable with `--no-muse-tree-early` or set `LLAMA_MUSE_TREE_EARLY=0` before startup.
 
+Use `--muse-gpu-tree` to score candidates and build the 16-node Muse verification tree on CUDA. The server copies the selected tokens, parents and depths to the host (192 bytes per round). This experimental option requires asynchronous tree drafting, the learned scoring model and a single CUDA selector output. Other configurations and confidence recording use the CPU builder. Floating-point rounding and tied scores can change the selected tree. Disable with `--no-muse-gpu-tree` (default).
+
 Muse DFlash builds eligible single-sequence, 16-token non-causal attention masks on device by default. Use `--no-dflash-device-mask` or set `LLAMA_DFLASH_DEVICE_MASK=0` to restore host mask construction. Use `--dflash-device-mask` to enable it explicitly.
 
 For a single 16-token DFlash2 tree with 16 candidates per position on CUDA, the server reads only the candidate IDs and scores from each row. Use `--no-dflash-narrow-read` or set `LLAMA_DFLASH_NARROW_READ=0` to copy the full padded rows.

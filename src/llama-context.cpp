@@ -3526,6 +3526,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                         selection->selected = select(select_backend, lattice, reinterpret_cast<int32_t *>(embd_nextn_out), selection->steps);
                     }
                 }
+                if (selection && selection->tree && !masked && offset == 0 && n_rows == 16 && n_rows == n_tokens_all &&
+                        ubatch.n_seqs_unq == 1 && model.arch == LLM_ARCH_DFLASH && hparams.dflash_selector_top_k == 16 &&
+                        llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2) {
+                    using tree_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *);
+                    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_h));
+                    const auto tree = reg ? reinterpret_cast<tree_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_tree")) : nullptr;
+                    selection->selected = tree && tree(backend_h, t_h_nextn, reinterpret_cast<int32_t *>(embd_nextn_out));
+                }
                 if (!selection || !selection->selected) {
                     // The tree reads 16 IDs and a 16 x 16 score matrix. Keep its row stride and skip the padding.
                     constexpr size_t payload = (16 + 16*16)*sizeof(float);
@@ -6595,20 +6603,40 @@ bool llama_context::decode_prepare(const llama_batch_ext & batch_inp) {
     verify_prep.mctx          = std::move(mctx);
     verify_prep.ubatch        = ubatch;
     verify_prep.res           = res;
-    verify_prep.t_pos         = ggml_graph_get_tensor(res->get_gf(), "inp_pos");
-    verify_prep.t_causal[0]   = t_causal;
-    verify_prep.t_causal[1]   = t_causal_swa;
+    const auto prepare_patch = [&](ggml_tensor * tensor, size_t count, bool tail = false) {
+        verify_prep_state::patch patch;
+        if (tensor && (!tail || tensor->ne[0] >= (int64_t) count)) {
+            patch.tensor  = tensor;
+            patch.backend = ggml_backend_sched_get_tensor_backend(active_sched(), tensor);
+            patch.size    = count*ggml_element_size(tensor);
+            patch.offset  = tail ? (tensor->ne[0] - count)*ggml_element_size(tensor) : 0;
+        }
+        return patch;
+    };
+    verify_prep.tokens     = prepare_patch(res->get_inp_tokens(), n_tokens_all);
+    verify_prep.positions  = prepare_patch(ggml_graph_get_tensor(res->get_gf(), "inp_pos"), n_tokens_all);
+    verify_prep.causal     = prepare_patch(t_causal,     2*n_tokens_all, true);
+    verify_prep.causal_swa = prepare_patch(t_causal_swa, 2*n_tokens_all, true);
     return true;
 }
 
-int32_t llama_decode_dflash_lattice_start(llama_context * ctx, llama_batch_ext * batch) {
+int32_t llama_decode_dflash_tree_start(llama_context * ctx, llama_batch_ext * batch, bool * selected) {
     static const bool narrow = [] {
         const char * value = std::getenv("LLAMA_DFLASH_NARROW_READ");
         return !value || std::atoi(value) != 0;
     }();
     llama_context::dflash_selection selection{0};
     selection.lattice_only = narrow;
-    return ctx->decode(*batch, llama_loop_prefill_mode::legacy, &selection);
+    selection.tree = selected != nullptr;
+    const int32_t ret = ctx->decode(*batch, llama_loop_prefill_mode::legacy, &selection);
+    if (selected) {
+        *selected = selection.selected;
+    }
+    return ret;
+}
+
+int32_t llama_decode_dflash_lattice_start(llama_context * ctx, llama_batch_ext * batch) {
+    return llama_decode_dflash_tree_start(ctx, batch, nullptr);
 }
 
 int32_t llama_decode_dflash_lattice_finish(llama_context * ctx) {
@@ -6628,54 +6656,20 @@ int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens,
         GGML_ASSERT(n_tokens <= 32);
         std::memcpy(prep.ubatch.pos, pos, (size_t) n_tokens * sizeof(llama_pos));
         // each node sees itself and its ancestors, parents come before their children
-        uint32_t mask[32] = {};
-        for (int32_t i = 0; i < n_tokens; ++i) {
-            mask[i] = 1u << i;
-            if (parents[i] >= 0 && parents[i] < i) {
-                mask[i] |= mask[parents[i]];
-            }
-        }
-
-        if (ggml_tensor * t_pos = prep.t_pos) {
-            const size_t nbytes = (size_t) n_tokens * sizeof(int32_t);
-            ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(active_sched(), t_pos);
-            if (bk) {
-                ggml_backend_tensor_set_async(bk, t_pos, pos, 0, nbytes);
-            } else {
-                ggml_backend_tensor_set(t_pos, pos, 0, nbytes);
-            }
-        }
         int32_t tail[64];
         for (int32_t i = 0; i < n_tokens; ++i) {
-            tail[i]            = pos[i];
-            tail[n_tokens + i] = (int32_t) mask[i];
-        }
-        for (ggml_tensor * t_cp : prep.t_causal) {
-            if (t_cp) {
-                const int64_t nk = t_cp->ne[0] - 2 * n_tokens;
-                if (nk >= 0) {
-                    const size_t off    = (size_t) nk * sizeof(int32_t);
-                    const size_t nbytes = (size_t) (2 * n_tokens) * sizeof(int32_t);
-                    ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(active_sched(), t_cp);
-                    if (bk) {
-                        ggml_backend_tensor_set_async(bk, t_cp, tail, off, nbytes);
-                    } else {
-                        ggml_backend_tensor_set(t_cp, tail, off, nbytes);
-                    }
-                }
+            uint32_t mask = 1u << i;
+            if (parents[i] >= 0 && parents[i] < i) {
+                mask |= (uint32_t) tail[n_tokens + parents[i]];
             }
+            tail[i] = pos[i];
+            tail[n_tokens + i] = (int32_t) mask;
         }
+        prep.positions.write(pos);
+        prep.causal.write(tail);
+        prep.causal_swa.write(tail);
     }
-
-    if (ggml_tensor * t_tok = prep.res->get_inp_tokens()) {
-        const size_t nbytes = (size_t) n_tokens * ggml_element_size(t_tok);
-        ggml_backend_t bk = ggml_backend_sched_get_tensor_backend(active_sched(), t_tok);
-        if (bk) {
-            ggml_backend_tensor_set_async(bk, t_tok, tokens, 0, nbytes);
-        } else {
-            ggml_backend_tensor_set(t_tok, tokens, 0, nbytes);
-        }
-    }
+    prep.tokens.write(tokens);
 
     if (layer_inp_dev && ev_layer_inp_read && ev_layer_inp_read_recorded) {
         ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());

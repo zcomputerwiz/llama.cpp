@@ -1,0 +1,155 @@
+// One warp scores each of the four children considered per expansion.
+#include "ggml-dflash-tree-mlp.h"
+
+namespace dflash_tree_cuda {
+
+struct weights {
+    float mu[12], sd[12], a[12][64], b[64], c[64][32], d[32], e[32];
+    constexpr weights() : mu{}, sd{}, a{}, b{}, c{}, d{}, e{} {
+        using namespace dflash_tree_mlp;
+        for (int i = 0; i < 12; ++i) {
+            mu[i] = dflash_tree_mlp::mu[i];
+            sd[i] = dflash_tree_mlp::sd[i];
+        }
+        for (int i = 0; i < 64; ++i) {
+            b[i] = b0[i];
+            for (int k = 0; k < 12; ++k) a[k][i] = w0[i*12+k];
+        }
+        for (int i = 0; i < 32; ++i) {
+            d[i] = b1[i];
+            e[i] = w2[i];
+            for (int k = 0; k < 64; ++k) c[k][i] = w1[i*64+k];
+        }
+    }
+};
+static __device__ const weights w{};
+
+static __device__ __forceinline__ float sum(float x) {
+#pragma unroll
+    for (int i = 16; i; i >>= 1) x += __shfl_xor_sync(0xffffffff, x, i);
+    return x;
+}
+
+static __device__ __forceinline__ int best(float x, int id) {
+#pragma unroll
+    for (int i = 16; i; i >>= 1) {
+        const float y = __shfl_xor_sync(0xffffffff, x, i);
+        const int other = __shfl_xor_sync(0xffffffff, id, i);
+        if (y > x || (y == x && other < id)) {
+            x = y;
+            id = other;
+        }
+    }
+    return id;
+}
+
+static __device__ __forceinline__ float mlp(const float * feat, int lane, const float * col) {
+    float x = w.b[lane], y = w.b[lane+32];
+#pragma unroll
+    for (int k = 0; k < 12; ++k) {
+        const float z = (feat[k] - w.mu[k]) / w.sd[k];
+        x += w.a[k][lane] * z;
+        y += w.a[k][lane+32] * z;
+    }
+    x /= 1.0f + __expf(-x);
+    y /= 1.0f + __expf(-y);
+    float h = w.d[lane];
+#pragma unroll
+    for (int k = 0; k < 32; ++k) h += col[k] * __shfl_sync(0xffffffff, x, k);
+#pragma unroll
+    for (int k = 0; k < 32; ++k) h += col[k+32] * __shfl_sync(0xffffffff, y, k);
+    const float logit = sum(w.e[lane] * (h / (1.0f + __expf(-h)))) + dflash_tree_mlp::b2;
+    return 1.0f / (1.0f + __expf(-logit));
+}
+
+struct edge {
+    float score, reach;
+    int parent, depth, candidate;
+};
+
+static __global__ void build(const float * lattice, int stride, int32_t * result) {
+    __shared__ edge queue[64], nodes[16];
+    __shared__ int order[16];
+    const int tid = threadIdx.x, lane = tid % 32, child = tid / 32;
+    float col[64];
+#pragma unroll
+    for (int i = 0; i < 64; ++i) col[i] = w.c[i][lane];
+    if (tid == 0) nodes[0] = {1.0f, 1.0f, -1, 0, 0};
+    __syncthreads();
+    for (int step = 0; step < 15; ++step) {
+        const edge parent = nodes[step];
+        const int depth = parent.depth + 1;
+        const float * row = lattice + depth*stride + 16 + parent.candidate*16;
+        // The inactive lanes must contribute zero to the feature mean.
+        const float raw = lane < 16 ? row[lane] : 0.0f;
+        const float val = isfinite(raw) ? raw : -1e9f;
+        int rank = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float other = __shfl_sync(0xffffffff, val, i);
+            rank += other > val || (other == val && i < lane);
+        }
+        const int index = __ffs(__ballot_sync(0xffffffff, rank == child && lane < 16)) - 1;
+        const int first = __ffs(__ballot_sync(0xffffffff, rank == 0 && lane < 16)) - 1;
+        const int next = __ffs(__ballot_sync(0xffffffff, rank == 1 && lane < 16)) - 1;
+        const float high = __shfl_sync(0xffffffff, val, first);
+        const float second = __shfl_sync(0xffffffff, val, next);
+        const float mean = sum(val) / 16;
+        const float diff = lane < 16 ? val - mean : 0.0f;
+        const float sd = sqrtf(sum(diff*diff) / 16) + 1e-6f;
+        const float ex = lane < 16 ? __expf(val-high) : 0.0f;
+        const float pr = ex / sum(ex);
+        const float ent = -sum(pr * __logf(fmaxf(pr, 1e-12f)));
+        const float p = __shfl_sync(0xffffffff, pr, index);
+        const float sc = __shfl_sync(0xffffffff, val, index);
+        const float feat[12] = {p, __logf(fmaxf(p, 1e-6f)), sc, sc-high, (sc-mean)/sd, high-second,
+                                ent, child/15.0f, depth/15.0f, parent.reach, __logf(fmaxf(parent.reach, 1e-6f)), sd};
+        const float score = parent.score * mlp(feat, lane, col);
+        // Each expansion adds four candidates and removes the winner.
+        if (lane == 0) queue[step*3 + child] = {score, parent.reach*p, step, depth, index};
+        __syncthreads();
+        if (child == 0) {
+            const int last = step*3 + 3;
+            const float a = lane <= last ? queue[lane].score : -INFINITY;
+            const float b = lane+32 <= last ? queue[lane+32].score : -INFINITY;
+            const int pick = best(fmaxf(a,b), b > a ? lane+32 : lane);
+            __syncwarp();
+            if (lane == 0) {
+                nodes[step+1] = queue[pick];
+                queue[pick] = queue[last];
+            }
+        }
+        __syncthreads();
+    }
+    // Rank by depth, preserving insertion order for siblings.
+    if (tid < 16) {
+        int rank = 0;
+        const edge node = nodes[tid];
+        for (int i = 0; i < 16; ++i) {
+            rank += nodes[i].depth < node.depth || (nodes[i].depth == node.depth && i < tid);
+        }
+        order[tid] = rank;
+        __syncwarp(0xffff);
+        result[rank] = tid ? order[node.parent] : -1;
+        result[rank+16] = node.depth;
+        result[rank+32] = tid ? (int) lattice[node.depth*stride + node.candidate] : 0;
+    }
+}
+} // namespace dflash_tree_cuda
+
+static bool ggml_backend_cuda_dflash_tree(ggml_backend_t backend, const ggml_tensor * lattice, int32_t * output) {
+    if (!ggml_backend_is_cuda(backend) || !ggml_is_matrix(lattice) || !ggml_is_contiguous(lattice) ||
+            lattice->type != GGML_TYPE_F32 || lattice->ne[0] < 272 || lattice->ne[1] != 16 || !lattice->buffer) {
+        return false;
+    }
+    auto * ctx = (ggml_backend_cuda_context *) backend->context;
+    if (lattice->buffer->buft != ggml_backend_cuda_buffer_type(ctx->device)) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_pool_alloc<int32_t> result(ctx->pool(), 48);
+    dflash_tree_cuda::build<<<1, 128, 0, ctx->stream()>>>((const float *) lattice->data, (int) lattice->ne[0], result.ptr);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(output, result.ptr, 48*sizeof(int32_t), cudaMemcpyDeviceToHost, ctx->stream()));
+    return true;
+}

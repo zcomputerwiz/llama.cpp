@@ -3350,6 +3350,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_DEVICE_MASK"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--muse-gpu-tree"}, {"--no-muse-gpu-tree"},
+        "build the learned 16-node Muse draft tree on CUDA (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_GPU_TREE"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--muse-tree-early"}, {"--no-muse-tree-early"},
         "queue all 16 Muse tree KV projections before target synchronization (experimental, default: disabled)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_TREE_EARLY"] = value ? "1" : "0"; }
