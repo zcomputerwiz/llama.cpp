@@ -3529,10 +3529,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                 if (selection && selection->tree && !masked && offset == 0 && n_rows == 16 && n_rows == n_tokens_all &&
                         ubatch.n_seqs_unq == 1 && model.arch == LLM_ARCH_DFLASH && hparams.dflash_selector_top_k == 16 &&
                         llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2) {
-                    using tree_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *);
+                    using tree_fn = bool (*)(ggml_backend_t, const ggml_tensor *, ggml_backend_buffer_t &, int32_t *);
                     auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_h));
                     const auto tree = reg ? reinterpret_cast<tree_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_tree")) : nullptr;
-                    selection->selected = tree && tree(backend_h, t_h_nextn, reinterpret_cast<int32_t *>(embd_nextn_out));
+                    auto result = buf_dflash_tree.get();
+                    selection->selected = tree && tree(backend_h, t_h_nextn, result, reinterpret_cast<int32_t *>(embd_nextn_out));
+                    if (result != buf_dflash_tree.get()) {
+                        buf_dflash_tree.reset(result);
+                    }
                 }
                 if (!selection || !selection->selected) {
                     // The tree reads 16 IDs and a 16 x 16 score matrix. Keep its row stride and skip the padding.
@@ -6671,11 +6675,21 @@ int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens,
     }
     prep.tokens.write(tokens);
 
+    const ggml_status status = decode_submit_verify(prep);
+    return decode_finish_verify(prep, status, pos, parents);
+}
+
+ggml_status llama_context::decode_submit_verify(const verify_prep_state & prep) {
     if (layer_inp_dev && ev_layer_inp_read && ev_layer_inp_read_recorded) {
         ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
     }
 
-    const ggml_status status = graph_compute(prep.res->get_gf(), prep.ubatch.n_tokens > 1);
+    return graph_compute(prep.res->get_gf(), prep.ubatch.n_tokens > 1);
+}
+
+int llama_context::decode_finish_verify(const verify_prep_state & prep, ggml_status status,
+        const llama_pos * pos, const int32_t * parents) {
+    const int32_t n_tokens = (int32_t) prep.n_tokens_all;
 
     // the graph has all its inputs, so the cells can follow after the launch
     if (pos && parents) {

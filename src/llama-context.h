@@ -603,6 +603,7 @@ private:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
     // ordered with the reader context like the layer input buffer
     ggml_context_ptr        ctx_h_nextn_dev;
+    ggml_backend_buffer_ptr buf_dflash_tree;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;
     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
@@ -664,5 +665,9 @@ private:
         };
         patch tokens, positions, causal, causal_swa;
     };
+    ggml_status decode_submit_verify(const verify_prep_state & prep);
+    int decode_finish_verify(const verify_prep_state & prep, ggml_status status,
+            const llama_pos * pos, const int32_t * parents);
+
     verify_prep_state verify_prep;
 };

@@ -137,7 +137,7 @@ static __global__ void build(const float * lattice, int stride, int32_t * result
 }
 } // namespace dflash_tree_cuda
 
-static bool ggml_backend_cuda_dflash_tree(ggml_backend_t backend, const ggml_tensor * lattice, int32_t * output) {
+static bool ggml_backend_cuda_dflash_tree(ggml_backend_t backend, const ggml_tensor * lattice, ggml_backend_buffer_t & result, int32_t * output) {
     if (!ggml_backend_is_cuda(backend) || !ggml_is_matrix(lattice) || !ggml_is_contiguous(lattice) ||
             lattice->type != GGML_TYPE_F32 || lattice->ne[0] < 272 || lattice->ne[1] != 16 || !lattice->buffer) {
         return false;
@@ -147,9 +147,16 @@ static bool ggml_backend_cuda_dflash_tree(ggml_backend_t backend, const ggml_ten
         return false;
     }
     ggml_cuda_set_device(ctx->device);
-    ggml_cuda_pool_alloc<int32_t> result(ctx->pool(), 48);
-    dflash_tree_cuda::build<<<1, 128, 0, ctx->stream()>>>((const float *) lattice->data, (int) lattice->ne[0], result.ptr);
+    constexpr size_t result_size = 48*sizeof(int32_t);
+    if (!result) {
+        result = ggml_backend_buft_alloc_buffer(lattice->buffer->buft, result_size);
+    }
+    if (!result || result->buft != lattice->buffer->buft) {
+        return false;
+    }
+    auto * device_result = static_cast<int32_t *>(ggml_backend_buffer_get_base(result));
+    dflash_tree_cuda::build<<<1, 128, 0, ctx->stream()>>>((const float *) lattice->data, (int) lattice->ne[0], device_result);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaMemcpyAsync(output, result.ptr, 48*sizeof(int32_t), cudaMemcpyDeviceToHost, ctx->stream()));
+    CUDA_CHECK(cudaMemcpyAsync(output, device_result, result_size, cudaMemcpyDeviceToHost, ctx->stream()));
     return true;
 }
