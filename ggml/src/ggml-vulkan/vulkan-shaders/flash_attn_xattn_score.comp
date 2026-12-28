@@ -1,0 +1,178 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#include "types.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint32_t N;
+    uint32_t KV;
+
+    uint32_t ne1;
+    uint32_t ne2;
+    uint32_t ne3;
+
+    uint32_t neq2;
+    uint32_t n_kv_cache;
+    uint32_t nek2;
+    uint32_t nek3;
+    uint32_t nev2;
+    uint32_t nev3;
+    uint32_t nem1;
+    uint32_t nem2;
+    uint32_t nem3;
+
+    uint32_t nb01;
+    uint32_t nb02;
+    uint32_t nb03;
+    uint32_t nb11;
+    uint32_t nb12;
+    uint32_t nb13;
+    uint32_t nb21;
+    uint32_t nb22;
+    uint32_t nb23;
+
+    float scale;
+    float max_bias;
+    float logit_softcap;
+
+    uint32_t mask_n_head_log2;
+    float m0;
+    float m1;
+
+    uint32_t gqa_ratio;
+    uint32_t split_kv;
+    uint32_t k_num;
+} p;
+
+#define LOG2E 1.4426950408889634
+#define MAX_XATTN_BLOCKS 4096
+#define MAX_Q_ROWS 16
+
+// Q: [HSK=128] float32 (vec4 = 16 bytes -> 32 vec4 per head)
+// K: [HSK=128] f16 scratch (uvec4 = 16 bytes -> 16 uvec4 per head)
+// M: f16 mask
+// O: uint32_t bitmask, 1 bit per 32-cell KV block
+layout (binding = 0) readonly buffer Q { vec4 data_q[]; };
+layout (binding = 1) readonly buffer K { uvec4 data_k[]; };
+layout (binding = 2) readonly buffer M { float16_t data_m[]; };
+layout (binding = 3) writeonly buffer O { uint32_t data_xmask[]; };
+
+shared f16vec4 q_sh[MAX_Q_ROWS][32];
+shared float block_scores[MAX_XATTN_BLOCKS];
+shared float sg_max[8];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    const uint gqa_tok = p.split_kv;
+    const uint tok_groups = gl_NumWorkGroups.x;
+    const uint tok_g = gl_WorkGroupID.x;
+    const uint tok = tok_g * gqa_tok;
+    const uint kv_head = gl_WorkGroupID.y;
+    const uint batch = gl_WorkGroupID.z;
+
+    const uint n_blocks = (p.KV + 31u) >> 5;
+    if (n_blocks > MAX_XATTN_BLOCKS) {
+        return;
+    }
+
+    const uint heads_per_kv = min(p.gqa_ratio, MAX_Q_ROWS / gqa_tok);
+    const uint head_base = kv_head * p.gqa_ratio;
+    const uint rows = min(MAX_Q_ROWS, gqa_tok * heads_per_kv);
+    const uint last_tok = p.ne2 - 1u - tok;
+    const float q_scale = p.scale * LOG2E;
+
+    // load Q rows (f32 -> f16) into shared memory: 32 vec4s per 128-dim head
+    for (uint i = tid; i < rows * 32u; i += 256u) {
+        const uint r = i >> 5;
+        const uint d = i & 31u;
+        const uint t = min(r / heads_per_kv, last_tok);
+        const uint h = r % heads_per_kv;
+        const uint q_off = (tok + t) * (p.nb01 / 4u) + ((head_base + h) * p.nb02 + batch * p.nb03) / 16u + d;
+        q_sh[r][d] = f16vec4(data_q[q_off] * q_scale);
+    }
+    barrier();
+
+    const uint k_offset = (kv_head * p.nb12 + batch * p.nb13) / 16u;
+    const uint k_row_stride = p.nb11 / 8u;
+    const uint m_offset = ((p.nem3 > 1u ? batch : 0u) * p.nem1 + tok) * p.KV;
+    const uint q_pos = p.KV - p.ne2 + tok;
+    const uint has_mask = p.mask_n_head_log2;
+
+    // 16 lanes cover 128 fp16 values (16 uvec4 loads); each subgroup handles 2 sampled K cells at a time
+    const uint half_sg = lane >> 4;   // 0 or 1
+    const uint d16 = lane & 15u;      // 0..15
+
+    float local_max = -1e30;
+    for (uint b = sg; b < n_blocks; b += 8u) {
+        const uint c0 = b << 5;
+        float b_max = -1e30;
+        // stride-8 antidiagonal-style sample: 4 cells per 32-cell block (12.5% of K, 0% of V)
+        for (uint s = half_sg; s < 4u; s += 2u) {
+            const uint col = min(c0 + s * 8u, p.KV - 1u);
+            const bool valid = (c0 + s * 8u) < p.KV;
+            const uvec4 kx = data_k[k_offset + col * k_row_stride + d16];
+            const f16vec4 k0 = f16vec4(unpackFloat2x16(kx.x), unpackFloat2x16(kx.y));
+            const f16vec4 k1 = f16vec4(unpackFloat2x16(kx.z), unpackFloat2x16(kx.w));
+
+            for (uint r = 0u; r < rows; ++r) {
+                float acc = 0.0;
+                if (valid) {
+                    const f16vec4 q0 = q_sh[r][2u * d16];
+                    const f16vec4 q1 = q_sh[r][2u * d16 + 1u];
+                    acc = float(dot(q0, k0) + dot(q1, k1));
+                }
+                // sum over the 16 lanes belonging to this half_sg
+                acc += subgroupShuffleXor(acc, 8u);
+                acc += subgroupShuffleXor(acc, 4u);
+                acc += subgroupShuffleXor(acc, 2u);
+                acc += subgroupShuffleXor(acc, 1u);
+                if (valid) {
+                    const float mv = (has_mask != 0u) ? float(data_m[m_offset + min(r / heads_per_kv, last_tok) * p.KV + col]) * LOG2E : 0.0;
+                    b_max = max(b_max, acc + mv);
+                }
+            }
+        }
+        // combine across the two half_sgs
+        b_max = max(b_max, subgroupShuffleXor(b_max, 16u));
+        if (lane == 0u) {
+            block_scores[b] = b_max;
+            local_max = max(local_max, b_max);
+        }
+    }
+
+    if (lane == 0u) {
+        sg_max[sg] = local_max;
+    }
+    barrier();
+
+    float global_max = sg_max[0];
+    [[unroll]] for (uint g = 1u; g < 8u; ++g) {
+        global_max = max(global_max, sg_max[g]);
+    }
+    const float thresh = global_max - p.m1;
+
+    const uint words = (n_blocks + 31u) >> 5;
+    const uint out_base = ((batch * p.nek2 + kv_head) * tok_groups + tok_g) * words;
+
+    for (uint w = sg; w < words; w += 8u) {
+        const uint b = (w << 5) + lane;
+        const bool is_prot = (b < n_blocks) && ((b * 32u < 128u) || (b * 32u + 2048u >= q_pos));
+        const bool keep = (b < n_blocks) && (is_prot || (block_scores[b] >= thresh));
+        const uvec4 ballot = subgroupBallot(keep);
+        if (lane == 0u) {
+            data_xmask[out_base + w] = ballot.x;
+        }
+    }
+}
