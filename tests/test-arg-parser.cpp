@@ -376,6 +376,7 @@ static void test(void) {
             "LLAMA_MUSE_DRAFT_TP",
             "LLAMA_MUSE_DRAFT_PREFIX",
             "LLAMA_MUSE_TREE_EARLY",
+            "LLAMA_DFLASH_DEVICE_MASK",
             "LLAMA_MUSE_VERIFIER",
             "LLAMA_QWEN4_PLE_SKIP_PREFETCH",
             "GGML_CUDA_FA_BALANCE",
@@ -497,11 +498,12 @@ static void test(void) {
         assert(common_get_env("LLAMA_QWEN4_LOOP_FINAL_TAPS") == "1");
         assert(common_get_env("GGML_CUDA_AR_GRAPH_PEER_READ_BYTES") == "32768");
 
-        argv = { "binary_name", "-m", "model.gguf", "--muse-draft-tp", "gather", "--muse-tree-early" };
+        argv = { "binary_name", "-m", "model.gguf", "--muse-draft-tp", "gather", "--muse-tree-early", "--dflash-device-mask" };
         common_params gather;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), gather, LLAMA_EXAMPLE_SERVER));
         assert(common_get_env("LLAMA_MUSE_DRAFT_TP") == "gather");
         assert(common_get_env("LLAMA_MUSE_TREE_EARLY") == "1");
+        assert(common_get_env("LLAMA_DFLASH_DEVICE_MASK") == "1");
         assert(common_base_params_to_speculative(tp).split_mode == LLAMA_SPLIT_MODE_TENSOR);
 
         argv = {
@@ -510,7 +512,7 @@ static void test(void) {
             "--no-cuda-hc-post-pack",
             "--no-dflash-gpu-greedy",
             "--no-dflash-repeat-mask",
-            "--no-muse-draft-prefix", "--muse-draft-tp", "off", "--no-muse-tree-early",
+            "--no-muse-draft-prefix", "--muse-draft-tp", "off", "--no-muse-tree-early", "--no-dflash-device-mask",
             "--no-qwen4-ple-skip-prefetch",
             "--no-cuda-fa-balance",
             "--no-cuda-fa-mask-bits",
@@ -547,6 +549,7 @@ static void test(void) {
         assert(common_get_env("LLAMA_MUSE_DRAFT_PREFIX") == "0");
         assert(common_get_env("LLAMA_MUSE_DRAFT_TP") == "off");
         assert(common_get_env("LLAMA_MUSE_TREE_EARLY") == "0");
+        assert(common_get_env("LLAMA_DFLASH_DEVICE_MASK") == "0");
         assert(common_base_params_to_speculative(tp).split_mode == LLAMA_SPLIT_MODE_NONE);
         assert(common_get_env("LLAMA_QWEN4_PLE_SKIP_PREFETCH") == "0");
         assert(common_get_env("GGML_CUDA_FA_BALANCE") == "0");

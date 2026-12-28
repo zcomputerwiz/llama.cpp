@@ -2300,7 +2300,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         if (!pos->buffer) {
             return;
         }
-        GGML_ASSERT(ggml_backend_buffer_is_host(pos->buffer) && causal_attn &&
+        GGML_ASSERT(ggml_backend_buffer_is_host(pos->buffer) && causal_attn == (attn_mask.raw->op_params[GGML_INTERNAL_OP_PARAMS + 1] != 2) &&
                 (swa_type == LLAMA_SWA_TYPE_NONE || swa_type == LLAMA_SWA_TYPE_STANDARD));
         GGML_ASSERT(ubatch->n_seqs_unq == 1 && !ubatch->is_pos_2d() && !attn_mask.rows && !hparams.use_alibi);
         static thread_local bool logged = false;

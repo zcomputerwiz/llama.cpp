@@ -12494,7 +12494,8 @@ static void ggml_compute_forward_causal_mask(const ggml_compute_params * params,
     GGML_ASSERT(ggml_is_matrix(dst) && ggml_is_contiguous(dst) && dst->type == GGML_TYPE_F16);
     const int64_t nq = dst->ne[1];
     const int32_t n_swa = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS);
-    const bool has_tree = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1) != 0;
+    const int32_t mode = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const bool has_tree = mode == 1;
     GGML_ASSERT(pos->ne[0] == nk + (has_tree ? 2 : 1)*nq);
     const auto * p = static_cast<const int32_t *>(pos->data);
     auto * mask = static_cast<ggml_fp16_t *>(dst->data);
@@ -12505,7 +12506,7 @@ static void ggml_compute_forward_causal_mask(const ggml_compute_params * params,
         for (int64_t k = 0; k < nk; ++k) {
             // -1 is an empty cell, -(2 + j) is node j of a draft tree
             const int32_t key = p[k];
-            const bool valid = key >= 0 ? key <= p_q && (n_swa <= 0 || p_q - key < n_swa) :
+            const bool valid = key >= 0 ? (mode == 2 || key <= p_q) && (n_swa <= 0 || p_q - key < n_swa) :
                 key <= -2 && key >= -33 && ((tree >> (-2 - key)) & 1);
             mask[q*nk+k] = valid ? 0 : drop;
         }

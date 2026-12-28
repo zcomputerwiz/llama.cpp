@@ -3339,6 +3339,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_startup());
     add_opt(common_arg(
+        {"--dflash-device-mask"}, {"--no-dflash-device-mask"},
+        "build eligible 16-token Muse DFlash attention masks from positions on device (default: on)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_DFLASH_DEVICE_MASK"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--muse-tree-early"}, {"--no-muse-tree-early"},
         "queue all 16 Muse tree KV projections before target synchronization (experimental, default: disabled)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_TREE_EARLY"] = value ? "1" : "0"; }

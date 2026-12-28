@@ -944,7 +944,7 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
     this->mctx = mctx;
 
     if ((self_attn_mask.causal_pos || self_attn_mask_swa.causal_pos) &&
-            (params.ubatch.n_seqs_unq != 1 || params.ubatch.is_pos_2d() || !params.cparams.causal_attn)) {
+            (params.ubatch.n_seqs_unq != 1 || params.ubatch.is_pos_2d() || params.cparams.causal_attn != cparams.causal_attn)) {
         return false;
     }
     if (dense_mask_row && (params.ubatch.n_seqs_unq != 1 || params.cparams.causal_attn)) {
@@ -4413,25 +4413,33 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         const char * value = std::getenv("LLAMA_MUSE_DRAFT_TREE");
         return value && std::atoi(value) != 0;
     }();
-    const bool has_tree_mask = draft_tree_env && ubatch.n_tokens == 16;
+    static const bool draft_device_mask = [] {
+        const char * value = std::getenv("LLAMA_DFLASH_DEVICE_MASK");
+        return !value || std::atoi(value) != 0;
+    }();
+    const bool draft = draft_device_mask && model.arch == LLM_ARCH_DFLASH && !cparams.causal_attn &&
+            cparams.ctx_other && llama_get_model(cparams.ctx_other)->arch == LLM_ARCH_MUSE_GLIMMER &&
+            hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_ALL && ubatch.n_tokens == 16;
+    const bool has_tree_mask = !draft && draft_tree_env && ubatch.n_tokens == 16;
     const auto can_use_muse_causal = [&](const llama_kv_cache_context * cache, int64_t min_kv) {
-        return muse_mask && model.arch == LLM_ARCH_MUSE_GLIMMER && cparams.flash_attn && cparams.causal_attn &&
+        return (draft || (muse_mask && model.arch == LLM_ARCH_MUSE_GLIMMER && cparams.causal_attn)) && cparams.flash_attn &&
                cparams.n_seq_max == 1 && ubatch.n_seqs_unq == 1 && !ubatch.is_pos_2d() && !hparams.use_alibi &&
                !(cparams.fused_kv_rows && cparams.kv_unified && cache->get_n_kv_rows() > 0) &&
                // only this mask can still change after llama_decode_prepare, so tree batches use it for all sizes
                (has_tree_mask || cache->get_n_kv() >= min_kv) && ubatch.n_tokens >= 8;
     };
     const auto build_muse_causal = [&](llm_attn_mask & mask, const llama_kv_cache_context * cache, int32_t n_swa) {
-        const int32_t has_tree = has_tree_mask ? 1 : 0;
+        // 0 = causal, 1 = causal tree, 2 = non-causal draft.
+        const int32_t mode = draft ? 2 : has_tree_mask ? 1 : 0;
         mask.n_kv = cache->get_n_kv();
-        mask.causal_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int64_t(mask.n_kv) + (has_tree ? 2 : 1) * ubatch.n_tokens);
+        mask.causal_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, int64_t(mask.n_kv) + (has_tree_mask ? 2 : 1) * ubatch.n_tokens);
         ggml_set_input(mask.causal_pos);
         ggml_set_name(mask.causal_pos, n_swa > 0 ? "muse_causal_positions_swa" : "muse_causal_positions");
         mask.raw = ggml_custom_4d(ctx0, GGML_TYPE_F16, mask.n_kv, ubatch.n_tokens, 1, 1,
                 &mask.causal_pos, 1, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_causal_mask"));
         static_assert((GGML_INTERNAL_OP_PARAMS + 2) * sizeof(int32_t) <= sizeof(mask.raw->op_params), "causal mask op_params fit");
         std::memcpy(&mask.raw->op_params[GGML_INTERNAL_OP_PARAMS], &n_swa, sizeof(n_swa));
-        std::memcpy(&mask.raw->op_params[GGML_INTERNAL_OP_PARAMS + 1], &has_tree, sizeof(has_tree));
+        std::memcpy(&mask.raw->op_params[GGML_INTERNAL_OP_PARAMS + 1], &mode, sizeof(mode));
         ggml_set_name(mask.raw, n_swa > 0 ? "muse_causal_mask_swa" : "muse_causal_mask");
     };
 
