@@ -12523,8 +12523,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint64_t v_row_bytes = nbv1;
         const uint64_t k_need = (uint64_t)KV * k_row_bytes;
         const uint64_t v_need = (uint64_t)KV * v_row_bytes;
-        auto & entry = ctx->device->kv_pool[k->data];
-        ctx->device->kv_pool_v[v->data] = &entry;
+        const vk_device_struct::vk_kv_pool_key k_key = { k_buf.buffer.get(), vk_tensor_offset(k) + k->view_offs };
+        const vk_device_struct::vk_kv_pool_key v_key = { v_buf.buffer.get(), vk_tensor_offset(v) + v->view_offs };
+        auto & entry = ctx->device->kv_pool[k_key];
+        ctx->device->kv_pool_v[v_key] = &entry;
         if (entry.k_cap < k_need || entry.v_cap < v_need) {
             constexpr uint64_t step = 8ull * 1024ull * 1024ull;
             const uint64_t new_k_cap = std::max(entry.k_cap, ROUNDUP_POW2(k_need, step));
@@ -15529,15 +15531,17 @@ void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const g
     ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SET_ROWS, vk_op_binary_push_constants(pc));
 
     // Mirror exact row writes into the VRAM KV pool if active and within capacity headroom.
-    if (!ctx->device->kv_pool.empty()) {
+    if (!ctx->device->kv_pool.empty() && dst->buffer && dst->buffer->context) {
+        auto * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
+        const vk_device_struct::vk_kv_pool_key dst_key = { dst_buf_ctx->dev_buffer.get(), vk_tensor_offset(dst) + dst->view_offs };
         vk_device_struct::vk_kv_pool_entry * entry = nullptr;
         ggml_backend_buffer * mirror_bb = nullptr;
         uint64_t cap_bytes = 0;
-        if (auto it = ctx->device->kv_pool.find(dst->data); it != ctx->device->kv_pool.end()) {
+        if (auto it = ctx->device->kv_pool.find(dst_key); it != ctx->device->kv_pool.end()) {
             entry = &it->second;
             mirror_bb = &entry->k_mirror_bb;
             cap_bytes = entry->k_cap;
-        } else if (auto itv = ctx->device->kv_pool_v.find(dst->data); itv != ctx->device->kv_pool_v.end()) {
+        } else if (auto itv = ctx->device->kv_pool_v.find(dst_key); itv != ctx->device->kv_pool_v.end()) {
             entry = itv->second;
             mirror_bb = &entry->v_mirror_bb;
             cap_bytes = entry->v_cap;
@@ -15546,6 +15550,7 @@ void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const g
             const uint64_t cap_rows = cap_bytes / dst->nb[1];
             if (entry->cached_rows <= cap_rows) {
                 ggml_tensor mirror = *dst;
+                mirror.ne[1] = (int64_t)cap_rows;
                 mirror.buffer = mirror_bb;
                 mirror.data = vk_ptr_base;
                 mirror.view_offs = 0;
@@ -19332,6 +19337,13 @@ bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct 
         return false;
     }
 
+    if (!ctx->device->kv_pool.empty() && set_rows->buffer && set_rows->buffer->context) {
+        auto * sr_buf_ctx = (ggml_backend_vk_buffer_context *)set_rows->buffer->context;
+        const vk_device_struct::vk_kv_pool_key sr_key = { sr_buf_ctx->dev_buffer.get(), vk_tensor_offset(set_rows) + set_rows->view_offs };
+        if (ctx->device->kv_pool.count(sr_key) || ctx->device->kv_pool_v.count(sr_key)) {
+            return false;
+        }
+    }
     if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16) {
         return false;
     }
@@ -19424,6 +19436,13 @@ bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const str
     const ggml_tensor * view = cgraph->nodes[node_idx + 1];
     const ggml_tensor * set_rows = cgraph->nodes[node_idx + 2];
 
+    if (!ctx->device->kv_pool.empty() && set_rows->buffer && set_rows->buffer->context) {
+        auto * sr_buf_ctx = (ggml_backend_vk_buffer_context *)set_rows->buffer->context;
+        const vk_device_struct::vk_kv_pool_key sr_key = { sr_buf_ctx->dev_buffer.get(), vk_tensor_offset(set_rows) + set_rows->view_offs };
+        if (ctx->device->kv_pool.count(sr_key) || ctx->device->kv_pool_v.count(sr_key)) {
+            return false;
+        }
+    }
     // The RMS kernel reads F32 and writes directly to the F32 or F16 SET_ROWS destination.
     if (rms->src[0]->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 ||
         (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16) ||

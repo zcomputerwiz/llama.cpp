@@ -1232,8 +1232,9 @@ struct vk_device_struct {
         std::shared_ptr<void> k_mirror_ctx;
         std::shared_ptr<void> v_mirror_ctx;
     };
-    std::map<const void *, vk_kv_pool_entry> kv_pool;
-    std::map<const void *, vk_kv_pool_entry *> kv_pool_v;
+    using vk_kv_pool_key = std::pair<const void *, size_t>;
+    std::map<vk_kv_pool_key, vk_kv_pool_entry> kv_pool;
+    std::map<vk_kv_pool_key, vk_kv_pool_entry *> kv_pool_v;
     uint64_t kv_pool_bytes_used = 0;
 
     vk_pipeline pipeline_fa_sparse_compact;
