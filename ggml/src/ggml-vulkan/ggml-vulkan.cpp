@@ -2960,11 +2960,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     for (auto &fa : device->pipeline_flash_attn_f32_f16) {
         if (fa.first.path == FA_SCALAR_BCAST) {
-            static const bool xattn_2pass = getenv("GGML_VK_FA_XATTN") != nullptr;
+            static const bool xattn_2pass = getenv("GGML_VK_DISABLE_FA_XATTN") == nullptr;
             const char * bcast_name = xattn_2pass ? "flash_attn_bcast_xmask" : "flash_attn_bcast";
             const char * bcast_data = xattn_2pass ? flash_attn_bcast_xmask_data : flash_attn_bcast_data;
             size_t bcast_len = xattn_2pass ? flash_attn_bcast_xmask_len : flash_attn_bcast_len;
-            static const bool planar_kv = getenv("GGML_VK_PLANAR_KV") != nullptr;
+            static const bool planar_kv = getenv("GGML_VK_DISABLE_PLANAR_KV") == nullptr;
             if (fa.first.k_type == GGML_TYPE_Q8_0 && fa.first.v_type == GGML_TYPE_Q8_0) {
                 bcast_name = planar_kv ? (xattn_2pass ? "flash_attn_bcast_planar_q8_0_q8_0_xmask" : "flash_attn_bcast_planar_q8_0_q8_0") : "flash_attn_bcast_q8_0_q8_0";
                 bcast_data = planar_kv ? (xattn_2pass ? flash_attn_bcast_planar_q8_0_q8_0_xmask_data : flash_attn_bcast_planar_q8_0_q8_0_data) : flash_attn_bcast_q8_0_q8_0_data;
@@ -4438,7 +4438,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_0], "dequant_q5_0", dequant_q5_0_len, dequant_q5_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_1], "dequant_q5_1", dequant_q5_1_len, dequant_q5_1_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q8_0], "dequant_q8_0", dequant_q8_0_len, dequant_q8_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
-    static const bool planar_kv_dequant = getenv("GGML_VK_PLANAR_KV") != nullptr;
+    static const bool planar_kv_dequant = getenv("GGML_VK_DISABLE_PLANAR_KV") == nullptr;
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q8_0], planar_kv_dequant ? "dequant_q8_0_transpose_planar" : "dequant_q8_0_transpose", planar_kv_dequant ? dequant_q8_0_transpose_planar_len : dequant_q8_0_transpose_len, planar_kv_dequant ? dequant_q8_0_transpose_planar_data : dequant_q8_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q4_0], planar_kv_dequant ? "dequant_q4_0_transpose_planar" : "dequant_q4_0_transpose", planar_kv_dequant ? dequant_q4_0_transpose_planar_len : dequant_q4_0_transpose_len, planar_kv_dequant ? dequant_q4_0_transpose_planar_data : dequant_q4_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q5_1], "dequant_q5_1_transpose", dequant_q5_1_transpose_len, dequant_q5_1_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
@@ -4869,7 +4869,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     SET_ROWS(0, f32, _i32)
     {
-        static const bool planar_kv = getenv("GGML_VK_PLANAR_KV") != nullptr;
+        static const bool planar_kv = getenv("GGML_VK_DISABLE_PLANAR_KV") == nullptr;
         ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[0][GGML_TYPE_F32],  "set_rows_f32_f32_i64",  set_rows_f32_f32_i64_len,  set_rows_f32_f32_i64_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[0][GGML_TYPE_F16],  "set_rows_f32_f16_i64",  set_rows_f32_f16_i64_len,  set_rows_f32_f16_i64_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[0][GGML_TYPE_BF16], "set_rows_f32_bf16_i64", set_rows_f32_bf16_i64_len, set_rows_f32_bf16_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
@@ -4885,7 +4885,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     SET_ROWS(1, f16, _i32)
     {
-        static const bool planar_kv = getenv("GGML_VK_PLANAR_KV") != nullptr;
+        static const bool planar_kv = getenv("GGML_VK_DISABLE_PLANAR_KV") == nullptr;
         ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_F32],  "set_rows_f16_f32_i64",  set_rows_f16_f32_i64_len,  set_rows_f16_f32_i64_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_F16],  "set_rows_f16_f16_i64",  set_rows_f16_f16_i64_len,  set_rows_f16_f16_i64_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_BF16], "set_rows_f16_bf16_i64", set_rows_f16_bf16_i64_len, set_rows_f16_bf16_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
@@ -11831,7 +11831,7 @@ static bool ggml_vk_fa_use_bcast(const vk_device & device, const ggml_tensor * d
            // 16 rows (heads x tokens) use the same K and V
            heads > 1 && (heads % 16 == 0 || 16 % heads == 0) && heads * q->ne[1] >= 16 &&
            // slower for a single token with a short context (unless planar KV requires the planar reader)
-           (getenv("GGML_VK_PLANAR_KV") != nullptr || q->ne[1] > 1 || k->ne[1] >= 2048) &&
+           (getenv("GGML_VK_DISABLE_PLANAR_KV") == nullptr || q->ne[1] > 1 || k->ne[1] >= 2048) &&
            ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f && // ALiBi, softcap
            ggml_get_op_params_i32(dst, 4) == 0 && !dst->src[4] && !dst->src[5] && !dst->src[6]; // sparse mask, sinks, K/V rows, bias
 }
@@ -11989,7 +11989,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     };
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
     static const bool disable_dequant_kv = getenv("GGML_VK_FA_DISABLE_DEQUANT_KV") != nullptr;
-    static const bool xattn_direct_planar = getenv("GGML_VK_FA_XATTN") != nullptr && getenv("GGML_VK_PLANAR_KV") != nullptr;
+    static const bool xattn_direct_planar = getenv("GGML_VK_DISABLE_FA_XATTN") == nullptr && getenv("GGML_VK_DISABLE_PLANAR_KV") == nullptr;
     const bool use_dequant_kv = !disable_dequant_kv && !(xattn_direct_planar && use_bcast && HSK == 128 && (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0)) && (fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
@@ -12466,7 +12466,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    static const bool xattn_2pass = getenv("GGML_VK_FA_XATTN") != nullptr;
+    static const bool xattn_2pass = getenv("GGML_VK_DISABLE_FA_XATTN") == nullptr;
     static const float xattn_tau = []() {
         const char * s = getenv("GGML_VK_FA_XATTN_TAU");
         return s ? (float)atof(s) : 6.0f;
