@@ -47,6 +47,9 @@ layout (binding = 0) readonly buffer Q { vec4 data_q[]; };
 layout (binding = 1) readonly buffer K { uint data_k[]; };
 layout (binding = 2) readonly buffer V { uint data_v[]; };
 layout (binding = 3) readonly buffer M { float16_t data_m[]; };
+#ifdef XATTN_MASK
+layout (binding = 6) readonly buffer XMASK { uint32_t data_xmask[]; };
+#endif
 
 shared f16vec4 osh[num_subgroups * ROWS][SG_SIZE];
 shared float msh[num_subgroups * ROWS];
@@ -227,7 +230,21 @@ void main() {
     const uint k_row_stride = (p.nb11 * K_BLOCK_BYTES) / 4u;
     const uint v_row_stride = (p.nb21 * V_BLOCK_BYTES) / 4u;
 
+#ifdef XATTN_MASK
+    const uint x_n_blocks = (p.KV + 31u) >> 5;
+    const uint x_words = (x_n_blocks + 31u) >> 5;
+    const uint x_base = ((batch * p.nek2 + kv_head) * tok_groups + (gl_WorkGroupID.x % tok_groups)) * x_words;
+    const bool use_xmask = p.ne2 >= 64u && p.KV >= 8192u;
+#endif
     [[dont_unroll]] for (uint c0 = (split * num_subgroups + subgroupBroadcastFirst(gl_SubgroupID)) * SG_SIZE; c0 < p.KV; c0 += p.k_num * WorkGroupSize) {
+#ifdef XATTN_MASK
+        if (use_xmask) {
+            const uint x_blk = c0 >> 5;
+            if (((data_xmask[x_base + (x_blk >> 5)] >> (x_blk & 31u)) & 1u) == 0u) {
+                continue;
+            }
+        }
+#endif
         const uint col = min(c0 + lane, p.KV - 1u);
         float s[ROWS];
         float s_max = NEG_FLT_MAX_OVER_2;

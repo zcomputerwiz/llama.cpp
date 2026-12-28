@@ -790,6 +790,8 @@ void process_shaders() {
     string_to_spv("flash_attn_bcast", "flash_attn_bcast.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}});
     string_to_spv("flash_attn_bcast_xmask", "flash_attn_bcast.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"XATTN_MASK", "1"}});
     string_to_spv("flash_attn_xattn_score", "flash_attn_xattn_score.comp", {});
+    string_to_spv("flash_attn_xattn_score_planar_q8_0", "flash_attn_xattn_score.comp", {{"PLANAR_K_Q8_0", "1"}});
+    string_to_spv("flash_attn_xattn_score_planar_q4_0", "flash_attn_xattn_score.comp", {{"PLANAR_K_Q4_0", "1"}});
     string_to_spv("flash_attn_bcast_q8_0_q8_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}});
     string_to_spv("flash_attn_bcast_q8_0_q4_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"V_Q4_0", "1"}});
     string_to_spv("flash_attn_bcast_q4_0_q8_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"K_Q4_0", "1"}});
@@ -798,6 +800,10 @@ void process_shaders() {
     string_to_spv("flash_attn_bcast_planar_q8_0_q4_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"V_Q4_0", "1"}, {"PLANAR_KV", "1"}});
     string_to_spv("flash_attn_bcast_planar_q4_0_q8_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"K_Q4_0", "1"}, {"PLANAR_KV", "1"}});
     string_to_spv("flash_attn_bcast_planar_q4_0_q4_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"K_Q4_0", "1"}, {"V_Q4_0", "1"}, {"PLANAR_KV", "1"}});
+    string_to_spv("flash_attn_bcast_planar_q8_0_q8_0_xmask", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"PLANAR_KV", "1"}, {"XATTN_MASK", "1"}});
+    string_to_spv("flash_attn_bcast_planar_q8_0_q4_0_xmask", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"V_Q4_0", "1"}, {"PLANAR_KV", "1"}, {"XATTN_MASK", "1"}});
+    string_to_spv("flash_attn_bcast_planar_q4_0_q8_0_xmask", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"K_Q4_0", "1"}, {"PLANAR_KV", "1"}, {"XATTN_MASK", "1"}});
+    string_to_spv("flash_attn_bcast_planar_q4_0_q4_0_xmask", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"K_Q4_0", "1"}, {"V_Q4_0", "1"}, {"PLANAR_KV", "1"}, {"XATTN_MASK", "1"}});
     string_to_spv("prefetch", "prefetch.comp", {});
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});
 

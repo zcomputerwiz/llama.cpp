@@ -2966,21 +2966,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             size_t bcast_len = xattn_2pass ? flash_attn_bcast_xmask_len : flash_attn_bcast_len;
             static const bool planar_kv = getenv("GGML_VK_PLANAR_KV") != nullptr;
             if (fa.first.k_type == GGML_TYPE_Q8_0 && fa.first.v_type == GGML_TYPE_Q8_0) {
-                bcast_name = planar_kv ? "flash_attn_bcast_planar_q8_0_q8_0" : "flash_attn_bcast_q8_0_q8_0";
-                bcast_data = planar_kv ? flash_attn_bcast_planar_q8_0_q8_0_data : flash_attn_bcast_q8_0_q8_0_data;
-                bcast_len  = planar_kv ? flash_attn_bcast_planar_q8_0_q8_0_len  : flash_attn_bcast_q8_0_q8_0_len;
+                bcast_name = planar_kv ? (xattn_2pass ? "flash_attn_bcast_planar_q8_0_q8_0_xmask" : "flash_attn_bcast_planar_q8_0_q8_0") : "flash_attn_bcast_q8_0_q8_0";
+                bcast_data = planar_kv ? (xattn_2pass ? flash_attn_bcast_planar_q8_0_q8_0_xmask_data : flash_attn_bcast_planar_q8_0_q8_0_data) : flash_attn_bcast_q8_0_q8_0_data;
+                bcast_len  = planar_kv ? (xattn_2pass ? flash_attn_bcast_planar_q8_0_q8_0_xmask_len : flash_attn_bcast_planar_q8_0_q8_0_len) : flash_attn_bcast_q8_0_q8_0_len;
             } else if (fa.first.k_type == GGML_TYPE_Q8_0 && fa.first.v_type == GGML_TYPE_Q4_0) {
-                bcast_name = planar_kv ? "flash_attn_bcast_planar_q8_0_q4_0" : "flash_attn_bcast_q8_0_q4_0";
-                bcast_data = planar_kv ? flash_attn_bcast_planar_q8_0_q4_0_data : flash_attn_bcast_q8_0_q4_0_data;
-                bcast_len  = planar_kv ? flash_attn_bcast_planar_q8_0_q4_0_len  : flash_attn_bcast_q8_0_q4_0_len;
+                bcast_name = planar_kv ? (xattn_2pass ? "flash_attn_bcast_planar_q8_0_q4_0_xmask" : "flash_attn_bcast_planar_q8_0_q4_0") : "flash_attn_bcast_q8_0_q4_0";
+                bcast_data = planar_kv ? (xattn_2pass ? flash_attn_bcast_planar_q8_0_q4_0_xmask_data : flash_attn_bcast_planar_q8_0_q4_0_data) : flash_attn_bcast_q8_0_q4_0_data;
+                bcast_len  = planar_kv ? (xattn_2pass ? flash_attn_bcast_planar_q8_0_q4_0_xmask_len : flash_attn_bcast_planar_q8_0_q4_0_len) : flash_attn_bcast_q8_0_q4_0_len;
             } else if (fa.first.k_type == GGML_TYPE_Q4_0 && fa.first.v_type == GGML_TYPE_Q8_0) {
-                bcast_name = planar_kv ? "flash_attn_bcast_planar_q4_0_q8_0" : "flash_attn_bcast_q4_0_q8_0";
-                bcast_data = planar_kv ? flash_attn_bcast_planar_q4_0_q8_0_data : flash_attn_bcast_q4_0_q8_0_data;
-                bcast_len  = planar_kv ? flash_attn_bcast_planar_q4_0_q8_0_len  : flash_attn_bcast_q4_0_q8_0_len;
+                bcast_name = planar_kv ? (xattn_2pass ? "flash_attn_bcast_planar_q4_0_q8_0_xmask" : "flash_attn_bcast_planar_q4_0_q8_0") : "flash_attn_bcast_q4_0_q8_0";
+                bcast_data = planar_kv ? (xattn_2pass ? flash_attn_bcast_planar_q4_0_q8_0_xmask_data : flash_attn_bcast_planar_q4_0_q8_0_data) : flash_attn_bcast_q4_0_q8_0_data;
+                bcast_len  = planar_kv ? (xattn_2pass ? flash_attn_bcast_planar_q4_0_q8_0_xmask_len : flash_attn_bcast_planar_q4_0_q8_0_len) : flash_attn_bcast_q4_0_q8_0_len;
             } else if (fa.first.k_type == GGML_TYPE_Q4_0 && fa.first.v_type == GGML_TYPE_Q4_0) {
-                bcast_name = planar_kv ? "flash_attn_bcast_planar_q4_0_q4_0" : "flash_attn_bcast_q4_0_q4_0";
-                bcast_data = planar_kv ? flash_attn_bcast_planar_q4_0_q4_0_data : flash_attn_bcast_q4_0_q4_0_data;
-                bcast_len  = planar_kv ? flash_attn_bcast_planar_q4_0_q4_0_len  : flash_attn_bcast_q4_0_q4_0_len;
+                bcast_name = planar_kv ? (xattn_2pass ? "flash_attn_bcast_planar_q4_0_q4_0_xmask" : "flash_attn_bcast_planar_q4_0_q4_0") : "flash_attn_bcast_q4_0_q4_0";
+                bcast_data = planar_kv ? (xattn_2pass ? flash_attn_bcast_planar_q4_0_q4_0_xmask_data : flash_attn_bcast_planar_q4_0_q4_0_data) : flash_attn_bcast_q4_0_q4_0_data;
+                bcast_len  = planar_kv ? (xattn_2pass ? flash_attn_bcast_planar_q4_0_q4_0_xmask_len : flash_attn_bcast_planar_q4_0_q4_0_len) : flash_attn_bcast_q4_0_q4_0_len;
             }
             ggml_vk_create_pipeline(device, fa.second, bcast_name, bcast_len, bcast_data, "main", 10,
                                     sizeof(vk_flash_attn_push_constants), {fa.first.Br, 1, 1},
@@ -4543,6 +4543,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size, 8}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_fa_xattn_score, "flash_attn_xattn_score", flash_attn_xattn_score_len, flash_attn_xattn_score_data, "main", 5, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, true, true);
+    ggml_vk_create_pipeline(device, device->pipeline_fa_xattn_score_planar_q8_0, "flash_attn_xattn_score_planar_q8_0", flash_attn_xattn_score_planar_q8_0_len, flash_attn_xattn_score_planar_q8_0_data, "main", 5, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, true, true);
+    ggml_vk_create_pipeline(device, device->pipeline_fa_xattn_score_planar_q4_0, "flash_attn_xattn_score_planar_q4_0", flash_attn_xattn_score_planar_q4_0_len, flash_attn_xattn_score_planar_q4_0_data, "main", 5, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, true, true);
 
 #if defined(VK_KHR_cooperative_matrix)
     if (device->xe_fa_support) {
@@ -11987,7 +11989,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     };
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
     static const bool disable_dequant_kv = getenv("GGML_VK_FA_DISABLE_DEQUANT_KV") != nullptr;
-    const bool use_dequant_kv = !disable_dequant_kv && (fp8.mode == FA_FP8_NONE || kv_rows) &&
+    static const bool xattn_direct_planar = getenv("GGML_VK_FA_XATTN") != nullptr && getenv("GGML_VK_PLANAR_KV") != nullptr;
+    const bool use_dequant_kv = !disable_dequant_kv && !(xattn_direct_planar && use_bcast && HSK == 128 && (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0)) && (fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
@@ -12469,8 +12472,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return s ? (float)atof(s) : 6.0f;
     }();
     const uint64_t xattn_n_blocks = CEIL_DIV(KV, 32);
+    vk_pipeline xattn_score_pipeline = (!use_dequant_kv && k->type == GGML_TYPE_Q8_0)
+        ? ctx->device->pipeline_fa_xattn_score_planar_q8_0
+        : (!use_dequant_kv && k->type == GGML_TYPE_Q4_0)
+            ? ctx->device->pipeline_fa_xattn_score_planar_q4_0
+            : ctx->device->pipeline_fa_xattn_score;
     const bool use_xattn = xattn_2pass && use_bcast && HSK == 128 && neq1 >= 64 && KV >= 8192 &&
-                           ctx->device->pipeline_fa_xattn_score != nullptr;
+                           (use_dequant_kv || (xattn_direct_planar && (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0))) &&
+                           xattn_score_pipeline != nullptr;
     const uint64_t xattn_words = CEIL_DIV(xattn_n_blocks, 32);
     const uint64_t xattn_mask_size = use_xattn
         ? (uint64_t)workgroups_x * nek2 * ne3 * xattn_words * sizeof(uint32_t)
@@ -12481,7 +12490,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         : 0;
     const uint64_t xattn_total_size = xattn_scores_size > 0 ? xattn_scores_offset + xattn_scores_size : xattn_mask_size;
     if (use_xattn) {
-        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_xattn_score, 1);
+        ggml_pipeline_request_descriptor_sets(ctx, xattn_score_pipeline, 1);
         if (ctx->prealloc_size_y < xattn_total_size) {
             ctx->prealloc_size_y = xattn_total_size;
             ggml_vk_preallocate_buffers(ctx, subctx);
@@ -12633,7 +12642,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         vk_subbuffer xattn_scores_buf = xattn_scores_size > 0
             ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, xattn_scores_offset)
             : mask_opt_buf;
-        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_xattn_score,
+        ggml_vk_dispatch_pipeline(ctx, subctx, xattn_score_pipeline,
                                   { q_buf, k_buf, mask_buf, mask_opt_buf, xattn_scores_buf }, xpc,
                                   { workgroups_x, (uint32_t)nek2, (uint32_t)ne3 });
         ggml_vk_sync_buffers(ctx, subctx);
