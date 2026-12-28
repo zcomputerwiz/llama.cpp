@@ -1006,6 +1006,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
+    vk_pipeline pipeline_dequant_transpose_planar[2]; // [Q4_0]
     vk_pipeline pipeline_fa_kv_rows_copy;
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
@@ -1074,6 +1075,7 @@ struct vk_device_struct {
     // [src0 0=fp32,1=fp16,2=bf16][dst]
     vk_pipeline pipeline_set_rows_i32[3][GGML_TYPE_COUNT];
     vk_pipeline pipeline_set_rows_i64[3][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_set_rows_i64_planar[2][2]; // [F16 source][Q4_0]
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
@@ -1226,6 +1228,12 @@ struct vk_device_struct {
         uint64_t cached_rows = 0;
         uint64_t k_row_bytes = 0;
         uint64_t v_row_bytes = 0;
+        // offsets of the whole K and V tensors, SET_ROWS writes to those
+        size_t k_base = 0;
+        size_t v_base = 0;
+        const void * v_host = nullptr;
+        size_t v_off = 0;
+        // the copy does not fit in the budget
         bool full = false;
         ggml_backend_buffer k_mirror_bb = {};
         ggml_backend_buffer v_mirror_bb = {};
@@ -1234,8 +1242,11 @@ struct vk_device_struct {
     };
     using vk_kv_pool_key = std::pair<const void *, size_t>;
     std::map<vk_kv_pool_key, vk_kv_pool_entry> kv_pool;
-    std::map<vk_kv_pool_key, vk_kv_pool_entry *> kv_pool_v;
     uint64_t kv_pool_bytes_used = 0;
+    std::recursive_mutex kv_pool_mutex;
+    // changes when captured graphs can no longer be replayed, because they use other copies or another K/V layout
+    std::atomic<uint32_t> kv_pool_version { 0 };
+    std::atomic<bool> kv_planar_used { false };
 
     // Ping-pong VRAM staging buffers for spilled (entry.full) KV pool layers.
     struct vk_kv_spill_info {
@@ -1258,7 +1269,6 @@ struct vk_device_struct {
     std::shared_ptr<void> kv_stage_mirror_ctx_k[2];
     std::shared_ptr<void> kv_stage_mirror_ctx_v[2];
     vk_kv_pool_key kv_stage_key[2] = { { nullptr, 0 }, { nullptr, 0 } };
-    vk_kv_pool_key kv_stage_key_v[2] = { { nullptr, 0 }, { nullptr, 0 } };
     uint64_t kv_stage_kv[2] = { 0, 0 };
     uint64_t kv_stage_k_row[2] = { 0, 0 };
     uint64_t kv_stage_v_row[2] = { 0, 0 };
@@ -1459,6 +1469,8 @@ struct ggml_vk_garbage_collector {
     std::vector<vk_semaphore> tl_semaphores;
     std::vector<vk::Event> events;
     std::vector<vk_context> contexts;
+    // replaced copies of a KV cache, recorded commands may still use them
+    std::vector<vk_buffer> kv_buffers;
 };
 
 #define VK_LOG_MEMORY(msg) if (vk_memory_logger_enabled) { std::cerr << "ggml_vulkan memory: " << msg << std::endl; }
@@ -1604,6 +1616,7 @@ struct vk_cached_graph {
     // the device's fusion setting when the nodes were last compared, since a capture contains the fusion decisions
     bool disable_fusion = false;
     uint32_t weight_order_version = 0;
+    uint32_t kv_pool_version = 0;
     // the context's lookup count at this graph's last lookup, to find the least recently used graph
     uint64_t last_use = 0;
 

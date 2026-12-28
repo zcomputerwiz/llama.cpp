@@ -346,6 +346,8 @@ void ggml_vk_print_device_lost_info(const vk_device& device);
 // true the first time, which also logs the loss
 bool ggml_vk_set_device_lost(const vk_device& device);
 size_t ggml_vk_tensor_buffer_offset(const ggml_backend_vk_context * ctx, const ggml_tensor * t);
+// true if the buffer of t has KV caches with copies in kv_pool
+bool ggml_vk_kv_pool_has(const vk_device & device, const ggml_tensor * t);
 size_t ggml_vk_descriptor_offset(size_t tensor_offset, size_t alignment, size_t type_size);
 uint32_t ggml_vk_concat_unit_size(ggml_type type);
 bool ggml_vk_concat_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);

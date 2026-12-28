@@ -176,6 +176,32 @@ llama_kv_cache::llama_kv_cache(
     const char * file_dir = (other || mmap_dir == nullptr || mmap_dir[0] == '\0') ? nullptr : mmap_dir;
     ggml_context_ptr ctx_file;
 
+    // Vulkan can attend to a cache in host memory through copies in VRAM. That is slower, so use it if the cache does not fit on the device.
+    // LLAMA_KV_FULL_HOST uses it for all sizes, LLAMA_DISABLE_KV_FULL_HOST never.
+    std::map<ggml_backend_dev_t, bool> kv_host_devs;
+    const auto use_kv_host = [&](ggml_backend_dev_t dev) {
+        const auto it = kv_host_devs.find(dev);
+        if (it != kv_host_devs.end()) {
+            return it->second;
+        }
+        auto * reg = ggml_backend_dev_backend_reg(dev);
+        bool res = reg && ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_kv_host_buffer_type") && getenv("LLAMA_DISABLE_KV_FULL_HOST") == nullptr;
+        if (res && getenv("LLAMA_KV_FULL_HOST") == nullptr) {
+            size_t size = 0;
+            for (uint32_t il = 0; il < n_layer; il++) {
+                if (hparams.has_kv(il) && (!filter || filter(il)) && model.dev_layer(il) == dev) {
+                    size += (ggml_row_size(type_k, hparams.n_embd_k_gqa(il)) + (is_mla ? 0 : ggml_row_size(type_v, hparams.n_embd_v_gqa(il))))*kv_size*n_stream;
+                }
+            }
+            const size_t reserve = size_t(1) << 30; // for the compute buffers
+            size_t free  = 0;
+            size_t total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            res = total > 0 && size + reserve > free;
+        }
+        return kv_host_devs[dev] = res;
+    };
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -229,8 +255,7 @@ llama_kv_cache::llama_kv_cache(
 
         if (offload) {
             auto * dev = model.dev_layer(il);
-            static const bool kv_full_host = getenv("LLAMA_DISABLE_KV_FULL_HOST") == nullptr;
-            if (kv_full_host && !hparams.is_swa(il) && name_tag[0] == '\0' && kv_size > 8192) {
+            if (!hparams.is_swa(il) && name_tag[0] == '\0' && kv_size > 8192 && use_kv_host(dev)) {
                 using kv_host_fn_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
                 auto * reg = ggml_backend_dev_backend_reg(dev);
                 auto * fn = reg ? (kv_host_fn_t)ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_kv_host_buffer_type") : nullptr;
@@ -386,6 +411,22 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    // the broadcast attention of Vulkan reads another layout of a quantized cache faster
+    // only for the empty tensors of this cache, not for the ones shared with another cache
+    for (const auto & layer : layers) {
+        if (other || v_trans || !layer.k || !layer.v || !layer.k->buffer || hparams.n_embd_head_k(layer.il) != 128 || hparams.n_embd_head_v(layer.il) != 128 ||
+                hparams.n_head(layer.il) <= hparams.n_head_kv(layer.il)) {
+            continue;
+        }
+        auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(layer.k->buffer));
+        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        using kv_set_planar_fn_t = void (*)(ggml_tensor *);
+        if (auto * fn = reg ? (kv_set_planar_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_vk_kv_set_planar") : nullptr) {
+            fn(layer.k);
+            fn(layer.v);
+        }
     }
 
     {
