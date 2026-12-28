@@ -1226,8 +1226,14 @@ struct vk_device_struct {
         uint64_t cached_rows = 0;
         uint64_t k_row_bytes = 0;
         uint64_t v_row_bytes = 0;
+        bool full = false;
+        ggml_backend_buffer k_mirror_bb = {};
+        ggml_backend_buffer v_mirror_bb = {};
+        std::shared_ptr<void> k_mirror_ctx;
+        std::shared_ptr<void> v_mirror_ctx;
     };
     std::map<const void *, vk_kv_pool_entry> kv_pool;
+    std::map<const void *, vk_kv_pool_entry *> kv_pool_v;
     uint64_t kv_pool_bytes_used = 0;
 
     vk_pipeline pipeline_fa_sparse_compact;

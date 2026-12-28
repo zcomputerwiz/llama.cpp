@@ -12524,6 +12524,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint64_t k_need = (uint64_t)KV * k_row_bytes;
         const uint64_t v_need = (uint64_t)KV * v_row_bytes;
         auto & entry = ctx->device->kv_pool[k->data];
+        ctx->device->kv_pool_v[v->data] = &entry;
         if (entry.k_cap < k_need || entry.v_cap < v_need) {
             constexpr uint64_t step = 8ull * 1024ull * 1024ull;
             const uint64_t new_k_cap = std::max(entry.k_cap, ROUNDUP_POW2(k_need, step));
@@ -12537,24 +12538,43 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     if (entry.k_buf || entry.v_buf) {
                         ctx->device->device.waitIdle();
                     }
-                    if (entry.k_cap < k_need) { entry.k_buf = new_k; entry.k_cap = new_k_cap; }
-                    if (entry.v_cap < v_need) { entry.v_buf = new_v; entry.v_cap = new_v_cap; }
+                    if (entry.k_cap < k_need) {
+                        static std::string name_k = "kv_pool_k";
+                        entry.k_buf = new_k;
+                        entry.k_cap = new_k_cap;
+                        entry.k_mirror_ctx = std::make_shared<ggml_backend_vk_buffer_context>(ctx->device, vk_buffer(new_k), name_k);
+                        entry.k_mirror_bb = {};
+                        entry.k_mirror_bb.context = entry.k_mirror_ctx.get();
+                    }
+                    if (entry.v_cap < v_need) {
+                        static std::string name_v = "kv_pool_v";
+                        entry.v_buf = new_v;
+                        entry.v_cap = new_v_cap;
+                        entry.v_mirror_ctx = std::make_shared<ggml_backend_vk_buffer_context>(ctx->device, vk_buffer(new_v), name_v);
+                        entry.v_mirror_bb = {};
+                        entry.v_mirror_bb.context = entry.v_mirror_ctx.get();
+                    }
                     entry.cached_rows = 0;
+                    entry.full = false;
                     ctx->device->kv_pool_bytes_used = ctx->device->kv_pool_bytes_used - old_bytes + new_bytes;
+                } else {
+                    entry.full = true;
                 }
+            } else {
+                entry.full = true;
             }
         }
         if (entry.k_buf && entry.v_buf && entry.k_cap >= k_need && entry.v_cap >= v_need) {
-            if (KV < entry.cached_rows || entry.k_row_bytes != k_row_bytes || entry.v_row_bytes != v_row_bytes) {
+            if (entry.k_row_bytes != k_row_bytes || entry.v_row_bytes != v_row_bytes) {
                 entry.cached_rows = 0;
             }
-            const uint64_t tail_start = KV > (uint64_t)neq1 + 32 ? KV - (uint64_t)neq1 - 32 : 0;
-            const uint64_t sync_start = entry.cached_rows > 0 ? std::min(entry.cached_rows, tail_start) : 0;
-            if (sync_start < KV) {
-                const uint64_t k_off = sync_start * k_row_bytes;
-                const uint64_t v_off = sync_start * v_row_bytes;
-                const uint64_t k_sz_sync = (KV - sync_start) * k_row_bytes;
-                const uint64_t v_sz_sync = (KV - sync_start) * v_row_bytes;
+            if (entry.cached_rows < KV) {
+                // Initial or post-grow sync from host backing store into the VRAM mirror.
+                // Subsequent row writes are mirrored directly inside ggml_vk_set_rows.
+                const uint64_t k_off = entry.cached_rows * k_row_bytes;
+                const uint64_t v_off = entry.cached_rows * v_row_bytes;
+                const uint64_t k_sz_sync = (KV - entry.cached_rows) * k_row_bytes;
+                const uint64_t v_sz_sync = (KV - entry.cached_rows) * v_row_bytes;
                 ggml_vk_sync_buffers(ctx, subctx);
                 subctx->s->buffer->buf.copyBuffer(k_buf.buffer->buffer, entry.k_buf->buffer,
                     { vk::BufferCopy{ k_buf.offset + k_off, k_off, k_sz_sync } });
@@ -15498,14 +15518,44 @@ void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const g
         return;
     }
 
-    ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SET_ROWS, {
+    const vk_op_binary_push_constants pc = {
         (uint32_t)ggml_nelements(src0),
         (uint32_t)src0->ne[0], (uint32_t)src0->ne[1], (uint32_t)src0->ne[2],(uint32_t)src0->ne[3], (uint32_t)src0->nb[0] / src0_type_size, (uint32_t)src0->nb[1] / src0_type_size, (uint32_t)src0->nb[2] / src0_type_size, (uint32_t)src0->nb[3] / src0_type_size,
         (uint32_t)src1->ne[0], (uint32_t)src1->ne[1], (uint32_t)src1->ne[2],(uint32_t)src1->ne[3], (uint32_t)src1->nb[0] / src1_type_size, (uint32_t)src1->nb[1] / src1_type_size, (uint32_t)src1->nb[2] / src1_type_size, (uint32_t)src1->nb[3] / src1_type_size,
         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],(uint32_t) dst->ne[3], (uint32_t) dst->nb[0] /  dst_type_size, (uint32_t) dst->nb[1] /  dst_type_size, (uint32_t) dst->nb[2] /  dst_type_size, (uint32_t) dst->nb[3] /  dst_type_size,
         0,
         0.0f, 0.0f, 0,
-    });
+    };
+    ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_SET_ROWS, vk_op_binary_push_constants(pc));
+
+    // Mirror exact row writes into the VRAM KV pool if active and within capacity headroom.
+    if (!ctx->device->kv_pool.empty()) {
+        vk_device_struct::vk_kv_pool_entry * entry = nullptr;
+        ggml_backend_buffer * mirror_bb = nullptr;
+        uint64_t cap_bytes = 0;
+        if (auto it = ctx->device->kv_pool.find(dst->data); it != ctx->device->kv_pool.end()) {
+            entry = &it->second;
+            mirror_bb = &entry->k_mirror_bb;
+            cap_bytes = entry->k_cap;
+        } else if (auto itv = ctx->device->kv_pool_v.find(dst->data); itv != ctx->device->kv_pool_v.end()) {
+            entry = itv->second;
+            mirror_bb = &entry->v_mirror_bb;
+            cap_bytes = entry->v_cap;
+        }
+        if (entry && !entry->full && entry->cached_rows > 0 && mirror_bb->context != nullptr && dst->nb[1] > 0) {
+            const uint64_t cap_rows = cap_bytes / dst->nb[1];
+            if (entry->cached_rows <= cap_rows) {
+                ggml_tensor mirror = *dst;
+                mirror.buffer = mirror_bb;
+                mirror.data = vk_ptr_base;
+                mirror.view_offs = 0;
+                mirror.view_src = nullptr;
+                ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, &mirror, GGML_OP_SET_ROWS, vk_op_binary_push_constants(pc));
+            } else {
+                entry->cached_rows = 0;
+            }
+        }
+    }
 }
 
 void ggml_vk_silu_back(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
