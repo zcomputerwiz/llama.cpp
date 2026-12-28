@@ -1,5 +1,10 @@
 #version 450
 
+#if defined(PLANAR_KV)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
 #include "types.glsl"
 
 #if defined(SET_ROWS) && QUANT_K == 1
@@ -22,6 +27,10 @@ layout (binding = 0) readonly buffer S {S_TYPE data_s[];};
 #include "generic_binary_head.glsl"
 layout (binding = 1) readonly buffer C {B_TYPE data_i[];};
 layout (binding = 2) writeonly buffer Q {A_TYPE data_q[];};
+#if defined(PLANAR_KV)
+layout (binding = 2) writeonly buffer QU32 {uint32_t data_q_u32[];};
+layout (binding = 2) writeonly buffer QU16 {uint16_t data_q_u16[];};
+#endif
 
 #if B_SIZE == 64
 #define DATA_I_SWIZZLE .x
@@ -51,6 +60,23 @@ void quantize(uint dst_idx, uint src_idx)
     const float d  = vmax / -8;
     const float id = (d != 0.0) ? 1.0/d : 0.0;
 
+#if defined(PLANAR_KV)
+    const uint head_idx = dst_idx >> 2;
+    const uint blk = dst_idx & 3u;
+    data_q_u16[head_idx * 36u + 32u + blk] = uint16_t(packHalf2x16(vec2(d, 0.0)));
+    [[unroll]] for (int w = 0; w < 4; ++w) {
+        uint word = 0u;
+        [[unroll]] for (int k = 0; k < 4; ++k) {
+            const int j = w * 4 + k;
+            const float x0 = S_TO_FLOAT(data_s[src_idx + 0              + j])*id;
+            const float x1 = S_TO_FLOAT(data_s[src_idx + QUANT_K_Q4_0/2 + j])*id;
+            const uint xi0 = min(15, int(x0 + 8.5));
+            const uint xi1 = min(15, int(x1 + 8.5));
+            word |= (xi0 | (xi1 << 4)) << (k * 8);
+        }
+        data_q_u32[head_idx * 18u + blk * 4u + uint(w)] = word;
+    }
+#else
     data_q[dst_idx].d = float16_t(d);
 
     [[unroll]] for (int j = 0; j < QUANT_K_Q4_0/2; ++j) {
@@ -62,6 +88,7 @@ void quantize(uint dst_idx, uint src_idx)
 
         data_q[dst_idx].qs[j]  = uint8_t(xi0 | (xi1 << 4));
     }
+#endif
 }
 #endif
 
@@ -179,6 +206,19 @@ void quantize(uint dst_idx, uint src_idx)
     const float d = amax / ((1 << 7) - 1);
     const float id = (d != 0.0) ? 1.0/d : 0.0;
 
+#if defined(PLANAR_KV)
+    const uint head_idx = dst_idx >> 2;
+    const uint blk = dst_idx & 3u;
+    data_q_u16[head_idx * 68u + 64u + blk] = uint16_t(packHalf2x16(vec2(d, 0.0)));
+    [[unroll]] for (int w = 0; w < 8; ++w) {
+        uint word = 0u;
+        [[unroll]] for (int k = 0; k < 4; ++k) {
+            const float x0 = S_TO_FLOAT(data_s[src_idx + w * 4 + k]) * id;
+            word |= (uint(int(round(x0))) & 0xffu) << (k * 8);
+        }
+        data_q_u32[head_idx * 34u + blk * 8u + uint(w)] = word;
+    }
+#else
     data_q[dst_idx].d = float16_t(d);
 
     [[unroll]] for (int j = 0; j < QUANT_K_Q8_0; ++j) {
@@ -186,6 +226,7 @@ void quantize(uint dst_idx, uint src_idx)
 
         data_q[dst_idx].qs[j] = int8_t(round(x0));
     }
+#endif
 }
 #endif
 

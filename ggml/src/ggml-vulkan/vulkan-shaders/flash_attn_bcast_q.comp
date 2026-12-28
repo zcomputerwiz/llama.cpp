@@ -60,6 +60,14 @@ int q4_sub8(uint nibs) {
 
 // Load one 32-element block scale and 8 packed uint32 words from a Q8_0 row (34 words per 128-dim row).
 void load_q8_block_k(uint row_word, uint b, out float scale, out uint qs[8]) {
+#ifdef PLANAR_KV
+    const vec2 hd = unpackHalf2x16(data_k[row_word + 32u + (b >> 1)]);
+    scale = ((b & 1u) == 0u) ? hd.x : hd.y;
+    const uint base = row_word + b * 8u;
+    [[unroll]] for (uint d = 0; d < 8; ++d) {
+        qs[d] = data_k[base + d];
+    }
+#else
     const uint base = row_word + (b >> 1) * 17u;
     if ((b & 1u) == 0u) {
         uint w0 = data_k[base];
@@ -75,6 +83,7 @@ void load_q8_block_k(uint row_word, uint b, out float scale, out uint qs[8]) {
             qs[d] = data_k[base + 9u + d];
         }
     }
+#endif
 }
 
 // Load one 32-element Q4_0 block scale and 4 packed uint32 words (16 bytes) from a K row (18 words per 128-dim row).
@@ -100,6 +109,15 @@ void load_q4_block_k(uint row_word, uint b, out float scale, out uint qs[4]) {
 void load_v_raw(uint row_word, uint lane, out uint cur, out uint head) {
     const uint b = lane >> 3;
     const uint w = lane & 7u;
+#ifdef PLANAR_KV
+#ifdef V_Q4_0
+    cur = data_v[row_word + b * 4u + (w & 3u)];
+    head = data_v[row_word + 16u + (b >> 1)];
+#else
+    cur = data_v[row_word + lane];
+    head = data_v[row_word + 32u + (b >> 1)];
+#endif
+#else
     const bool even_b = (b & 1u) == 0u;
 #ifdef V_Q4_0
     const uint base = row_word + (b >> 1) * 9u;
@@ -111,6 +129,7 @@ void load_v_raw(uint row_word, uint lane, out uint cur, out uint head) {
     cur = data_v[base + (even_b ? 1u : 9u) + w];
     head = (w == 0u) ? data_v[base + (even_b ? 0u : 8u)] : 0u;
 #endif
+#endif
 }
 
 // Reconstruct and dequantize 4 V elements for a lane from raw words.
@@ -118,6 +137,16 @@ f16vec4 decode_v_lane(uint cur, uint head, uint lane) {
     const uint b = lane >> 3;
     const uint w = lane & 7u;
     const bool even_b = (b & 1u) == 0u;
+#ifdef PLANAR_KV
+    const vec2 hd = unpackHalf2x16(head);
+    const float vd = even_b ? hd.x : hd.y;
+#ifdef V_Q4_0
+    const uint nibs = (w < 4u) ? (cur & 0x0f0f0f0fu) : ((cur >> 4) & 0x0f0f0f0fu);
+    const int s = q4_sub8(nibs);
+#else
+    const int s = int(cur);
+#endif
+#else
     const uint head_bcast = subgroupShuffle(head, b * 8u);
     const uint prev = subgroupShuffleUp(cur, 1u);
     const vec2 hd = unpackHalf2x16(head_bcast);
@@ -130,6 +159,7 @@ f16vec4 decode_v_lane(uint cur, uint head, uint lane) {
 #else
     const uint packed = even_b ? (((w == 0u ? head_bcast : prev) >> 16) | (cur << 16)) : cur;
     const int s = int(packed);
+#endif
 #endif
     return f16vec4(
         float16_t(bitfieldExtract(s, 0, 8)),
