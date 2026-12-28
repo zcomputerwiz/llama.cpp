@@ -51,6 +51,7 @@ Using `-sm tensor --spec-type draft-dflash2` selects the dual-GPU defaults. Use 
 | Peer access and 4x CUDA launch queues | `--no-cuda-p2p`, `--no-cuda-launch-queues` |
 | One slot, required for the overlapped draft | `-np N` |
 | Small peer reductions through alternating buffers, with GPU polling for 51 of 52 of them | `--no-cuda-ar-peer-slots`, `GGML_CUDA_AR_PEER_POLL=0` |
+| Reuse already rounded local BF16 values while waiting for the peer in eligible vector reductions | `--no-cuda-ar-reuse-local`, `GGML_CUDA_AR_REUSE_LOCAL=0` |
 | Residual adds fused into the reductions | `--no-cuda-ar-fuse-add` |
 | F16 cache for sliding window layers | `--no-kv-swa-f16` |
 | Muse: attention masks built on the GPU | `--no-muse-causal-mask` |

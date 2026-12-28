@@ -1013,6 +1013,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         set_default("LLAMA_MUSE_DRAFT_TREE", "1");
         set_default("LLAMA_MUSE_TREE_MLP", "1");
         set_default("GGML_CUDA_AR_PEER_POLL", "51");
+        set_default("GGML_CUDA_AR_REUSE_LOCAL", "1");
         set_default("GGML_CUDA_P2P", "1");
         set_default("CUDA_SCALE_LAUNCH_QUEUES", "4x");
     }
@@ -3585,6 +3586,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--cuda-norm-prefetch"}, {"--no-cuda-norm-prefetch"},
         "preload weights and residuals for packed 6656-wide CUDA normalization (default: disabled)",
         [](common_params & params, bool value) { params.startup_env["GGML_CUDA_NORM_PREFETCH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-ar-reuse-local"}, {"--no-cuda-ar-reuse-local"},
+        "reuse local BF16 peer slots while waiting for CUDA reductions (default on for tensor-split DFlash2)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_AR_REUSE_LOCAL"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
         {"--cuda-ar-fuse-pack"}, {"--no-cuda-ar-fuse-pack"},

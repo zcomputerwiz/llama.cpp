@@ -461,12 +461,20 @@ struct ggml_cuda_ar_wait_args {
     int * counter     = nullptr;
 };
 
-template <bool do_wait>
+template <bool do_wait, bool reuse_local = false>
 static __global__ void ggml_cuda_ar_add_f32_bf16_vec8_kernel(
         float             * __restrict__ dst,
         const nv_bfloat16 * __restrict__ src,
         int count8,
-        ggml_cuda_ar_wait_args wait) {
+        ggml_cuda_ar_wait_args wait,
+        const uint4 * __restrict__ local = nullptr) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    [[maybe_unused]] uint4 cached;
+    if constexpr (reuse_local) {
+        if (tid < count8) {
+            cached = local[tid];
+        }
+    }
     if constexpr (do_wait) {
         if (threadIdx.x == 0) {
             ggml_cuda_ar_ready_wait(wait.ready, wait.dev_failed, wait.host_failed);
@@ -479,7 +487,6 @@ static __global__ void ggml_cuda_ar_add_f32_bf16_vec8_kernel(
         }
         __syncthreads();
     }
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
     const int nt  = gridDim.x * blockDim.x;
     float4 * dst4 = reinterpret_cast<float4 *>(dst);
     const uint4 * src8 = reinterpret_cast<const uint4 *>(src);
@@ -490,23 +497,32 @@ static __global__ void ggml_cuda_ar_add_f32_bf16_vec8_kernel(
         const __nv_bfloat162 s2 = *reinterpret_cast<const __nv_bfloat162 *>(&s.z);
         const __nv_bfloat162 s3 = *reinterpret_cast<const __nv_bfloat162 *>(&s.w);
 
-        float4 d0 = dst4[2 * i + 0];
-        float4 d1 = dst4[2 * i + 1];
-
         const float2 sf0 = __bfloat1622float2(s0);
         const float2 sf1 = __bfloat1622float2(s1);
         const float2 sf2 = __bfloat1622float2(s2);
         const float2 sf3 = __bfloat1622float2(s3);
 
-        d0.x = __bfloat162float(__float2bfloat16(d0.x)) + sf0.x;
-        d0.y = __bfloat162float(__float2bfloat16(d0.y)) + sf0.y;
-        d0.z = __bfloat162float(__float2bfloat16(d0.z)) + sf1.x;
-        d0.w = __bfloat162float(__float2bfloat16(d0.w)) + sf1.y;
-        d1.x = __bfloat162float(__float2bfloat16(d1.x)) + sf2.x;
-        d1.y = __bfloat162float(__float2bfloat16(d1.y)) + sf2.y;
-        d1.z = __bfloat162float(__float2bfloat16(d1.z)) + sf3.x;
-        d1.w = __bfloat162float(__float2bfloat16(d1.w)) + sf3.y;
-
+        float4 d0, d1;
+        if constexpr (reuse_local) {
+            // The outbound buffer already holds the local values rounded to BF16.
+            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&cached.x));
+            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&cached.y));
+            const float2 c = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&cached.z));
+            const float2 d = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&cached.w));
+            d0 = make_float4(a.x + sf0.x, a.y + sf0.y, b.x + sf1.x, b.y + sf1.y);
+            d1 = make_float4(c.x + sf2.x, c.y + sf2.y, d.x + sf3.x, d.y + sf3.y);
+        } else {
+            d0 = dst4[2 * i + 0];
+            d1 = dst4[2 * i + 1];
+            d0.x = __bfloat162float(__float2bfloat16(d0.x)) + sf0.x;
+            d0.y = __bfloat162float(__float2bfloat16(d0.y)) + sf0.y;
+            d0.z = __bfloat162float(__float2bfloat16(d0.z)) + sf1.x;
+            d0.w = __bfloat162float(__float2bfloat16(d0.w)) + sf1.y;
+            d1.x = __bfloat162float(__float2bfloat16(d1.x)) + sf2.x;
+            d1.y = __bfloat162float(__float2bfloat16(d1.y)) + sf2.y;
+            d1.z = __bfloat162float(__float2bfloat16(d1.z)) + sf3.x;
+            d1.w = __bfloat162float(__float2bfloat16(d1.w)) + sf3.y;
+        }
         dst4[2 * i + 0] = d0;
         dst4[2 * i + 1] = d1;
     }
@@ -519,12 +535,15 @@ static bool ggml_cuda_ar_can_vec8(const void * dst, const void * src, int64_t ne
 
 // wait: needs ggml_cuda_ar_can_vec8
 static void ggml_cuda_ar_launch_add_f32_bf16(
-        float * dst, const nv_bfloat16 * src, int64_t ne, cudaStream_t stream, const ggml_cuda_ar_wait_args * wait) {
+        float * dst, const nv_bfloat16 * src, int64_t ne, cudaStream_t stream, const ggml_cuda_ar_wait_args * wait, const uint4 * local) {
     if (ggml_cuda_ar_can_vec8(dst, src, ne)) {
         const int count8 = (int) (ne >> 3);
         constexpr int threads = 128;
         const int blocks = std::min<int>((count8 + threads - 1) / threads, 1024);
-        if (wait) {
+        // The cached vector is valid for one iteration per thread.
+        if (wait && local && blocks*threads >= count8) {
+            ggml_cuda_ar_add_f32_bf16_vec8_kernel<true, true><<<blocks, threads, 0, stream>>>(dst, src, count8, *wait, local);
+        } else if (wait) {
             ggml_cuda_ar_add_f32_bf16_vec8_kernel<true><<<blocks, threads, 0, stream>>>(dst, src, count8, *wait);
         } else {
             ggml_cuda_ar_add_f32_bf16_vec8_kernel<false><<<blocks, threads, 0, stream>>>(dst, src, count8, {});
@@ -1881,7 +1900,14 @@ cudaError_t ggml_cuda_ar_graph_reduce(
                 kernel<<<blocks, threads, 0, streams[j]>>>(local, static_cast<const float *>(peer), out, ne, post);
             }
         } else if (use_bf16) {
-            ggml_cuda_ar_launch_add_f32_bf16(static_cast<float *>(dst), static_cast<const nv_bfloat16 *>(peer), ne, streams[j], wait_in_add ? &wait : nullptr);
+            static const bool reuse = ggml_cuda_ar_env_u64("GGML_CUDA_AR_REUSE_LOCAL", 0) != 0;
+            const uint4 * local = reuse && wait_in_add && !packed[j] ?
+                    reinterpret_cast<const uint4 *>(p->graph_outbound[j] + (index % 2)*GGML_CUDA_AR_SLOT_BYTES) : nullptr;
+            static std::atomic<bool> logged{false};
+            if (local && log_paths && !logged.exchange(true)) {
+                GGML_LOG_WARN("optimization path: AllReduce local BF16 reuse captured\n");
+            }
+            ggml_cuda_ar_launch_add_f32_bf16(static_cast<float *>(dst), static_cast<const nv_bfloat16 *>(peer), ne, streams[j], wait_in_add ? &wait : nullptr, local);
         } else if (type == GGML_TYPE_F32) {
             ggml_cuda_ar_add_kernel<<<blocks, threads, 0, streams[j]>>>(static_cast<float *>(dst), static_cast<const float *>(peer), ne);
         } else if (type == GGML_TYPE_F16) {
