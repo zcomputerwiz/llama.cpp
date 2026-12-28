@@ -737,8 +737,8 @@ void process_shaders() {
             }
             string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i32", "copy_to_quant.comp", merge_maps(sr_dict, {{"B_TYPE", "uint"}, {"B_SIZE", "32"}}));
             string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i64", "copy_to_quant.comp", merge_maps(sr_dict, {{"B_TYPE", "uvec2"}, {"B_SIZE", "64"}}));
-            if (std::string(src.first) == "f32" && (dst == "q8_0" || dst == "q4_0")) {
-                string_to_spv("set_rows_f32_" + dst + "_i64_planar", "copy_to_quant.comp", merge_maps(sr_dict, {{"B_TYPE", "uvec2"}, {"B_SIZE", "64"}, {"PLANAR_KV", "1"}}));
+            if ((std::string(src.first) == "f32" || std::string(src.first) == "f16") && (dst == "q8_0" || dst == "q4_0")) {
+                string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i64_planar", "copy_to_quant.comp", merge_maps(sr_dict, {{"B_TYPE", "uvec2"}, {"B_SIZE", "64"}, {"PLANAR_KV", "1"}}));
             }
             if (dst == "f8_e4m3") {
                 string_to_spv("set_rows_" + std::string(src.first) + "_" + dst + "_i32_native", "copy_to_quant.comp", merge_maps(sr_dict, {{"B_TYPE", "uint"}, {"B_SIZE", "32"}, {"USE_NATIVE_FP8", "1"}}));
@@ -791,6 +791,8 @@ void process_shaders() {
     string_to_spv("flash_attn_bcast_q4_0_q4_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"K_Q4_0", "1"}, {"V_Q4_0", "1"}});
     string_to_spv("flash_attn_bcast_planar_q8_0_q8_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"PLANAR_KV", "1"}});
     string_to_spv("flash_attn_bcast_planar_q8_0_q4_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"V_Q4_0", "1"}, {"PLANAR_KV", "1"}});
+    string_to_spv("flash_attn_bcast_planar_q4_0_q8_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"K_Q4_0", "1"}, {"PLANAR_KV", "1"}});
+    string_to_spv("flash_attn_bcast_planar_q4_0_q4_0", "flash_attn_bcast_q.comp", {{"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV4", "f16vec4"}, {"ACC_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"K_Q4_0", "1"}, {"V_Q4_0", "1"}, {"PLANAR_KV", "1"}});
     string_to_spv("prefetch", "prefetch.comp", {});
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});
 

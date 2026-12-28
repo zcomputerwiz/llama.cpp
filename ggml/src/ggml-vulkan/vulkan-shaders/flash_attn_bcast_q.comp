@@ -88,6 +88,14 @@ void load_q8_block_k(uint row_word, uint b, out float scale, out uint qs[8]) {
 
 // Load one 32-element Q4_0 block scale and 4 packed uint32 words (16 bytes) from a K row (18 words per 128-dim row).
 void load_q4_block_k(uint row_word, uint b, out float scale, out uint qs[4]) {
+#ifdef PLANAR_KV
+    const vec2 hd = unpackHalf2x16(data_k[row_word + 16u + (b >> 1)]);
+    scale = ((b & 1u) == 0u) ? hd.x : hd.y;
+    const uint base = row_word + b * 4u;
+    [[unroll]] for (uint d = 0; d < 4; ++d) {
+        qs[d] = data_k[base + d];
+    }
+#else
     const uint base = row_word + (b >> 1) * 9u;
     if ((b & 1u) == 0u) {
         uint w0 = data_k[base];
@@ -103,6 +111,7 @@ void load_q4_block_k(uint row_word, uint b, out float scale, out uint qs[4]) {
             qs[d] = data_k[base + 5u + d];
         }
     }
+#endif
 }
 
 // Load raw V words for a lane (no subgroup ops so callers can batch and pipeline loads).

@@ -2971,13 +2971,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 bcast_data = planar_kv ? flash_attn_bcast_planar_q8_0_q4_0_data : flash_attn_bcast_q8_0_q4_0_data;
                 bcast_len  = planar_kv ? flash_attn_bcast_planar_q8_0_q4_0_len  : flash_attn_bcast_q8_0_q4_0_len;
             } else if (fa.first.k_type == GGML_TYPE_Q4_0 && fa.first.v_type == GGML_TYPE_Q8_0) {
-                bcast_name = "flash_attn_bcast_q4_0_q8_0";
-                bcast_data = flash_attn_bcast_q4_0_q8_0_data;
-                bcast_len  = flash_attn_bcast_q4_0_q8_0_len;
+                bcast_name = planar_kv ? "flash_attn_bcast_planar_q4_0_q8_0" : "flash_attn_bcast_q4_0_q8_0";
+                bcast_data = planar_kv ? flash_attn_bcast_planar_q4_0_q8_0_data : flash_attn_bcast_q4_0_q8_0_data;
+                bcast_len  = planar_kv ? flash_attn_bcast_planar_q4_0_q8_0_len  : flash_attn_bcast_q4_0_q8_0_len;
             } else if (fa.first.k_type == GGML_TYPE_Q4_0 && fa.first.v_type == GGML_TYPE_Q4_0) {
-                bcast_name = "flash_attn_bcast_q4_0_q4_0";
-                bcast_data = flash_attn_bcast_q4_0_q4_0_data;
-                bcast_len  = flash_attn_bcast_q4_0_q4_0_len;
+                bcast_name = planar_kv ? "flash_attn_bcast_planar_q4_0_q4_0" : "flash_attn_bcast_q4_0_q4_0";
+                bcast_data = planar_kv ? flash_attn_bcast_planar_q4_0_q4_0_data : flash_attn_bcast_q4_0_q4_0_data;
+                bcast_len  = planar_kv ? flash_attn_bcast_planar_q4_0_q4_0_len  : flash_attn_bcast_q4_0_q4_0_len;
             }
             ggml_vk_create_pipeline(device, fa.second, bcast_name, bcast_len, bcast_data, "main", 10,
                                     sizeof(vk_flash_attn_push_constants), {fa.first.Br, 1, 1},
@@ -4873,7 +4873,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[0][GGML_TYPE_F8_E4M3], "set_rows_f32_f8_e4m3_i64", FP8_SEL_LEN(device->float8_native, set_rows_f32_f8_e4m3_i64), FP8_SEL_DATA(device->float8_native, set_rows_f32_f8_e4m3_i64), "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
     }
     SET_ROWS(1, f16, _i32)
-    SET_ROWS(1, f16, _i64)
+    {
+        static const bool planar_kv = getenv("GGML_VK_PLANAR_KV") != nullptr;
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_F32],  "set_rows_f16_f32_i64",  set_rows_f16_f32_i64_len,  set_rows_f16_f32_i64_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_F16],  "set_rows_f16_f16_i64",  set_rows_f16_f16_i64_len,  set_rows_f16_f16_i64_data,  "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_BF16], "set_rows_f16_bf16_i64", set_rows_f16_bf16_i64_len, set_rows_f16_bf16_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_Q1_0], "set_rows_f16_q1_0_i64", set_rows_f16_q1_0_i64_len, set_rows_f16_q1_0_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_Q2_0], "set_rows_f16_q2_0_i64", set_rows_f16_q2_0_i64_len, set_rows_f16_q2_0_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_Q4_0], planar_kv ? "set_rows_f16_q4_0_i64_planar" : "set_rows_f16_q4_0_i64", planar_kv ? set_rows_f16_q4_0_i64_planar_len : set_rows_f16_q4_0_i64_len, planar_kv ? set_rows_f16_q4_0_i64_planar_data : set_rows_f16_q4_0_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_Q4_1], "set_rows_f16_q4_1_i64", set_rows_f16_q4_1_i64_len, set_rows_f16_q4_1_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_Q5_0], "set_rows_f16_q5_0_i64", set_rows_f16_q5_0_i64_len, set_rows_f16_q5_0_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_Q5_1], "set_rows_f16_q5_1_i64", set_rows_f16_q5_1_i64_len, set_rows_f16_q5_1_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_Q8_0], planar_kv ? "set_rows_f16_q8_0_i64_planar" : "set_rows_f16_q8_0_i64", planar_kv ? set_rows_f16_q8_0_i64_planar_len : set_rows_f16_q8_0_i64_len, planar_kv ? set_rows_f16_q8_0_i64_planar_data : set_rows_f16_q8_0_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_IQ4_NL], "set_rows_f16_iq4_nl_i64", set_rows_f16_iq4_nl_i64_len, set_rows_f16_iq4_nl_i64_data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_i64[1][GGML_TYPE_F8_E4M3], "set_rows_f16_f8_e4m3_i64", FP8_SEL_LEN(device->float8_native, set_rows_f16_f8_e4m3_i64), FP8_SEL_DATA(device->float8_native, set_rows_f16_f8_e4m3_i64), "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+    }
     SET_ROWS(2, bf16, _i32)
     SET_ROWS(2, bf16, _i64)
 #undef SET_ROWS
@@ -11964,7 +11978,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     };
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
     static const bool disable_dequant_kv = getenv("GGML_VK_FA_DISABLE_DEQUANT_KV") != nullptr;
-    const bool use_dequant_kv = !disable_dequant_kv && (fp8.mode == FA_FP8_NONE || kv_rows) &&
+    static const bool planar_kv_no_dequant = getenv("GGML_VK_PLANAR_KV") != nullptr;
+    const bool use_dequant_kv = !disable_dequant_kv && !(planar_kv_no_dequant && use_bcast && (k_quant || v_quant)) && (fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
