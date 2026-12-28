@@ -1769,6 +1769,18 @@ bool ggml_backend_meta_copy_tensor_async(ggml_backend_t backend_src, ggml_backen
     return false;
 }
 
+struct ggml_tensor * ggml_backend_meta_input_mirror(const ggml_tensor * tensor, size_t index) {
+    if (!tensor->buffer || !ggml_backend_buffer_is_meta(tensor->buffer)) {
+        return nullptr;
+    }
+    const auto split = ggml_backend_meta_get_split_state(tensor, false);
+    if (split.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        return nullptr;
+    }
+    auto * simple = ggml_backend_meta_buffer_simple_tensor(tensor, index);
+    return simple && ggml_are_same_layout(simple, tensor) ? simple : nullptr;
+}
+
 struct ggml_tensor * ggml_backend_meta_unwrap_tensor(const struct ggml_tensor * tensor, ggml_backend_dev_t dev) {
     if (!tensor || !tensor->buffer || !ggml_backend_buffer_is_meta(tensor->buffer)) {
         return nullptr;

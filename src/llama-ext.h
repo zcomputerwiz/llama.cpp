@@ -44,6 +44,8 @@ LLAMA_API int32_t llama_decode_dflash_tree_start(struct llama_context * ctx, str
 
 // Prepare a single-ubatch token verification decode ahead of launching, then patch token IDs and compute.
 LLAMA_API bool llama_decode_prepare(struct llama_context * ctx, const struct llama_batch_ext * batch);
+// On success, the matching decode_launch_tree completes bookkeeping without submitting the graph again.
+LLAMA_API bool llama_decode_submit_device_tree(struct llama_context * target, struct llama_context * draft);
 LLAMA_API int32_t llama_decode_launch(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens);
 LLAMA_API int32_t llama_decode_launch_tree(struct llama_context * ctx, const llama_token * tokens,
         const llama_pos * pos, const int32_t * parents, int32_t n_tokens);

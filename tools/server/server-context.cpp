@@ -4722,6 +4722,17 @@ private:
                         }
                         draft_async_prepared = llama_decode_prepare(ctx_tgt, batch.view.get());
                     }
+                    static const bool device_verify = [] {
+                        const char * value = std::getenv("LLAMA_MUSE_DEVICE_TREE_VERIFY");
+                        return value && std::atoi(value) != 0;
+                    }();
+                    if (device_verify && draft_async_prepared && ctx_dft && params_base.loop_prefill_tail <= 0 &&
+                            common_speculative_draft_async_is_tree(spec.get()) && llama_decode_submit_device_tree(ctx_tgt, ctx_dft)) {
+                        static std::atomic<bool> logged{false};
+                        if (!logged.exchange(true, std::memory_order_relaxed)) {
+                            SRV_INF("%s", "Muse CUDA tree submitted verifier inputs before host readback\n");
+                        }
+                    }
                     common_speculative_draft_async_finish(spec.get());
                     auto & slot = slots.front();
                     GGML_ASSERT((int32_t) slot.spec_draft.size() == draft_async_n);

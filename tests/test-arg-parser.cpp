@@ -502,12 +502,13 @@ static void test(void) {
         assert(common_get_env("LLAMA_QWEN4_LOOP_FINAL_TAPS") == "1");
         assert(common_get_env("GGML_CUDA_AR_GRAPH_PEER_READ_BYTES") == "32768");
 
-        argv = { "binary_name", "-m", "model.gguf", "--muse-draft-tp", "gather", "--muse-tree-early", "--muse-gpu-tree", "--dflash-device-mask", "--dflash-narrow-read", "--cuda-ar-reuse-local" };
+        argv = { "binary_name", "-m", "model.gguf", "--muse-draft-tp", "gather", "--muse-tree-early", "--muse-gpu-tree", "--muse-device-tree-verify", "--dflash-device-mask", "--dflash-narrow-read", "--cuda-ar-reuse-local" };
         common_params gather;
         assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), gather, LLAMA_EXAMPLE_SERVER));
         assert(common_get_env("LLAMA_MUSE_DRAFT_TP") == "gather");
         assert(common_get_env("LLAMA_MUSE_TREE_EARLY") == "1");
         assert(common_get_env("LLAMA_MUSE_GPU_TREE") == "1");
+        assert(common_get_env("LLAMA_MUSE_DEVICE_TREE_VERIFY") == "1");
         assert(common_get_env("LLAMA_DFLASH_DEVICE_MASK") == "1");
         assert(common_get_env("LLAMA_DFLASH_NARROW_READ") == "1");
         assert(common_get_env("GGML_CUDA_AR_REUSE_LOCAL") == "1");
@@ -519,7 +520,7 @@ static void test(void) {
             "--no-cuda-hc-post-pack",
             "--no-dflash-gpu-greedy",
             "--no-dflash-repeat-mask",
-            "--no-muse-draft-prefix", "--muse-draft-tp", "off", "--no-muse-tree-early", "--no-muse-gpu-tree", "--no-dflash-device-mask", "--no-dflash-narrow-read", "--no-cuda-ar-reuse-local",
+            "--no-muse-draft-prefix", "--muse-draft-tp", "off", "--no-muse-tree-early", "--no-muse-gpu-tree", "--no-muse-device-tree-verify", "--no-dflash-device-mask", "--no-dflash-narrow-read", "--no-cuda-ar-reuse-local",
             "--no-qwen4-ple-skip-prefetch",
             "--no-cuda-fa-balance",
             "--no-cuda-fa-mask-bits",
@@ -557,6 +558,7 @@ static void test(void) {
         assert(common_get_env("LLAMA_MUSE_DRAFT_TP") == "off");
         assert(common_get_env("LLAMA_MUSE_TREE_EARLY") == "0");
         assert(common_get_env("LLAMA_MUSE_GPU_TREE") == "0");
+        assert(common_get_env("LLAMA_MUSE_DEVICE_TREE_VERIFY") == "0");
         assert(common_get_env("LLAMA_DFLASH_DEVICE_MASK") == "0");
         assert(common_get_env("LLAMA_DFLASH_NARROW_READ") == "0");
         assert(common_get_env("GGML_CUDA_AR_REUSE_LOCAL") == "0");

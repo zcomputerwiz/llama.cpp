@@ -135,6 +135,18 @@ static __global__ void build(const float * lattice, int stride, int32_t * result
         result[rank+32] = tid ? (int) lattice[node.depth*stride + node.candidate] : 0;
     }
 }
+static __global__ void pack_verify(int32_t * result, int32_t anchor, int32_t pos0) {
+    const int node = threadIdx.x;
+    result[48 + node] = node ? result[32 + node] : anchor;
+    result[64 + node] = pos0 + result[16 + node];
+
+    uint32_t mask = 0;
+    for (int parent = node; parent >= 0; parent = result[parent]) {
+        mask |= 1u << parent;
+    }
+    result[80 + node] = (int32_t) mask;
+}
+
 } // namespace dflash_tree_cuda
 
 static bool ggml_backend_cuda_dflash_tree(ggml_backend_t backend, const ggml_tensor * lattice, ggml_backend_buffer_t & result, int32_t * output) {
@@ -149,7 +161,7 @@ static bool ggml_backend_cuda_dflash_tree(ggml_backend_t backend, const ggml_ten
     ggml_cuda_set_device(ctx->device);
     constexpr size_t result_size = 48*sizeof(int32_t);
     if (!result) {
-        result = ggml_backend_buft_alloc_buffer(lattice->buffer->buft, result_size);
+        result = ggml_backend_buft_alloc_buffer(lattice->buffer->buft, 96*sizeof(int32_t));
     }
     if (!result || result->buft != lattice->buffer->buft) {
         return false;
@@ -159,4 +171,85 @@ static bool ggml_backend_cuda_dflash_tree(ggml_backend_t backend, const ggml_ten
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(output, device_result, result_size, cudaMemcpyDeviceToHost, ctx->stream()));
     return true;
+}
+
+static bool ggml_backend_cuda_dflash_patch_verify(
+        ggml_backend_t draft, ggml_backend_buffer_t tree, ggml_backend_t target,
+        const ggml_tensor * const * inputs, ggml_tensor * const * copies, int32_t anchor, int32_t pos0) {
+#ifdef GGML_CUDA_NO_PEER_COPY
+    GGML_UNUSED(draft); GGML_UNUSED(tree); GGML_UNUSED(target); GGML_UNUSED(inputs);
+    GGML_UNUSED(copies); GGML_UNUSED(anchor); GGML_UNUSED(pos0);
+    return false;
+#else
+    if (!ggml_backend_is_meta(target) || ggml_backend_meta_n_backends(target) != 2) {
+        return false;
+    }
+
+    ggml_backend_t destinations[2];
+    ggml_tensor * mirrors[2][4];
+    size_t offsets[4];
+    auto * src = static_cast<ggml_backend_cuda_context *>(draft->context);
+    for (int g = 0; g < 2; ++g) {
+        destinations[g] = ggml_backend_meta_simple_backend(target, g);
+        if (!ggml_backend_is_cuda(destinations[g])) {
+            return false;
+        }
+        auto * dst = static_cast<ggml_backend_cuda_context *>(destinations[g]->context);
+        for (int i = 0; i < 4; ++i) {
+            auto * mirror = ggml_backend_meta_input_mirror(copies[i], g);
+            const size_t tail = (i < 2 ? 16 : 32)*sizeof(int32_t);
+            if (!mirror || !mirror->buffer || mirror->buffer->buft != ggml_backend_cuda_buffer_type(dst->device) ||
+                    !ggml_is_contiguous(mirror) || mirror->type != GGML_TYPE_I32 ||
+                    ggml_nbytes(mirror) < tail || ggml_nbytes(inputs[i]) != ggml_nbytes(mirror)) {
+                return false;
+            }
+            mirrors[g][i] = mirror;
+            offsets[i] = ggml_nbytes(mirror) - tail;
+            if ((i < 2 && offsets[i] != 0) || (i >= 2 && !ggml_backend_buffer_is_host(inputs[i]->buffer))) {
+                return false;
+            }
+        }
+    }
+
+    auto * data = static_cast<int32_t *>(ggml_backend_buffer_get_base(tree));
+    ggml_cuda_set_device(src->device);
+    dflash_tree_cuda::pack_verify<<<1, 16, 0, src->stream()>>>(data, anchor, pos0);
+    CUDA_CHECK(cudaGetLastError());
+    if (!src->copy_event) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&src->copy_event, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(src->copy_event, src->stream()));
+
+    for (int g = 0; g < 2; ++g) {
+        auto * dst = static_cast<ggml_backend_cuda_context *>(destinations[g]->context);
+        ggml_cuda_set_device(dst->device);
+        for (int i = 2; i < 4; ++i) {
+            ggml_backend_tensor_set_async(destinations[g], mirrors[g][i], inputs[i]->data, 0, offsets[i]);
+        }
+        if (dst != src) {
+            CUDA_CHECK(cudaStreamWaitEvent(dst->stream(), src->copy_event, 0));
+        }
+        const void * packed[4] = {data + 48, data + 64, data + 64, data + 64};
+        const int src_device = ggml_cuda_get_physical_device(src->device);
+        const int dst_device = ggml_cuda_get_physical_device(dst->device);
+        for (int i = 0; i < 4; ++i) {
+            void * out = static_cast<char *>(mirrors[g][i]->data) + offsets[i];
+            const size_t size = (i < 2 ? 16 : 32)*sizeof(int32_t);
+            if (src_device == dst_device) {
+                CUDA_CHECK(cudaMemcpyAsync(out, packed[i], size, cudaMemcpyDeviceToDevice, dst->stream()));
+            } else {
+                CUDA_CHECK(cudaMemcpyPeerAsync(out, dst_device, packed[i], src_device, size, dst->stream()));
+            }
+        }
+        if (dst != src) {
+            if (!dst->copy_event) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&dst->copy_event, cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventRecord(dst->copy_event, dst->stream()));
+            // The next draft can reuse the packed buffer once this device has copied it.
+            CUDA_CHECK(cudaStreamWaitEvent(src->stream(), dst->copy_event, 0));
+        }
+    }
+    return true;
+#endif
 }

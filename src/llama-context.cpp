@@ -18,6 +18,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -2993,6 +2994,7 @@ void llama_context::finish_loop_pp_state() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill, dflash_selection * selection) {
+    dflash_tree_backend = nullptr;
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -3534,6 +3536,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                     const auto tree = reg ? reinterpret_cast<tree_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_tree")) : nullptr;
                     auto result = buf_dflash_tree.get();
                     selection->selected = tree && tree(backend_h, t_h_nextn, result, reinterpret_cast<int32_t *>(embd_nextn_out));
+                    if (selection->selected) {
+                        dflash_tree_backend = backend_h;
+                    }
                     if (result != buf_dflash_tree.get()) {
                         buf_dflash_tree.reset(result);
                     }
@@ -6648,6 +6653,58 @@ int32_t llama_decode_dflash_lattice_finish(llama_context * ctx) {
     return 0;
 }
 
+bool llama_context::decode_submit_device_tree(llama_context & draft) {
+    auto & prep = verify_prep;
+    if (!prep.valid || prep.submitted || prep.n_tokens_all != 16 || !draft.dflash_tree_backend) {
+        return false;
+    }
+
+    static const bool log_paths = std::getenv("LLAMA_OPT_PATH_LOG") != nullptr;
+    const ggml_tensor * inputs[] = {prep.tokens.tensor, prep.positions.tensor, prep.causal.tensor, prep.causal_swa.tensor};
+    ggml_tensor * copies[4];
+    ggml_backend_t target_backend = nullptr;
+    auto * sched = active_sched();
+    for (int i = 0; i < 4; ++i) {
+        ggml_backend_t backend = nullptr;
+        if (!inputs[i] || !(copies[i] = ggml_backend_sched_get_input_copy(sched, inputs[i], &backend)) ||
+                (target_backend && backend != target_backend)) {
+            static std::atomic<bool> logged{false};
+            if (log_paths && !logged.exchange(true)) {
+                LLAMA_LOG_INFO("%s: input %d has no eligible device copy (%d splits)\n",
+                        __func__, i, ggml_backend_sched_get_n_splits(sched));
+            }
+            return false;
+        }
+        target_backend = backend;
+    }
+
+    auto * source = draft.dflash_tree_backend;
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(source));
+    using patch_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, ggml_backend_t,
+            const ggml_tensor * const *, ggml_tensor * const *, int32_t, int32_t);
+    auto patch = reg ? reinterpret_cast<patch_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_patch_verify")) : nullptr;
+    if (!patch || !patch(source, draft.buf_dflash_tree.get(), target_backend, inputs, copies, prep.ubatch.token[0], prep.ubatch.pos[0])) {
+        static std::atomic<bool> logged{false};
+        if (log_paths && !logged.exchange(true)) {
+            LLAMA_LOG_INFO("%s: target input copies do not support the CUDA tree handoff\n", __func__);
+        }
+        return false;
+    }
+
+    struct clear_preloaded_inputs {
+        ggml_backend_sched_t sched;
+        ~clear_preloaded_inputs() { ggml_backend_sched_set_preloaded_inputs(sched, nullptr, 0); }
+    } clear{sched};
+    ggml_backend_sched_set_preloaded_inputs(sched, inputs, 4);
+    prep.status = decode_submit_verify(prep);
+    prep.submitted = true;
+    return true;
+}
+
+bool llama_decode_submit_device_tree(llama_context * target, llama_context * draft) {
+    return target->decode_submit_device_tree(*draft);
+}
+
 int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens,
         const llama_pos * pos, const int32_t * parents) {
     GGML_ASSERT(verify_prep.valid && n_tokens == (int32_t) verify_prep.n_tokens_all);
@@ -6659,6 +6716,9 @@ int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens,
     if (pos && parents) {
         GGML_ASSERT(n_tokens <= 32);
         std::memcpy(prep.ubatch.pos, pos, (size_t) n_tokens * sizeof(llama_pos));
+    }
+    GGML_ASSERT(!prep.submitted || (pos && parents));
+    if (!prep.submitted && pos && parents) {
         // each node sees itself and its ancestors, parents come before their children
         int32_t tail[64];
         for (int32_t i = 0; i < n_tokens; ++i) {
@@ -6673,9 +6733,11 @@ int llama_context::decode_launch(const llama_token * tokens, int32_t n_tokens,
         prep.causal.write(tail);
         prep.causal_swa.write(tail);
     }
-    prep.tokens.write(tokens);
+    if (!prep.submitted) {
+        prep.tokens.write(tokens);
+    }
 
-    const ggml_status status = decode_submit_verify(prep);
+    const ggml_status status = prep.submitted ? prep.status : decode_submit_verify(prep);
     return decode_finish_verify(prep, status, pos, parents);
 }
 

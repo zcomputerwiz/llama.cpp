@@ -1312,6 +1312,9 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    const ggml_tensor * const * preloaded_inputs;
+    size_t n_preloaded_inputs;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2325,6 +2328,12 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
 
+    for (size_t i = 0; i < sched->n_preloaded_inputs; ++i) {
+        if (sched->preloaded_inputs[i] == input) {
+            return false;
+        }
+    }
+
     // read before the previous split, wait for the copy only
     if (split == &sched->splits[sched->prefetch_split]) {
         for (int i = 0; i < sched->n_prefetched; i++) {
@@ -2847,6 +2856,25 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
         // which avoids changes in the graph that could cause CUDA or other graphs to be disabled
         sched->next_copy = 0;
     }
+}
+
+ggml_tensor * ggml_backend_sched_get_input_copy(ggml_backend_sched_t sched, const ggml_tensor * input, ggml_backend_t * backend) {
+    if (!sched->is_alloc || sched->n_splits != 1 || sched->n_copies != 1) {
+        return nullptr;
+    }
+    auto * split = &sched->splits[0];
+    for (int i = 0; i < split->n_inputs; ++i) {
+        if (split->inputs[i].tensor == input && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[i])) {
+            *backend = sched->backends[split->backend_id];
+            return ggml_backend_sched_split_input_copy(sched, split, i);
+        }
+    }
+    return nullptr;
+}
+
+void ggml_backend_sched_set_preloaded_inputs(ggml_backend_sched_t sched, const ggml_tensor * const * inputs, size_t count) {
+    sched->preloaded_inputs = inputs;
+    sched->n_preloaded_inputs = count;
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {

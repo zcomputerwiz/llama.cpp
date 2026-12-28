@@ -188,6 +188,7 @@ struct llama_context {
                dflash_selection * selection = nullptr);
 
     bool decode_prepare(const llama_batch_ext & batch_inp);
+    bool decode_submit_device_tree(llama_context & draft);
     int  decode_launch(const llama_token * tokens, int32_t n_tokens,
             const llama_pos * pos = nullptr, const int32_t * parents = nullptr);
 
@@ -604,6 +605,7 @@ private:
     // ordered with the reader context like the layer input buffer
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_dflash_tree;
+    ggml_backend_t          dflash_tree_backend = nullptr;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;
     ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
@@ -664,6 +666,8 @@ private:
             }
         };
         patch tokens, positions, causal, causal_swa;
+        bool submitted = false;
+        ggml_status status = GGML_STATUS_SUCCESS;
     };
     ggml_status decode_submit_verify(const verify_prep_state & prep);
     int decode_finish_verify(const verify_prep_state & prep, ggml_status status,
