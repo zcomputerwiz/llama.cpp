@@ -1263,6 +1263,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         return split_state;
     };
 
+    // The scheduler adds views of weights to every graph. In the cache they would replace each other and clear the states of all the weights.
+    if (tensor->op == GGML_OP_NONE && tensor->view_src != nullptr && ggml_backend_buffer_is_meta(tensor->view_src->buffer)) {
+        return ggml_backend_meta_get_split_state(stc, tensor->view_src, assume_sync);
+    }
+
     const std::pair key = std::make_pair(tensor, assume_sync);
     auto it = buf_ctx->split_state_cache.find(key);
     if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
