@@ -85,7 +85,7 @@ void main() {
     const uint x_n_blocks = (p.KV + 31u) >> 5;
     const uint x_words = (x_n_blocks + 31u) >> 5;
     const uint x_base = ((batch * p.nek2 + kv_head) * tok_groups + (gl_WorkGroupID.x % tok_groups)) * x_words;
-    const bool use_xmask = p.ne2 >= 64u && p.KV >= 8192u && x_n_blocks <= 4096u;
+    const bool use_xmask = p.ne2 >= 64u && p.KV >= 8192u;
 #endif
     [[dont_unroll]] for (uint c0 = (split * num_subgroups + subgroupBroadcastFirst(gl_SubgroupID)) * SG_SIZE; c0 < p.KV; c0 += p.k_num * WorkGroupSize) {
 #ifdef XATTN_MASK

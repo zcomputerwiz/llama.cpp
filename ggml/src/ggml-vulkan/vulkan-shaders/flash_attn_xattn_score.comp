@@ -61,10 +61,12 @@ layout (push_constant) uniform parameter {
 // K: [HSK=128] f16 scratch (uvec4 = 16 bytes -> 16 uvec4 per head)
 // M: f16 mask
 // O: uint32_t bitmask, 1 bit per 32-cell KV block
+// S: optional global f16 score scratch when n_blocks > MAX_XATTN_BLOCKS
 layout (binding = 0) readonly buffer Q { vec4 data_q[]; };
 layout (binding = 1) readonly buffer K { uvec4 data_k[]; };
 layout (binding = 2) readonly buffer M { float16_t data_m[]; };
 layout (binding = 3) writeonly buffer O { uint32_t data_xmask[]; };
+layout (binding = 4) buffer S { float16_t data_scores[]; };
 
 shared f16vec4 q_sh[MAX_Q_ROWS][32];
 shared float block_scores[MAX_XATTN_BLOCKS];
@@ -83,9 +85,8 @@ void main() {
     const uint batch = gl_WorkGroupID.z;
 
     const uint n_blocks = (p.KV + 31u) >> 5;
-    if (n_blocks > MAX_XATTN_BLOCKS) {
-        return;
-    }
+    const bool use_global_scores = n_blocks > MAX_XATTN_BLOCKS;
+    const uint score_base = ((batch * p.nek2 + kv_head) * tok_groups + tok_g) * n_blocks;
 
     const uint heads_per_kv = min(p.gqa_ratio, MAX_Q_ROWS / gqa_tok);
     const uint head_base = kv_head * p.gqa_ratio;
@@ -147,7 +148,11 @@ void main() {
         // combine across the two half_sgs
         b_max = max(b_max, subgroupShuffleXor(b_max, 16u));
         if (lane == 0u) {
-            block_scores[b] = b_max;
+            if (use_global_scores) {
+                data_scores[score_base + b] = float16_t(clamp(b_max, -65504.0, 65504.0));
+            } else {
+                block_scores[b] = b_max;
+            }
             local_max = max(local_max, b_max);
         }
     }
@@ -169,7 +174,8 @@ void main() {
     for (uint w = sg; w < words; w += 8u) {
         const uint b = (w << 5) + lane;
         const bool is_prot = (b < n_blocks) && ((b * 32u < 128u) || (b * 32u + 2048u >= q_pos));
-        const bool keep = (b < n_blocks) && (is_prot || (block_scores[b] >= thresh));
+        const float bs = (b < n_blocks) ? (use_global_scores ? float(data_scores[score_base + b]) : block_scores[b]) : -1e30;
+        const bool keep = (b < n_blocks) && (is_prot || (bs >= thresh));
         const uvec4 ballot = subgroupBallot(keep);
         if (lane == 0u) {
             data_xmask[out_base + w] = ballot.x;
