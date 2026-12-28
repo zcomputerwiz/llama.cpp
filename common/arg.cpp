@@ -3329,14 +3329,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_GRAPH_CACHE"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
-        {"--muse-draft-tp"}, "{off,ffn,full}",
-        "split Muse DFlash2 FFN or FFN and attention with -sm tensor (experimental, default: off)",
+        {"--muse-draft-tp"}, "{off,ffn,gather,full}",
+        "split Muse DFlash2 FFN, gate/up only (gather), or FFN and attention with -sm tensor (experimental, default: off)",
         [](common_params & params, const std::string & value) {
-            if (value != "off" && value != "ffn" && value != "full") {
-                throw std::invalid_argument("expected off, ffn or full");
+            if (value != "off" && value != "ffn" && value != "gather" && value != "full") {
+                throw std::invalid_argument("expected off, ffn, gather or full");
             }
             params.startup_env["LLAMA_MUSE_DRAFT_TP"] = value;
         }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--muse-tree-early"}, {"--no-muse-tree-early"},
+        "queue all 16 Muse tree KV projections before target synchronization (experimental, default: disabled)",
+        [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_TREE_EARLY"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
         {"--muse-draft-prefix"}, {"--no-muse-draft-prefix"},
@@ -3571,6 +3576,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.dflash_meta_async_copy = value;
         }
     ).set_env("LLAMA_ARG_DFLASH_META_ASYNC_COPY"));
+    add_opt(common_arg(
+        {"--cuda-norm-prefetch"}, {"--no-cuda-norm-prefetch"},
+        "preload weights and residuals for packed 6656-wide CUDA normalization (default: disabled)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_NORM_PREFETCH"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
+        {"--cuda-ar-fuse-pack"}, {"--no-cuda-ar-fuse-pack"},
+        "write BF16 peer slots from eligible CUDA Q4_K projections (default: disabled)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_AR_FUSE_PACK"] = value ? "1" : "0"; }
+    ).set_startup());
     add_opt(common_arg(
         {"--cuda-ar-peer-slots"},
         {"--no-cuda-ar-peer-slots"},

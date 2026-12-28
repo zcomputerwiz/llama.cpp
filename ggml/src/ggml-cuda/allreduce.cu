@@ -707,6 +707,7 @@ struct ggml_cuda_ar_pipeline {
     // Disjoint resources for CUDA-graph-captured AllReduce so eager warmup never collides.
     bool                      capture_ready = false;
     uint8_t *                 graph_scratch[2];
+    bool                      gather_slots;
     size_t                    graph_peer_read_bytes;
     bool                      graph_pingpong;
     bool                      graph_peer_slots;
@@ -1650,7 +1651,9 @@ bool ggml_cuda_ar_can_capture(
     const bool      use_bf16    = ggml_cuda_ar_uses_bf16(p, input_type, ne, tensors[0]->op);
     const ggml_type wire_type   = use_bf16 ? GGML_TYPE_BF16 : input_type;
     const size_t    wire_nbytes = (size_t) ne * ggml_type_size(wire_type);
-    if (p->copy_threshold > 0 && wire_nbytes >= p->copy_threshold) {
+    // The draft gather packs each half during capture. Its FP32 fallback also fits the ping-pong slot.
+    const bool gather = event_graph && ggml_cuda_is_draft_gather(tensors[0]) && wire_nbytes <= GGML_CUDA_AR_GRAPH_SCRATCH_BYTES/2;
+    if (!gather && p->copy_threshold > 0 && wire_nbytes >= p->copy_threshold) {
         return false;
     }
     if (event_graph) {
@@ -1662,7 +1665,7 @@ bool ggml_cuda_ar_can_capture(
     return true;
 }
 
-bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * p) {
+bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * p, bool gather) {
     if (!p->peer_ok) {
         return false;
     }
@@ -1678,9 +1681,11 @@ bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * p) {
         *flag = 0;
         ggml_cuda_ar_poll_failed = flag;
     }
+    p->gather_slots = gather && ggml_cuda_ar_env_u64("GGML_CUDA_DRAFT_GATHER_PACK", 1);
+    const size_t extra = p->gather_slots ? 2*GGML_CUDA_AR_SLOT_BYTES : 0;
     for (int j = 0; j < 2; ++j) {
         ggml_cuda_set_device(p->devices[j]);
-        if (cudaMalloc(reinterpret_cast<void **>(&p->graph_scratch[j]), 2*GGML_CUDA_AR_GRAPH_SCRATCH_BYTES) != cudaSuccess ||
+        if (cudaMalloc(reinterpret_cast<void **>(&p->graph_scratch[j]), 2*GGML_CUDA_AR_GRAPH_SCRATCH_BYTES + extra) != cudaSuccess ||
                 cudaEventCreateWithFlags(&p->graph_edge[j], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&p->graph_consumed[j], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&p->graph_boundary[j], cudaEventDisableTiming) != cudaSuccess) {
@@ -1756,9 +1761,27 @@ void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline * p, const cudaStream_t stre
     }
 }
 
+void * ggml_cuda_ar_gather_slot(ggml_cuda_ar_pipeline * p, int rank, size_t index, size_t bytes) {
+    if (!p->gather_slots || bytes > GGML_CUDA_AR_SLOT_BYTES) {
+        return nullptr;
+    }
+    return p->graph_scratch[rank] + 2*GGML_CUDA_AR_GRAPH_SCRATCH_BYTES + (index % 2)*GGML_CUDA_AR_SLOT_BYTES;
+}
+
+void * ggml_cuda_ar_graph_pack_slot(ggml_cuda_ar_pipeline * p, int rank, const ggml_tensor * node, size_t index) {
+    // The first two writes must wait for consumers from the previous graph.
+    if (index < 2 || !p->graph_peer_slots || p->graph_peer_read_bytes || node->op != GGML_OP_MUL_MAT ||
+            !(node->flags & GGML_TENSOR_FLAG_COMPUTE) || !ggml_is_contiguous(node) || !ggml_is_matrix(node) ||
+            !ggml_cuda_ar_uses_bf16(p, node->type, ggml_nelements(node), node->op) ||
+            ggml_nelements(node)*sizeof(nv_bfloat16) > GGML_CUDA_AR_SLOT_BYTES) {
+        return nullptr;
+    }
+    return p->graph_outbound[rank] + (index % 2)*GGML_CUDA_AR_SLOT_BYTES;
+}
+
 cudaError_t ggml_cuda_ar_graph_reduce(
         ggml_cuda_ar_pipeline * p, const cudaStream_t streams[2], ggml_tensor * const * tensors,
-        ggml_tensor * const * posts, bool post_has_gate_chain, size_t & reduce_index) {
+        ggml_tensor * const * posts, const bool packed[2], bool post_has_gate_chain, size_t & reduce_index) {
     const int64_t ne = ggml_nelements(tensors[0]);
     if (ne == 0) {
         return cudaSuccess;
@@ -1802,7 +1825,11 @@ cudaError_t ggml_cuda_ar_graph_reduce(
         if (use_bf16) {
             auto * wire = reinterpret_cast<nv_bfloat16 *>(slotted_peer ?
                 p->graph_outbound[j] + (index % 2)*GGML_CUDA_AR_SLOT_BYTES : p->graph_scratch[j] + GGML_CUDA_AR_GRAPH_SCRATCH_BYTES);
-            ggml_get_to_bf16_cuda(GGML_TYPE_F32)(src, wire, ne, streams[j]);
+            if (!packed[j]) {
+                ggml_get_to_bf16_cuda(GGML_TYPE_F32)(src, wire, ne, streams[j]);
+            } else {
+                GGML_ASSERT(slotted_peer && index >= 2 && !protect_outbound);
+            }
             CUDA_CHECK(cudaGetLastError());
             src = wire;
         }
@@ -2042,7 +2069,7 @@ bool ggml_cuda_ar_allreduce(ggml_cuda_ar_pipeline *, ggml_backend_t *, ggml_tens
 bool ggml_cuda_ar_can_capture(const ggml_cuda_ar_pipeline *, ggml_tensor * const *, bool) {
     return false;
 }
-bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline *) {
+bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline *, bool) {
     return false;
 }
 void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline *, const cudaStream_t[2], int, bool) {
@@ -2059,8 +2086,14 @@ bool ggml_cuda_ar_drop_poll(ggml_cuda_ar_pipeline *) {
 void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline *, const cudaStream_t[2]) {
     GGML_ABORT("event graph is unavailable");
 }
+void * ggml_cuda_ar_gather_slot(ggml_cuda_ar_pipeline *, int, size_t, size_t) {
+    return nullptr;
+}
+void * ggml_cuda_ar_graph_pack_slot(ggml_cuda_ar_pipeline *, int, const ggml_tensor *, size_t) {
+    return nullptr;
+}
 cudaError_t ggml_cuda_ar_graph_reduce(
-        ggml_cuda_ar_pipeline *, const cudaStream_t[2], ggml_tensor * const *, ggml_tensor * const *, bool, size_t &) {
+        ggml_cuda_ar_pipeline *, const cudaStream_t[2], ggml_tensor * const *, ggml_tensor * const *, const bool[2], bool, size_t &) {
     GGML_ABORT("event graph is unavailable");
 }
 bool ggml_cuda_ar_ensure_capture_resources(ggml_cuda_ar_pipeline *) {

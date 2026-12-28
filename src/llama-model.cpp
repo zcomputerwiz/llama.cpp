@@ -624,8 +624,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     auto get_tensor_config = [&]() -> tensor_config {
         if (ud->dflash_ffn_only && !std::regex_match(tensor_name, pattern_ffn_up_weight) &&
                 !std::regex_match(tensor_name, pattern_ffn_gate_weight) &&
-                !std::regex_match(tensor_name, pattern_ffn_down_weight)) {
-            // Mirror attention and KV so only the FFN down projection needs a reduction.
+                (ud->dflash_gather || !std::regex_match(tensor_name, pattern_ffn_down_weight))) {
+            // Gather mode also mirrors the down projection to keep its original summation order.
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
         }
         if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {

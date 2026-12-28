@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
@@ -1028,7 +1029,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 // One block per row. All of x and a is read before the first write, so add and mul2 may use the same memory as x or a.
 // pack: also store mul2 quantized, the blocks after the last row store zeros.
-template <int block_size, int vpt, bool pack>
+template <int block_size, int vpt, bool pack, bool preload = false>
 static __global__ void rms_norm_add_rms_norm_f32(const float4 * x, const float4 * w1, const float4 * a, const float4 * w2,
         float4 * add, float4 * mul2, const int ncols, const float eps1, const float eps2, const int nrows, int4 * packed) {
     ggml_cuda_pdl_lc();
@@ -1048,13 +1049,18 @@ static __global__ void rms_norm_add_rms_norm_f32(const float4 * x, const float4 
         }
     }
 
-    float4 v[vpt];
+    float4 v[vpt], first[vpt], residual[vpt], second[vpt];
     float  sum = 0.0f;
 #pragma unroll
     for (int k = 0; k < vpt; k++) {
         const int i = threadIdx.x + k*block_size;
         if (i < ncols4) {
             v[k] = x[offset + i];
+            if constexpr (preload) {
+                first[k] = w1[i];
+                residual[k] = a[offset + i];
+                second[k] = w2[i];
+            }
             sum += v[k].x*v[k].x + v[k].y*v[k].y + v[k].z*v[k].z + v[k].w*v[k].w;
         }
     }
@@ -1066,8 +1072,8 @@ static __global__ void rms_norm_add_rms_norm_f32(const float4 * x, const float4 
     for (int k = 0; k < vpt; k++) {
         const int i = threadIdx.x + k*block_size;
         if (i < ncols4) {
-            const float4 m = w1[i];
-            const float4 r = a[offset + i];
+            const float4 m = preload ? first[k] : w1[i];
+            const float4 r = preload ? residual[k] : a[offset + i];
             v[k].x = scale1*v[k].x*m.x + r.x;
             v[k].y = scale1*v[k].y*m.y + r.y;
             v[k].z = scale1*v[k].z*m.z + r.z;
@@ -1086,7 +1092,7 @@ static __global__ void rms_norm_add_rms_norm_f32(const float4 * x, const float4 
     for (int k = 0; k < vpt; k++) {
         const int i = threadIdx.x + k*block_size;
         if (i < ncols4) {
-            const float4 m = w2[i];
+            const float4 m = preload ? second[k] : w2[i];
             const float4 r = make_float4(scale2*v[k].x*m.x, scale2*v[k].y*m.y, scale2*v[k].z*m.z, scale2*v[k].w*m.w);
             mul2[offset + i] = r;
             if constexpr (pack) {
@@ -1123,6 +1129,14 @@ void ggml_cuda_op_rms_norm_add_rms_norm(ggml_backend_cuda_context & ctx, const g
         ggml_cuda_kernel_launch(kernel, launch_params, (const float4 *) x->data, (const float4 *) w1->data, (const float4 *) a->data,
             (const float4 *) w2->data, (float4 *) add->data, (float4 *) mul2->data, ncols, eps1, eps2, nrows, packed);
     };
+    static const bool preload = [] {
+        const char * env = std::getenv("GGML_CUDA_NORM_PREFETCH");
+        return env && std::atoi(env) != 0;
+    }();
+    if (preload && ncols == 6656 && packed && nrows <= 16) {
+        launch(rms_norm_add_rms_norm_f32<1024, 2, true, true>, 1024);
+        return;
+    }
     if (ncols <= 4*512) {
         launch(packed ? rms_norm_add_rms_norm_f32<512, 1, true> : rms_norm_add_rms_norm_f32<512, 1, false>, 512);
     } else if (ncols <= 4*1024) {

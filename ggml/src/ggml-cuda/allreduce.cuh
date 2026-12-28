@@ -4,6 +4,7 @@
 #include "ggml-backend-impl.h"
 
 #include <cstddef>
+#include <cstring>
 
 // Opaque pipeline context -- owns all pinned buffers, streams, and events.
 struct ggml_cuda_ar_pipeline;
@@ -40,7 +41,12 @@ bool ggml_cuda_ar_ensure_capture_resources(
 
 bool ggml_cuda_ar_can_fuse_capture_add(const ggml_cuda_ar_pipeline * pipeline);
 
-bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * pipeline);
+inline bool ggml_cuda_is_draft_gather(const ggml_tensor * node) {
+    constexpr char prefix[] = "dflash_ffn_gather-";
+    return node->op == GGML_OP_PAD && strncmp(node->name, prefix, sizeof(prefix) - 1) == 0;
+}
+
+bool ggml_cuda_ar_ensure_graph_events(ggml_cuda_ar_pipeline * pipeline, bool gather);
 void ggml_cuda_ar_graph_link(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2], int from, bool boundary);
 // Abort if a device-side peer wait timed out, since its results are invalid.
 void ggml_cuda_ar_check_poll();
@@ -51,12 +57,29 @@ int ggml_cuda_ar_poll_failures();
 // True once per pipeline after a timeout, the captured graphs then have to be rebuilt without polling.
 bool ggml_cuda_ar_drop_poll(ggml_cuda_ar_pipeline * pipeline);
 void ggml_cuda_ar_graph_begin(ggml_cuda_ar_pipeline * pipeline, const cudaStream_t streams[2]);
+void * ggml_cuda_ar_gather_slot(ggml_cuda_ar_pipeline * p, int rank, size_t index, size_t bytes);
+void * ggml_cuda_ar_graph_pack_slot(ggml_cuda_ar_pipeline * p, int rank, const ggml_tensor * node, size_t index);
+
+// Only the matching terminal projection on the capture stream may fill this slot.
+struct ggml_cuda_ar_pack {
+    const ggml_tensor * target;
+    cudaStream_t stream;
+    void * slot;
+    bool written = false;
+    static thread_local ggml_cuda_ar_pack * active;
+    ggml_cuda_ar_pack(const ggml_tensor * t, cudaStream_t s, void * ptr) : target(t), stream(s), slot(ptr) {
+        GGML_ASSERT(!active);
+        active = this;
+    }
+    ~ggml_cuda_ar_pack() { active = nullptr; }
+};
+
 cudaError_t ggml_cuda_ar_graph_reduce(
     ggml_cuda_ar_pipeline * pipeline,
     const cudaStream_t streams[2],
     ggml_tensor * const * tensors,
     ggml_tensor * const * posts,
-    bool post_has_gate_chain,
+    const bool packed[2], bool post_has_gate_chain,
     size_t & reduce_index);
 
 static constexpr int GGML_CUDA_AR_MAX_HC_GATES = 64;

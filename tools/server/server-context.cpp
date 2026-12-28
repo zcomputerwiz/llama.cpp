@@ -1768,6 +1768,20 @@ private:
     common_speculative_ptr spec;
     bool draft_async_active   = false;
     bool draft_async_prepared = false;
+    // A cancelled batch must not leave speculative branches in the draft KV cache.
+    struct pending_draft_tree {
+        llama_context * ctx = nullptr;
+
+        void finish(uint32_t mask) {
+            if (ctx) {
+                llama_commit_verify_tree(ctx, 0, mask);
+                ctx = nullptr;
+            }
+        }
+
+        ~pending_draft_tree() { finish(0); }
+    };
+
     bool draft_async_is_tree  = false;
     int32_t draft_async_n     = 0;
     std::vector<llama_token> draft_async_tokens;
@@ -4694,6 +4708,7 @@ private:
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            pending_draft_tree early_kv;
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -4747,7 +4762,7 @@ private:
                     }
                     draft_async_active = false;
                 }
-                bool ok = decode(n_batch, off);
+                bool ok = decode(n_batch, off, early_kv);
                 draft_async_prepared = false;
                 draft_async_is_tree  = false;
 #ifdef DEBUG_TIMINGS
@@ -4765,6 +4780,7 @@ private:
                     continue;
                 }
             } catch (const std::exception & e) {
+                early_kv.finish(0);
                 SRV_ERR("decode() failed: %s\n", e.what());
                 abort_all_slots("decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
@@ -4772,8 +4788,9 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
-                post_decode(n_tokens, off);
+                post_decode(n_tokens, off, early_kv);
             } catch (const std::exception & e) {
+                early_kv.finish(0);
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
@@ -5965,7 +5982,7 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    bool decode(int32_t & n_batch, int32_t off) {
+    bool decode(int32_t & n_batch, int32_t off, pending_draft_tree & early_kv) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
         metrics_pre_decode();
@@ -6004,6 +6021,10 @@ private:
         const bool queue_device_state = dmtp_device_state_early && slots.size() == 1 &&
             slots.front().state == SLOT_STATE_GENERATING && !slots.front().spec_draft.empty() &&
             !is_tree_batch;
+        static const bool early_tree = [] {
+            const char * value = std::getenv("LLAMA_MUSE_TREE_EARLY");
+            return value && std::atoi(value) != 0;
+        }();
         std::optional<bool> device_state;
         int ret = 0;
         // yield to the queue, so we can still handle metrics tasks while decoding
@@ -6026,6 +6047,22 @@ private:
                 }
             } else {
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            }
+            // The Muse injection graph projects each row independently. Queue it before the target sync.
+            if (ret == 0 && early_tree && dmtp_device_state_early && is_tree_batch && draft_async_is_tree &&
+                    spec && ctx_dft && off == 0 && slots.front().id == 0 && slots.front().state == SLOT_STATE_GENERATING &&
+                    slots.front().spec_tree.n_nodes == 16 && batch.view.size() == 16 && draft_async_pos.size() == 16 &&
+                    slots.front().spec_i_batch.size() == 16 && llama_n_ubatch(ctx_dft) >= 16 &&
+                    draft_async_pos[0] >= 0 && uint64_t(draft_async_pos[0]) + 16 <= llama_n_ctx_seq(ctx_dft)) {
+                int32_t rows[16];
+                for (int i = 0; i < 16; ++i) {
+                    rows[i] = slots.front().spec_i_batch[i];
+                }
+                early_kv.ctx = ctx_dft;
+                llama_set_verify_tree(ctx_dft, slots.front().spec_tree.parents, 16);
+                if (!common_speculative_process_tree(spec.get(), 0, rows, draft_async_pos.data(), 16)) {
+                    early_kv.finish(0);
+                }
             }
             if (ret == 0 && has_output && queue_device_state) {
                 device_state = common_speculative_queue_device_state(spec.get(), batch.view);
@@ -6159,7 +6196,7 @@ private:
         return true;
     }
 
-    void post_decode(int32_t n_batch_tokens, int32_t off) {
+    void post_decode(int32_t n_batch_tokens, int32_t off, pending_draft_tree & early_kv) {
         bool reclaim_prefill = false;
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
@@ -6363,7 +6400,8 @@ private:
                     }
                     common_speculative_record_tree_result(spec.get(), tree_accept_mask, tree_target_next, slot.spec_tree.n_nodes);
                     // the GPU waits for this one, so it comes before the cleanup of the rejected cells
-                    const bool ok = common_speculative_process_tree(spec.get(), slot.id, accepted_rows, accepted_pos, n_accepted_nodes);
+                    const bool ok = early_kv.ctx || common_speculative_process_tree(spec.get(), slot.id, accepted_rows, accepted_pos, n_accepted_nodes);
+                    early_kv.finish(tree_accept_mask);
                     llama_commit_verify_tree(slot.ctx_tgt, slot.id, tree_accept_mask);
                     if (!ok) {
                         // the draft context would miss the accepted tokens

@@ -4,6 +4,7 @@
 #include "common-float.cuh"
 #include "common-math.cuh"
 #include "mmq-few.cuh"
+#include "allreduce.cuh"
 #include "expert-cache.cuh"
 #include "convert.cuh"
 #include "cp-async.cuh"
@@ -1599,11 +1600,11 @@ static __device__ __forceinline__ mmq_few_mat mmq_few_get_mat(const mmq_few_mats
 }
 
 // nmats: 1 or MMQ_FEW_MAX_MATS, unused matrices have tile0 = INT32_MAX
-template <ggml_type type, int ncg, int nwarps, int nmats, bool whole = false>
+template <ggml_type type, int ncg, int nwarps, int nmats, bool whole = false, bool pack = false>
 __launch_bounds__(nwarps*WARP_SIZE, 1)
 static __global__ void mul_mat_q_few_even(
         const mmq_few_mats mats, const int4 * __restrict__ y, float * __restrict__ tmp,
-        const int nunits, const int ncols_dst, const int ntiles) {
+        const int nunits, const int ncols_dst, const int ntiles, nv_bfloat16 * wire = nullptr) {
 #if defined(CP_ASYNC_AVAILABLE)
     constexpr int unit_size    = mmq_few_unit_size(type);
     constexpr int nmt          = MMQ_FEW_EVEN_NROWS/MMQ_FEW_NROWS;
@@ -1711,7 +1712,11 @@ static __global__ void mul_mat_q_few_even(
             if (!complete) {
                 tmp[(int64_t(blockIdx.x)*ncg*MMQ_FEW_NCOLS + j)*nrows + i] = sum_flat[l];
             } else if (row0 + i < mat.nrows_x && j < ncols_dst) {
-                mat.dst[int64_t(j)*mat.stride_col_dst + row0 + i] = sum_flat[l];
+                const int64_t off = int64_t(j)*mat.stride_col_dst + row0 + i;
+                mat.dst[off] = sum_flat[l];
+                if constexpr (pack) {
+                    wire[off] = ggml_cuda_cast<nv_bfloat16>(sum_flat[l]);
+                }
             }
         }
     }
@@ -1723,14 +1728,14 @@ static __global__ void mul_mat_q_few_even(
 }
 
 // One CUDA block per tile, adds the sums of the blocks before the one that completes the tile.
-template <int nmats>
+template <int nmats, bool pack = false>
 static __global__ void mul_mat_q_few_even_fixup(
-        const mmq_few_mats mats, const float * __restrict__ tmp, const int nblocks, const int nunits, const int ncols_dst, const int ncols_tmp) {
+        const mmq_few_mats mats, const float * __restrict__ tmp, const int nblocks, const int nunits, const int ncols_dst, const int ncols_tmp, nv_bfloat16 * wire = nullptr) {
     constexpr int nrows = MMQ_FEW_EVEN_NROWS;
     const int nunits_total = gridDim.x*nunits;
     const int b0 = mmq_few_even_block(nunits_total, nblocks, blockIdx.x*nunits);
     const int b1 = mmq_few_even_block(nunits_total, nblocks, (blockIdx.x + 1)*nunits - 1);
-    if (b0 == b1) {
+    if (!pack && b0 == b1) {
         return;
     }
     const mmq_few_mat mat = mmq_few_get_mat<nmats>(mats, blockIdx.x);
@@ -1741,7 +1746,15 @@ static __global__ void mul_mat_q_few_even_fixup(
             for (int b = b0; b < b1; ++b) {
                 sum += tmp[int64_t(b)*ncols_tmp*nrows + idx];
             }
-            mat.dst[int64_t(idx / nrows)*mat.stride_col_dst + i] += sum;
+            const int64_t off = int64_t(idx / nrows)*mat.stride_col_dst + i;
+            float value = mat.dst[off];
+            if (b0 != b1) {
+                value += sum;
+                mat.dst[off] = value;
+            }
+            if constexpr (pack) {
+                wire[off] = ggml_cuda_cast<nv_bfloat16>(value);
+            }
         }
     }
 }
@@ -1798,10 +1811,26 @@ static void launch_mul_mat_q_few_even(ggml_backend_cuda_context & ctx, ggml_tens
             return;
         }
     }
+    nv_bfloat16 * wire = nullptr;
+    if constexpr (nmats == 1) {
+        auto * pack = ggml_cuda_ar_pack::active;
+        if (pack && pack->slot && pack->target == mms[0] && pack->stream == stream) {
+            wire = static_cast<nv_bfloat16 *>(pack->slot);
+            pack->written = true;
+            if (!fixup) {
+                CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few_even<type, ncg, nwarps, nmats, false, true>), nbytes_shared);
+                mul_mat_q_few_even<type, ncg, nwarps, nmats, false, true><<<nblocks, dim3(WARP_SIZE, nwarps, 1), nbytes_shared, stream>>>(
+                    mats, src1_q, nullptr, nunits, ncols, ntiles, wire);
+                return;
+            }
+        }
+    }
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few_even<type, ncg, nwarps, nmats>), nbytes_shared);
     mul_mat_q_few_even<type, ncg, nwarps, nmats><<<nblocks, dim3(WARP_SIZE, nwarps, 1), nbytes_shared, stream>>>(
         mats, src1_q, tmp.get(), nunits, ncols, ntiles);
-    if (fixup) {
+    if (wire) {
+        mul_mat_q_few_even_fixup<nmats, true><<<ntiles, 256, 0, stream>>>(mats, tmp.get(), nblocks, nunits, ncols, ncg*MMQ_FEW_NCOLS, wire);
+    } else if (fixup) {
         mul_mat_q_few_even_fixup<nmats><<<ntiles, 256, 0, stream>>>(mats, tmp.get(), nblocks, nunits, ncols, ncg*MMQ_FEW_NCOLS);
     }
 }

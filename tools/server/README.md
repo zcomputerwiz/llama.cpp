@@ -60,6 +60,14 @@ If a GPU does not answer the other one within about a second, for example becaus
 
 On Ampere GA10x, grouped Q4_K projections with 9 to 16 columns use a specialized CUDA kernel when all matrices end on a 32-row tile boundary and each block computes a complete tile. Disable it with `--no-cuda-mmq-few-whole` or `GGML_CUDA_MMQ_FEW_WHOLE=0`. Single projections, partial tiles and split reductions retain their existing paths.
 
+Use `--muse-tree-early` to queue the DFlash2 KV projections for all 16 Muse tree nodes before synchronizing the target. The server keeps only the accepted path after sampling. This requires a single sequence, asynchronous tree drafting and early device updates. It can change draft proposals and generated text. The default is off. Disable with `--no-muse-tree-early` or set `LLAMA_MUSE_TREE_EARLY=0` before startup.
+
+For Muse Glimmer with `-sm tensor --spec-type draft-dflash2`, `--muse-draft-tp gather` splits the draft gate and up projections and keeps a full down projection on each GPU. This costs more memory than `ffn` but preserves the original down projection reduction order. Two GA10x GPUs can exchange packed Q8_1 activations during CUDA graph replay for compatible Q4_K down projections. Other layouts use an FP32 gather. Set `GGML_CUDA_DRAFT_GATHER_PACK=0` before startup to test that fallback. Use `--muse-draft-tp off` (default) for the single-device drafter.
+
+Use `--cuda-norm-prefetch` to read both scale vectors and the residual early in fused CUDA normalization with packed Q4_K output, 6656 columns and up to 16 rows. This experiment defaults to off. Use `--no-cuda-norm-prefetch` to disable it or set `GGML_CUDA_NORM_PREFETCH=1` or `0` before startup.
+
+On Ampere GA10x, `--cuda-ar-fuse-pack` lets eligible single Q4_K projections write the BF16 peer slot while keeping the local FP32 result. It requires peer slots and a captured two-GPU reduction. The first two reductions and unsupported layouts keep the separate conversion. This experiment defaults to off. Use `--no-cuda-ar-fuse-pack` to disable it or set `GGML_CUDA_AR_FUSE_PACK=1` or `0` before startup.
+
 Use `--cuda-dflash-conv` to fuse two-tap DFlash2 convolutions on CUDA, or `--no-cuda-dflash-conv` to disable the fusion. The equivalent environment setting is `GGML_CUDA_DFLASH_CONV=1` or `0`. The fused path handles a single block of 2 to 64 tokens with 16 channels per group. Other layouts use the regular graph.
 
 The experimental `--cuda-dflash-conv-pack` enables the convolution and folds eligible Q4_K input packing and residual additions into it. An explicit `--no-cuda-dflash-conv` takes precedence. Use `--cuda-dflash-conv --no-cuda-dflash-conv-pack` for convolution alone. With environment variables, set both `GGML_CUDA_DFLASH_CONV=1` and `GGML_CUDA_DFLASH_CONV_PACK=1`.

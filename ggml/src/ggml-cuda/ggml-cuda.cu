@@ -3,6 +3,8 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
+#include "ggml-cuda/mmq-few.cuh"
+#include "ggml-cuda/quantize.cuh"
 #include "ggml-cuda/common-arch.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
@@ -119,6 +121,8 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
     // abort with GGML_ABORT to get a stack trace
     GGML_ABORT(GGML_CUDA_NAME " error");
 }
+
+thread_local ggml_cuda_ar_pack * ggml_cuda_ar_pack::active = nullptr;
 
 // map a (possibly virtual) device id to the physical CUDA device that backs it
 static int ggml_cuda_get_physical_device(int device) {
@@ -3772,6 +3776,99 @@ static bool ggml_cuda_unified_graph_update_required(
 
     return changed;
 }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+static __global__ void ggml_cuda_draft_peer_copy(int4 * dst, const int4 * src, int count) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < count) {
+        dst[i] = src[i];
+    }
+}
+#endif
+
+// The marked gather is private to one down projection. Consume both together so no
+// later operation can see an unmaterialized FP32 activation.
+static bool ggml_cuda_draft_gather(ggml_cuda_ar_pipeline * pipeline, ggml_backend_cuda_context ** ctx,
+        const cudaStream_t streams[2], ggml_cgraph * const * graphs, size_t stride, size_t remaining, int first, size_t index) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
+    GGML_UNUSED_VARS(pipeline, ctx, streams, graphs, stride, remaining, first, index);
+    return false;
+#else
+    int4 * incoming[2];
+    ggml_tensor * mm[2];
+    int4 * buf[2];
+    constexpr int half = 9984;
+    constexpr int groups = 2;
+    constexpr int count = half/QK_K*groups*MMQ_FEW_Q8_1_INT4;
+    for (int j = 0; j < 2; ++j) {
+        auto * cg = graphs[j*stride];
+        auto * next = graphs[j*stride + 1];
+        if (cg->n_nodes <= first || next->n_nodes < 1) {
+            return false;
+        }
+        auto * pad = cg->nodes[cg->n_nodes - 1];
+        if (!ggml_cuda_is_draft_gather(pad)) {
+            return false;
+        }
+        auto * x = pad->src[0];
+        mm[j] = next->nodes[0];
+        auto & cache = ctx[j]->mmq_few_src1_cache;
+        incoming[j] = static_cast<int4 *>(ggml_cuda_ar_gather_slot(pipeline, j, index, count*sizeof(int4)));
+        if (!incoming[j]) {
+            return false;
+        }
+        buf[j] = cache.dev_ptr;
+        if (ctx[j]->curr_stream_no != 0 || !buf[j] || 2*count*sizeof(int4) > cache.CAPACITY ||
+                !(pad->flags & GGML_TENSOR_FLAG_COMPUTE) || (pad->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                pad->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) ||
+                !ggml_is_contiguous(x) || !ggml_is_contiguous(pad) || x->ne[0] != half || pad->ne[0] != 2*half ||
+                x->ne[1] != pad->ne[1] || !ggml_is_matrix(pad) ||
+                ggml_get_op_params_i32(pad, 0) != j*half || ggml_get_op_params_i32(pad, 1) != (1-j)*half ||
+                mm[j]->op != GGML_OP_MUL_MAT || mm[j]->src[1] != pad || !(mm[j]->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                !ggml_cuda_can_group_mul_mat_q_few(mm[j], ctx[j]->device)) {
+            return false;
+        }
+        // LoRA and auxiliary outputs can require the full, unquantized input as well.
+        for (size_t k = 1; k < remaining; ++k) {
+            auto * later = graphs[j*stride + k];
+            for (int n = k == 1 ? 1 : 0; n < later->n_nodes; ++n) {
+                for (auto * src : later->nodes[n]->src) {
+                    if (src == pad) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for (int j = 0; j < 2; ++j) {
+        ggml_cuda_set_device(ctx[j]->device);
+        auto cg = *graphs[j*stride];
+        --cg.n_nodes;
+        ggml_cuda_eval_subgraph_nodes(ctx[j], &cg, first);
+        const auto * x = mm[j]->src[1]->src[0];
+        quantize_mmq_few_q8_1_cuda(x->data, x->type, buf[j] + j*count, MMQ_Q8_1_DS_LAYOUT_DS4, false,
+            half, half, half*x->ne[1], half*x->ne[1], x->ne[1], 1, 1, streams[j]);
+    }
+    // The intervening exchange orders the previous read of this slot before reuse.
+    for (int j = 0; j < 2; ++j) {
+        ggml_cuda_set_device(ctx[j]->device);
+        ggml_cuda_draft_peer_copy<<<(count + 127)/128, 128, 0, streams[j]>>>(incoming[1-j], buf[j] + j*count, count);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    ggml_cuda_ar_graph_link(pipeline, streams, 0, false);
+    ggml_cuda_ar_graph_link(pipeline, streams, 1, false);
+    for (int j = 0; j < 2; ++j) {
+        ggml_cuda_set_device(ctx[j]->device);
+        ggml_cuda_draft_peer_copy<<<(count + 127)/128, 128, 0, streams[j]>>>(buf[j] + (1-j)*count, incoming[j], count);
+        CUDA_CHECK(cudaGetLastError());
+        auto & cache = ctx[j]->mmq_few_src1_cache;
+        cache.set_key(mm[j]->src[1], MMQ_Q8_1_DS_LAYOUT_DS4, false, 2*half/QK_K, groups);
+        ggml_cuda_mul_mat_q_few(*ctx[j], mm[j]->src[0], mm[j]->src[1], nullptr, mm[j]);
+        cache.reset_key();
+    }
+    return true;
+#endif
+}
 #endif // USE_CUDA_GRAPH
 
 static bool ggml_backend_cuda_comm_graph_compute(
@@ -4067,7 +4164,12 @@ static bool ggml_backend_cuda_comm_graph_compute(
         if (!event_graph) {
             return ggml_cuda_ar_ensure_capture_resources(comm_ctx->ar_pipeline);
         }
-        if (!ggml_cuda_ar_ensure_graph_events(comm_ctx->ar_pipeline)) {
+        bool gather = false;
+        for (size_t i = 0; i + 1 < n_subgraphs && !gather; ++i) {
+            const auto * last = subgraphs[i]->nodes[subgraphs[i]->n_nodes - 1];
+            gather = ggml_cuda_is_draft_gather(last);
+        }
+        if (!ggml_cuda_ar_ensure_graph_events(comm_ctx->ar_pipeline, gather)) {
             comm_ctx->event_graph_failed = true;
             return false;
         }
@@ -4105,6 +4207,7 @@ static bool ggml_backend_cuda_comm_graph_compute(
         cudaGraph_t graph = nullptr;
         ggml_cuda_shared_branch branches[2];
         static const bool overlap = ggml_cuda_env_int("GGML_CUDA_META_SHARED_BRANCH", 1) != 0;
+        static const bool fuse_pack = ggml_cuda_env_int("GGML_CUDA_AR_FUSE_PACK", 0) != 0;
         const bool fork_shared = overlap && warmup_default &&
             cuda_ctxs[0]->curr_stream_no == 0 && cuda_ctxs[1]->curr_stream_no == 0;
         cudaError_t status = cudaStreamBeginCapture(streams[0], cudaStreamCaptureModeRelaxed);
@@ -4115,14 +4218,27 @@ static bool ggml_backend_cuda_comm_graph_compute(
             }
             ggml_cuda_ar_graph_begin(pipeline, streams);
             size_t reduce_index = 0;
+            size_t gather_index = 0;
+            bool consumed_mm = false;
             for (size_t i = 0; i < n_subgraphs; ++i) {
+                const int first = consumed_mm ? 1 : (i > 0 ? fused_at(i - 1) : 0);
+                consumed_mm = false;
+                if (warmup_default && i + 1 < n_subgraphs && !fused_at(i) &&
+                        ggml_cuda_draft_gather(pipeline, cuda_ctxs, streams, subgraphs + i, n_subgraphs, n_subgraphs - i, first, gather_index)) {
+                    ++gather_index;
+                    consumed_mm = true;
+                    continue;
+                }
+                bool packed[2] = {};
                 ggml_tensor * ar_nodes[2] = {};
                 ggml_tensor * posts[2] = {};
                 const int fused = fused_at(i);
                 for (int j = 0; j < 2; ++j) {
                     ggml_cgraph * cg = subgraphs[(size_t) j * n_subgraphs + i];
                     ggml_cuda_set_device(cuda_ctxs[j]->device);
-                    const int first = i > 0 ? fused_at(i - 1) : 0;
+                    auto * last = i + 1 < n_subgraphs ? cg->nodes[cg->n_nodes - 1] : nullptr;
+                    ggml_cuda_ar_pack pack(last, streams[j], fuse_pack && last ?
+                        ggml_cuda_ar_graph_pack_slot(pipeline, j, last, reduce_index) : nullptr);
                     if (fork_shared) {
                         auto * next = i + 1 < n_subgraphs && !fused ? subgraphs[j*n_subgraphs + i + 1] : nullptr;
                         cuda_ctxs[j]->mmq_few_src1_cache.reset_key();
@@ -4131,14 +4247,15 @@ static bool ggml_backend_cuda_comm_graph_compute(
                         ggml_cuda_eval_subgraph_nodes(cuda_ctxs[j], cg, first);
                     }
                     if (i + 1 < n_subgraphs) {
-                        ar_nodes[j] = cg->nodes[cg->n_nodes - 1];
+                        ar_nodes[j] = last;
+                        packed[j] = pack.written;
                         if (fused) {
                             posts[j] = subgraphs[(size_t) j * n_subgraphs + i + 1]->nodes[fused - 1];
                         }
                     }
                 }
                 if (i + 1 < n_subgraphs) {
-                    status = ggml_cuda_ar_graph_reduce(pipeline, streams, ar_nodes, posts, fused > 1, reduce_index);
+                    status = ggml_cuda_ar_graph_reduce(pipeline, streams, ar_nodes, posts, packed, fused > 1, reduce_index);
                     if (status != cudaSuccess) {
                         break;
                     }

@@ -2437,6 +2437,10 @@ ggml_tensor * llm_graph_context::build_ffn(
     }
 
     if (down) {
+        if (model.get_split_state_ud.dflash_gather) {
+            cur = ggml_backend_meta_allgather_axis0(ctx0, cur);
+            ggml_format_name(cur, "dflash_ffn_gather-%d", il);
+        }
         cur = build_lora_mm(down, cur);
     }
 

@@ -4785,7 +4785,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
         });
     if (has_block_draft) {
         const char * tp = std::getenv("LLAMA_MUSE_DRAFT_TP");
-        const bool draft_tp = tp && (std::strcmp(tp, "ffn") == 0 || std::strcmp(tp, "full") == 0) && std::all_of(
+        const bool draft_tp = tp && (std::strcmp(tp, "ffn") == 0 || std::strcmp(tp, "gather") == 0 || std::strcmp(tp, "full") == 0) && std::all_of(
                 params.speculative.types.begin(), params.speculative.types.end(), [](common_speculative_type t) {
                     return t == COMMON_SPECULATIVE_TYPE_NONE || t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
                 });
