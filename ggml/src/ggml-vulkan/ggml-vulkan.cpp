@@ -4437,8 +4437,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_0], "dequant_q5_0", dequant_q5_0_len, dequant_q5_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_1], "dequant_q5_1", dequant_q5_1_len, dequant_q5_1_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q8_0], "dequant_q8_0", dequant_q8_0_len, dequant_q8_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q8_0], "dequant_q8_0_transpose", dequant_q8_0_transpose_len, dequant_q8_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q4_0], "dequant_q4_0_transpose", dequant_q4_0_transpose_len, dequant_q4_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
+    static const bool planar_kv_dequant = getenv("GGML_VK_PLANAR_KV") != nullptr;
+    ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q8_0], planar_kv_dequant ? "dequant_q8_0_transpose_planar" : "dequant_q8_0_transpose", planar_kv_dequant ? dequant_q8_0_transpose_planar_len : dequant_q8_0_transpose_len, planar_kv_dequant ? dequant_q8_0_transpose_planar_data : dequant_q8_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q4_0], planar_kv_dequant ? "dequant_q4_0_transpose_planar" : "dequant_q4_0_transpose", planar_kv_dequant ? dequant_q4_0_transpose_planar_len : dequant_q4_0_transpose_len, planar_kv_dequant ? dequant_q4_0_transpose_planar_data : dequant_q4_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q5_1], "dequant_q5_1_transpose", dequant_q5_1_transpose_len, dequant_q5_1_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q5_0], "dequant_q5_0_transpose", dequant_q5_0_transpose_len, dequant_q5_0_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q4_1], "dequant_q4_1_transpose", dequant_q4_1_transpose_len, dequant_q4_1_transpose_data, "main", 3, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
@@ -11984,8 +11985,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     };
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
     static const bool disable_dequant_kv = getenv("GGML_VK_FA_DISABLE_DEQUANT_KV") != nullptr;
-    static const bool planar_kv_no_dequant = getenv("GGML_VK_PLANAR_KV") != nullptr;
-    const bool use_dequant_kv = !disable_dequant_kv && !(planar_kv_no_dequant && use_bcast && (k_quant || v_quant)) && (fp8.mode == FA_FP8_NONE || kv_rows) &&
+    const bool use_dequant_kv = !disable_dequant_kv && (fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&

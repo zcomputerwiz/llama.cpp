@@ -638,6 +638,9 @@ void process_shaders() {
         if (tname == "q8_0" || tname == "q4_0" || tname == "q5_1" || tname == "q5_0" ||
             tname == "q4_1" || tname == "iq4_nl" || tname == "f8_e4m3") {
             string_to_spv("dequant_" + tname + "_transpose", "dequant_transpose.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
+            if (tname == "q8_0" || tname == "q4_0") {
+                string_to_spv("dequant_" + tname + "_transpose_planar", "dequant_transpose.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"PLANAR_KV", "1"}}));
+            }
             if (tname == "f8_e4m3") {
                 string_to_spv("dequant_f8_e4m3_transpose_native", "dequant_transpose.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"USE_NATIVE_FP8", "1"}}));
             }

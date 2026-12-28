@@ -1,10 +1,19 @@
 #version 450
 
+#if defined(PLANAR_KV)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
+
 #include "dequant_head.glsl"
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+#if defined(PLANAR_KV)
+layout (binding = 0) readonly buffer AU32 {uint32_t data_a_u32[];};
+layout (binding = 0) readonly buffer AU16 {uint16_t data_a_u16[];};
+#endif
 #if defined(A_TYPE_PACKED16)
 layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16[];};
 #endif
@@ -60,10 +69,34 @@ void main() {
             ib = row * blocks_per_row + ib % blocks_per_row;
         }
 
-        const vec2 dm = get_dm(ib, 0);
         // position of the first value in its block: 0, 8, 16 or 24
         const uint j = e0 % QUANT_K;
         uvec4 packed;
+#if defined(PLANAR_KV) && (defined(DATA_A_Q8_0) || defined(DATA_A_Q4_0))
+        const uint head_idx = ib >> 2;
+        const uint blk = ib & 3u;
+#if defined(DATA_A_Q8_0)
+        const float d = unpackHalf2x16(uint(data_a_u16[head_idx * 68u + 64u + blk])).x;
+        const uint off = head_idx * 34u + blk * 8u + (j >> 2);
+        const int w0 = int(data_a_u32[off]);
+        const int w1 = int(data_a_u32[off + 1u]);
+        packed[0] = pack_f16(vec2(float(bitfieldExtract(w0,  0, 8)), float(bitfieldExtract(w0,  8, 8))) * d);
+        packed[1] = pack_f16(vec2(float(bitfieldExtract(w0, 16, 8)), float(bitfieldExtract(w0, 24, 8))) * d);
+        packed[2] = pack_f16(vec2(float(bitfieldExtract(w1,  0, 8)), float(bitfieldExtract(w1,  8, 8))) * d);
+        packed[3] = pack_f16(vec2(float(bitfieldExtract(w1, 16, 8)), float(bitfieldExtract(w1, 24, 8))) * d);
+#else
+        const float d = unpackHalf2x16(uint(data_a_u16[head_idx * 36u + 32u + blk])).x;
+        const uint off = head_idx * 18u + blk * 4u + ((j & 15u) >> 2);
+        const uint sh = (j >= 16u) ? 4u : 0u;
+        const uint w0 = (data_a_u32[off] >> sh) & 0x0F0F0F0Fu;
+        const uint w1 = (data_a_u32[off + 1u] >> sh) & 0x0F0F0F0Fu;
+        packed[0] = pack_f16(vec2(float(int(bitfieldExtract(w0,  0, 4)) - 8), float(int(bitfieldExtract(w0,  8, 4)) - 8)) * d);
+        packed[1] = pack_f16(vec2(float(int(bitfieldExtract(w0, 16, 4)) - 8), float(int(bitfieldExtract(w0, 24, 4)) - 8)) * d);
+        packed[2] = pack_f16(vec2(float(int(bitfieldExtract(w1,  0, 4)) - 8), float(int(bitfieldExtract(w1,  8, 4)) - 8)) * d);
+        packed[3] = pack_f16(vec2(float(int(bitfieldExtract(w1, 16, 4)) - 8), float(int(bitfieldExtract(w1, 24, 4)) - 8)) * d);
+#endif
+#else
+        const vec2 dm = get_dm(ib, 0);
 #if QUANT_R == 2
         // dequantize4() returns the values {iqs, iqs + 16, iqs + 1, iqs + 17}, so values 0-15 are its .xz pairs and values 16-31 its .yw pairs
         [[unroll]] for (uint k = 0; k < 4; ++k) {
@@ -76,6 +109,7 @@ void main() {
             packed[2 * k]     = pack_f16(v.xy);
             packed[2 * k + 1] = pack_f16(v.zw);
         }
+#endif
 #endif
         data_b[b_idx / VALUES_PER_INVOCATION] = packed;
     }
