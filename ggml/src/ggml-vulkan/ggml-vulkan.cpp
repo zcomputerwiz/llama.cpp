@@ -11990,7 +11990,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
     static const bool disable_dequant_kv = getenv("GGML_VK_FA_DISABLE_DEQUANT_KV") != nullptr;
     static const bool xattn_direct_planar = getenv("GGML_VK_DISABLE_FA_XATTN") == nullptr && getenv("GGML_VK_DISABLE_PLANAR_KV") == nullptr;
-    const bool use_dequant_kv = !disable_dequant_kv && !(xattn_direct_planar && use_bcast && HSK == 128 && (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0)) && (fp8.mode == FA_FP8_NONE || kv_rows) &&
+    const bool use_dequant_kv = !disable_dequant_kv && !(xattn_direct_planar && use_bcast && KV >= 8192 && HSK == 128 && (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && (v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q4_0)) && (fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64)) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
