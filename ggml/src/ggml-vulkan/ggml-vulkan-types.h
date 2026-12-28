@@ -1237,6 +1237,35 @@ struct vk_device_struct {
     std::map<vk_kv_pool_key, vk_kv_pool_entry *> kv_pool_v;
     uint64_t kv_pool_bytes_used = 0;
 
+    // Ping-pong VRAM staging buffers for spilled (entry.full) KV pool layers.
+    struct vk_kv_spill_info {
+        vk_kv_pool_key k_key = { nullptr, 0 };
+        vk_kv_pool_key v_key = { nullptr, 0 };
+        vk_buffer k_host = nullptr;
+        vk_buffer v_host = nullptr;
+        uint64_t k_off = 0;
+        uint64_t v_off = 0;
+        uint64_t k_row = 0;
+        uint64_t v_row = 0;
+        uint32_t kv = 0;
+    };
+    vk_buffer kv_stage_k[2] = { nullptr, nullptr };
+    vk_buffer kv_stage_v[2] = { nullptr, nullptr };
+    uint64_t kv_stage_k_cap[2] = { 0, 0 };
+    uint64_t kv_stage_v_cap[2] = { 0, 0 };
+    ggml_backend_buffer kv_stage_mirror_bb_k[2] = {};
+    ggml_backend_buffer kv_stage_mirror_bb_v[2] = {};
+    std::shared_ptr<void> kv_stage_mirror_ctx_k[2];
+    std::shared_ptr<void> kv_stage_mirror_ctx_v[2];
+    vk_kv_pool_key kv_stage_key[2] = { { nullptr, 0 }, { nullptr, 0 } };
+    vk_kv_pool_key kv_stage_key_v[2] = { { nullptr, 0 }, { nullptr, 0 } };
+    uint64_t kv_stage_kv[2] = { 0, 0 };
+    uint64_t kv_stage_k_row[2] = { 0, 0 };
+    uint64_t kv_stage_v_row[2] = { 0, 0 };
+    bool kv_stage_need_sync[2] = { false, false };
+    uint32_t kv_stage_idx = 0;
+    std::vector<vk_kv_spill_info> kv_spill_order;
+
     vk_pipeline pipeline_fa_sparse_compact;
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
     bool fa_sparse_compact_use_subgroups;

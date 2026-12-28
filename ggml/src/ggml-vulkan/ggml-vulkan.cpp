@@ -12590,6 +12590,153 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             }
             k_buf = vk_subbuffer{ entry.k_buf, 0, k_need };
             v_buf = vk_subbuffer{ entry.v_buf, 0, v_need };
+        } else {
+            static const bool kv_stage_enable = getenv("GGML_VK_DISABLE_KV_STAGE") == nullptr;
+            if (kv_stage_enable) {
+                auto & dev = ctx->device;
+                // Track spilled layers in execution order for layer-ahead prefetch.
+                size_t cur_idx = SIZE_MAX;
+                for (size_t i = 0; i < dev->kv_spill_order.size(); ++i) {
+                    if (dev->kv_spill_order[i].k_key == k_key) {
+                        cur_idx = i;
+                        break;
+                    }
+                }
+                if (cur_idx == SIZE_MAX) {
+                    cur_idx = dev->kv_spill_order.size();
+                    dev->kv_spill_order.push_back({ k_key, v_key, k_buf.buffer, v_buf.buffer, k_buf.offset, v_buf.offset, k_row_bytes, v_row_bytes, KV });
+                } else {
+                    auto & info = dev->kv_spill_order[cur_idx];
+                    info.v_key = v_key;
+                    info.k_host = k_buf.buffer;
+                    info.v_host = v_buf.buffer;
+                    info.k_off = k_buf.offset;
+                    info.v_off = v_buf.offset;
+                    info.k_row = k_row_bytes;
+                    info.v_row = v_row_bytes;
+                    info.kv = KV;
+                }
+
+                // Helper to copy a layer's KV into a staging slot, reusing its partial VRAM mirror prefix when valid.
+                auto stage_copy = [&](vk::CommandBuffer & cmd, int s, const vk_device_struct::vk_kv_spill_info & info, const vk_device_struct::vk_kv_pool_entry * pe) {
+                    const uint64_t kn = (uint64_t)info.kv * info.k_row;
+                    const uint64_t vn = (uint64_t)info.kv * info.v_row;
+                    uint64_t prefix_rows = 0;
+                    if (pe && pe->k_buf && pe->v_buf && pe->cached_rows > 0 &&
+                        pe->k_row_bytes == info.k_row && pe->v_row_bytes == info.v_row) {
+                        const uint64_t max_r_k = pe->k_cap / info.k_row;
+                        const uint64_t max_r_v = pe->v_cap / info.v_row;
+                        prefix_rows = std::min({ pe->cached_rows, (uint64_t)info.kv, max_r_k, max_r_v });
+                    }
+                    if (prefix_rows > 0) {
+                        const uint64_t kp = prefix_rows * info.k_row;
+                        const uint64_t vp = prefix_rows * info.v_row;
+                        cmd.copyBuffer(pe->k_buf->buffer, dev->kv_stage_k[s]->buffer, { vk::BufferCopy{ 0, 0, kp } });
+                        cmd.copyBuffer(pe->v_buf->buffer, dev->kv_stage_v[s]->buffer, { vk::BufferCopy{ 0, 0, vp } });
+                        if (kn > kp) {
+                            cmd.copyBuffer(info.k_host->buffer, dev->kv_stage_k[s]->buffer, { vk::BufferCopy{ info.k_off + kp, kp, kn - kp } });
+                        }
+                        if (vn > vp) {
+                            cmd.copyBuffer(info.v_host->buffer, dev->kv_stage_v[s]->buffer, { vk::BufferCopy{ info.v_off + vp, vp, vn - vp } });
+                        }
+                    } else {
+                        cmd.copyBuffer(info.k_host->buffer, dev->kv_stage_k[s]->buffer, { vk::BufferCopy{ info.k_off, 0, kn } });
+                        cmd.copyBuffer(info.v_host->buffer, dev->kv_stage_v[s]->buffer, { vk::BufferCopy{ info.v_off, 0, vn } });
+                    }
+                };
+
+                int slot = -1;
+                for (int s = 0; s < 2; ++s) {
+                    if (dev->kv_stage_key[s] == k_key && dev->kv_stage_kv[s] == KV &&
+                        dev->kv_stage_k_row[s] == k_row_bytes && dev->kv_stage_v_row[s] == v_row_bytes &&
+                        dev->kv_stage_k[s] && dev->kv_stage_v[s] &&
+                        dev->kv_stage_k_cap[s] >= k_need && dev->kv_stage_v_cap[s] >= v_need) {
+                        slot = s;
+                        break;
+                    }
+                }
+                if (slot < 0) {
+                    slot = (int)(dev->kv_stage_idx & 1u);
+                    constexpr uint64_t step = 8ull * 1024ull * 1024ull;
+                    if (dev->kv_stage_k_cap[slot] < k_need || dev->kv_stage_v_cap[slot] < v_need) {
+                        const uint64_t new_k_cap = std::max(dev->kv_stage_k_cap[slot], ROUNDUP_POW2(k_need, step));
+                        const uint64_t new_v_cap = std::max(dev->kv_stage_v_cap[slot], ROUNDUP_POW2(v_need, step));
+                        vk_buffer nk = (dev->kv_stage_k_cap[slot] < k_need) ? ggml_vk_create_buffer_device(dev, new_k_cap) : dev->kv_stage_k[slot];
+                        vk_buffer nv = (dev->kv_stage_v_cap[slot] < v_need) ? ggml_vk_create_buffer_device(dev, new_v_cap) : dev->kv_stage_v[slot];
+                        if (nk && nv) {
+                            if (dev->kv_stage_k[slot] || dev->kv_stage_v[slot]) {
+                                dev->device.waitIdle();
+                            }
+                            if (dev->kv_stage_k_cap[slot] < k_need) {
+                                static std::string name_sk = "kv_stage_k";
+                                dev->kv_stage_k[slot] = nk;
+                                dev->kv_stage_k_cap[slot] = new_k_cap;
+                                dev->kv_stage_mirror_ctx_k[slot] = std::make_shared<ggml_backend_vk_buffer_context>(dev, vk_buffer(nk), name_sk);
+                                dev->kv_stage_mirror_bb_k[slot] = {};
+                                dev->kv_stage_mirror_bb_k[slot].context = dev->kv_stage_mirror_ctx_k[slot].get();
+                            }
+                            if (dev->kv_stage_v_cap[slot] < v_need) {
+                                static std::string name_sv = "kv_stage_v";
+                                dev->kv_stage_v[slot] = nv;
+                                dev->kv_stage_v_cap[slot] = new_v_cap;
+                                dev->kv_stage_mirror_ctx_v[slot] = std::make_shared<ggml_backend_vk_buffer_context>(dev, vk_buffer(nv), name_sv);
+                                dev->kv_stage_mirror_bb_v[slot] = {};
+                                dev->kv_stage_mirror_bb_v[slot].context = dev->kv_stage_mirror_ctx_v[slot].get();
+                            }
+                        }
+                    }
+                    if (dev->kv_stage_k[slot] && dev->kv_stage_v[slot] &&
+                        dev->kv_stage_k_cap[slot] >= k_need && dev->kv_stage_v_cap[slot] >= v_need) {
+                        ggml_vk_sync_buffers(ctx, subctx);
+                        stage_copy(subctx->s->buffer->buf, slot, dev->kv_spill_order[cur_idx], &entry);
+                        ggml_vk_sync_buffers(ctx, subctx);
+                        dev->kv_stage_key[slot] = k_key;
+                        dev->kv_stage_key_v[slot] = v_key;
+                        dev->kv_stage_kv[slot] = KV;
+                        dev->kv_stage_k_row[slot] = k_row_bytes;
+                        dev->kv_stage_v_row[slot] = v_row_bytes;
+                        dev->kv_stage_need_sync[slot] = false;
+                    } else {
+                        slot = -1;
+                    }
+                }
+                if (slot >= 0) {
+                    if (dev->kv_stage_need_sync[slot]) {
+                        ggml_vk_sync_buffers(ctx, subctx);
+                        dev->kv_stage_need_sync[slot] = false;
+                    }
+                    k_buf = vk_subbuffer{ dev->kv_stage_k[slot], 0, k_need };
+                    v_buf = vk_subbuffer{ dev->kv_stage_v[slot], 0, v_need };
+                    dev->kv_stage_idx = (uint32_t)(1 - slot);
+
+                    // Prefetch next spilled layer into the opposite ping-pong slot when already allocated.
+                    if (dev->kv_spill_order.size() > 1) {
+                        const int next_slot = 1 - slot;
+                        const auto & next_info = dev->kv_spill_order[(cur_idx + 1) % dev->kv_spill_order.size()];
+                        const uint64_t next_kn = (uint64_t)next_info.kv * next_info.k_row;
+                        const uint64_t next_vn = (uint64_t)next_info.kv * next_info.v_row;
+                        const bool already_staged = (dev->kv_stage_key[next_slot] == next_info.k_key &&
+                            dev->kv_stage_kv[next_slot] == next_info.kv &&
+                            dev->kv_stage_k_row[next_slot] == next_info.k_row &&
+                            dev->kv_stage_v_row[next_slot] == next_info.v_row);
+                        if (!already_staged && next_info.k_key != k_key && next_info.kv > 0 &&
+                            next_info.k_host && next_info.v_host &&
+                            dev->kv_stage_k[next_slot] && dev->kv_stage_v[next_slot] &&
+                            dev->kv_stage_k_cap[next_slot] >= next_kn && dev->kv_stage_v_cap[next_slot] >= next_vn) {
+                            auto it_pe = dev->kv_pool.find(next_info.k_key);
+                            const vk_device_struct::vk_kv_pool_entry * next_pe = (it_pe != dev->kv_pool.end()) ? &it_pe->second : nullptr;
+                            // Issue on subctx so prior reads and SET_ROWS stay strictly ordered while overlapping with intervening SWA/FFN layers.
+                            stage_copy(subctx->s->buffer->buf, next_slot, next_info, next_pe);
+                            dev->kv_stage_key[next_slot] = next_info.k_key;
+                            dev->kv_stage_key_v[next_slot] = next_info.v_key;
+                            dev->kv_stage_kv[next_slot] = next_info.kv;
+                            dev->kv_stage_k_row[next_slot] = next_info.k_row;
+                            dev->kv_stage_v_row[next_slot] = next_info.v_row;
+                            dev->kv_stage_need_sync[next_slot] = true;
+                        }
+                    }
+                }
+            }
         }
     }
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
@@ -15559,6 +15706,42 @@ void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, const g
                 ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, &mirror, GGML_OP_SET_ROWS, vk_op_binary_push_constants(pc));
             } else {
                 entry->cached_rows = 0;
+            }
+        } else if (entry && entry->full) {
+            // Spilled layer received a write: mirror directly into its active staging slot if resident, avoiding full re-copy.
+            bool mirrored = false;
+            for (int s = 0; s < 2; ++s) {
+                const bool is_k = (ctx->device->kv_stage_key[s] == dst_key);
+                const bool is_v = (ctx->device->kv_stage_key_v[s] == dst_key);
+                if ((is_k || is_v) && dst->nb[1] > 0) {
+                    ggml_backend_buffer * sbb = is_k ? &ctx->device->kv_stage_mirror_bb_k[s] : &ctx->device->kv_stage_mirror_bb_v[s];
+                    const uint64_t scap = is_k ? ctx->device->kv_stage_k_cap[s] : ctx->device->kv_stage_v_cap[s];
+                    const uint64_t cap_rows = scap / dst->nb[1];
+                    if (sbb->context != nullptr && ctx->device->kv_stage_kv[s] <= cap_rows) {
+                        if (ctx->device->kv_stage_need_sync[s]) {
+                            ggml_vk_sync_buffers(ctx, subctx);
+                            ctx->device->kv_stage_need_sync[s] = false;
+                        }
+                        ggml_tensor mirror = *dst;
+                        mirror.ne[1] = (int64_t)cap_rows;
+                        mirror.buffer = sbb;
+                        mirror.data = vk_ptr_base;
+                        mirror.view_offs = 0;
+                        mirror.view_src = nullptr;
+                        ggml_vk_op_f32<vk_op_binary_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, &mirror, GGML_OP_SET_ROWS, vk_op_binary_push_constants(pc));
+                        mirrored = true;
+                        break;
+                    }
+                }
+            }
+            if (!mirrored) {
+                entry->cached_rows = 0;
+                for (int s = 0; s < 2; ++s) {
+                    if (ctx->device->kv_stage_key[s] == dst_key || ctx->device->kv_stage_key_v[s] == dst_key) {
+                        ctx->device->kv_stage_key[s] = { nullptr, 0 };
+                        ctx->device->kv_stage_key_v[s] = { nullptr, 0 };
+                    }
+                }
             }
         }
     }
