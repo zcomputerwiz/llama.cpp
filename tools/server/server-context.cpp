@@ -6071,7 +6071,31 @@ private:
             // the other drafters can share the compute buffers of the target
             if (ret == 0 && spec && !is_tree_batch && !device_state && ctx_dft && !params_base.speculative.draft.ctx_mtp &&
                     llama_model_dflash_variant(llama_get_model(ctx_dft)) == LLAMA_DFLASH_VARIANT_DFLASH2) {
-                spec_ok   = common_speculative_process(spec.get(), batch.view);
+                bool skip_dflash2_prefill = false;
+                const llama_model * model_dft = llama_get_model(ctx_dft);
+                const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+                if (off == 0 && n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft)) {
+                    // skip drafter injection on prompt chunks that are entirely outside the drafter's SWA window
+                    const int32_t swa_tail = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+                    bool all_far = false;
+                    for (const auto & slot : slots) {
+                        if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task) {
+                            if (slot.task->n_tokens() - slot.prompt.n_tokens() >= swa_tail) {
+                                all_far = true;
+                            } else {
+                                all_far = false;
+                                break;
+                            }
+                        } else if (slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING) {
+                            all_far = false;
+                            break;
+                        }
+                    }
+                    skip_dflash2_prefill = all_far;
+                }
+                if (!skip_dflash2_prefill) {
+                    spec_ok = common_speculative_process(spec.get(), batch.view);
+                }
                 spec_done = true;
             }
             if (ret == 0 && has_output) {
