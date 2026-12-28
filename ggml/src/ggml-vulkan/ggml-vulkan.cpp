@@ -12509,10 +12509,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, k);
     vk_subbuffer v_buf = ggml_vk_tensor_subbuffer(ctx, v);
 
-    // Optional VRAM mirror pool for host-visible (LLAMA_KV_FULL_HOST) KV caches.
+    // VRAM mirror pool for host-visible (LLAMA_KV_FULL_HOST) KV caches. Set GGML_VK_KV_POOL_MB=0 to disable.
     static const uint64_t kv_pool_max_bytes = []() -> uint64_t {
         const char * s = getenv("GGML_VK_KV_POOL_MB");
-        return s ? (uint64_t)std::max(0, atoi(s)) * 1024ull * 1024ull : 0ull;
+        const int mb = s ? std::max(0, atoi(s)) : 1536;
+        return (uint64_t)mb * 1024ull * 1024ull;
     }();
     if (kv_pool_max_bytes > 0 && !kv_rows && nek3 == 1 && nev3 == 1 &&
         k_buf.buffer && v_buf.buffer &&
