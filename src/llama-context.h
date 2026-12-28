@@ -181,6 +181,7 @@ struct llama_context {
         bool allow_short = false;
         bool adaptive = false;
         bool fixed_eight = false;
+        bool lattice_only = false;
     };
     int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy,
                dflash_selection * selection = nullptr);

@@ -2736,7 +2736,7 @@ struct common_speculative_impl_draft_dflash2 : public common_speculative_impl_dr
         if (async_is_tree) {
             async_is_tree = false;
             dparams[0].result->clear();
-            llama_decode_dflash_lattice_finish(params.ctx_dft);
+            // The embedding getter synchronizes the draft context.
             const float * lattice = llama_get_embeddings_nextn(params.ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
             build_draft_tree_from_lattice(lattice, 0, params.n_max + 1, dparams[0]);

@@ -36,6 +36,7 @@ LLAMA_API int32_t llama_decode_dflash_greedy_n_start(struct llama_context * ctx,
 LLAMA_API int32_t llama_decode_dflash_greedy_n_finish(struct llama_context * ctx,
         const struct llama_dflash_greedy_pending * pending, llama_token * ids, int32_t * n_selected);
 
+// Only the candidate IDs and scores in each row are valid after a lattice read. The padding is unspecified.
 LLAMA_API int32_t llama_decode_dflash_lattice_start(struct llama_context * ctx, struct llama_batch_ext * batch);
 LLAMA_API int32_t llama_decode_dflash_lattice_finish(struct llama_context * ctx);
 

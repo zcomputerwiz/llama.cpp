@@ -3527,7 +3527,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                     }
                 }
                 if (!selection || !selection->selected) {
-                    ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                    // The tree reads 16 IDs and a 16 x 16 score matrix. Keep its row stride and skip the padding.
+                    constexpr size_t payload = (16 + 16*16)*sizeof(float);
+                    const size_t stride = n_embd*sizeof(float);
+                    const auto reg = selection && selection->lattice_only ?
+                            ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_h)) : nullptr;
+                    if (reg && strcmp(ggml_backend_reg_name(reg), "CUDA") == 0 && !masked && offset == 0 &&
+                            n_rows == 16 && n_rows == n_tokens_all && ubatch.n_seqs_unq == 1 &&
+                            model.arch == LLM_ARCH_DFLASH && hparams.dflash_selector_top_k == 16 &&
+                            llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2 &&
+                            t_h_nextn->type == GGML_TYPE_F32 && t_h_nextn->ne[0] == n_embd &&
+                            ggml_is_contiguous(t_h_nextn) && stride > payload) {
+                        ggml_backend_tensor_get_2d_async(backend_h, t_h_nextn, embd_nextn_out, 0, payload, n_rows, stride, stride);
+                    } else {
+                        ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*stride);
+                    }
                 }
                 extract_all_idxs = extract_all_idxs || !masked;
             }
@@ -6588,7 +6602,13 @@ bool llama_context::decode_prepare(const llama_batch_ext & batch_inp) {
 }
 
 int32_t llama_decode_dflash_lattice_start(llama_context * ctx, llama_batch_ext * batch) {
-    return ctx->decode(*batch, llama_loop_prefill_mode::legacy, nullptr);
+    static const bool narrow = [] {
+        const char * value = std::getenv("LLAMA_DFLASH_NARROW_READ");
+        return !value || std::atoi(value) != 0;
+    }();
+    llama_context::dflash_selection selection{0};
+    selection.lattice_only = narrow;
+    return ctx->decode(*batch, llama_loop_prefill_mode::legacy, &selection);
 }
 
 int32_t llama_decode_dflash_lattice_finish(llama_context * ctx) {
