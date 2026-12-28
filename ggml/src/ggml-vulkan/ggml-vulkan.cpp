@@ -12508,6 +12508,67 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, q);
     vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, k);
     vk_subbuffer v_buf = ggml_vk_tensor_subbuffer(ctx, v);
+
+    // Optional VRAM mirror pool for host-visible (LLAMA_KV_FULL_HOST) KV caches.
+    static const uint64_t kv_pool_max_bytes = []() -> uint64_t {
+        const char * s = getenv("GGML_VK_KV_POOL_MB");
+        return s ? (uint64_t)std::max(0, atoi(s)) * 1024ull * 1024ull : 0ull;
+    }();
+    if (kv_pool_max_bytes > 0 && !kv_rows && nek3 == 1 && nev3 == 1 &&
+        k_buf.buffer && v_buf.buffer &&
+        !(k_buf.buffer->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) &&
+        !(v_buf.buffer->memory_property_flags & vk::MemoryPropertyFlagBits::eDeviceLocal) &&
+        (nek2 == 1 || nbk2 < nbk1) && (nev2 == 1 || nbv2 < nbv1)) {
+        const uint64_t k_row_bytes = nbk1;
+        const uint64_t v_row_bytes = nbv1;
+        const uint64_t k_need = (uint64_t)KV * k_row_bytes;
+        const uint64_t v_need = (uint64_t)KV * v_row_bytes;
+        auto & entry = ctx->device->kv_pool[k->data];
+        if (entry.k_cap < k_need || entry.v_cap < v_need) {
+            constexpr uint64_t step = 8ull * 1024ull * 1024ull;
+            const uint64_t new_k_cap = std::max(entry.k_cap, ROUNDUP_POW2(k_need, step));
+            const uint64_t new_v_cap = std::max(entry.v_cap, ROUNDUP_POW2(v_need, step));
+            const uint64_t old_bytes = entry.k_cap + entry.v_cap;
+            const uint64_t new_bytes = new_k_cap + new_v_cap;
+            if (ctx->device->kv_pool_bytes_used - old_bytes + new_bytes <= kv_pool_max_bytes) {
+                vk_buffer new_k = (entry.k_cap < k_need) ? ggml_vk_create_buffer_device(ctx->device, new_k_cap) : entry.k_buf;
+                vk_buffer new_v = (entry.v_cap < v_need) ? ggml_vk_create_buffer_device(ctx->device, new_v_cap) : entry.v_buf;
+                if (new_k && new_v) {
+                    if (entry.k_buf || entry.v_buf) {
+                        ctx->device->device.waitIdle();
+                    }
+                    if (entry.k_cap < k_need) { entry.k_buf = new_k; entry.k_cap = new_k_cap; }
+                    if (entry.v_cap < v_need) { entry.v_buf = new_v; entry.v_cap = new_v_cap; }
+                    entry.cached_rows = 0;
+                    ctx->device->kv_pool_bytes_used = ctx->device->kv_pool_bytes_used - old_bytes + new_bytes;
+                }
+            }
+        }
+        if (entry.k_buf && entry.v_buf && entry.k_cap >= k_need && entry.v_cap >= v_need) {
+            if (KV < entry.cached_rows || entry.k_row_bytes != k_row_bytes || entry.v_row_bytes != v_row_bytes) {
+                entry.cached_rows = 0;
+            }
+            const uint64_t tail_start = KV > (uint64_t)neq1 + 32 ? KV - (uint64_t)neq1 - 32 : 0;
+            const uint64_t sync_start = entry.cached_rows > 0 ? std::min(entry.cached_rows, tail_start) : 0;
+            if (sync_start < KV) {
+                const uint64_t k_off = sync_start * k_row_bytes;
+                const uint64_t v_off = sync_start * v_row_bytes;
+                const uint64_t k_sz_sync = (KV - sync_start) * k_row_bytes;
+                const uint64_t v_sz_sync = (KV - sync_start) * v_row_bytes;
+                ggml_vk_sync_buffers(ctx, subctx);
+                subctx->s->buffer->buf.copyBuffer(k_buf.buffer->buffer, entry.k_buf->buffer,
+                    { vk::BufferCopy{ k_buf.offset + k_off, k_off, k_sz_sync } });
+                subctx->s->buffer->buf.copyBuffer(v_buf.buffer->buffer, entry.v_buf->buffer,
+                    { vk::BufferCopy{ v_buf.offset + v_off, v_off, v_sz_sync } });
+                ggml_vk_sync_buffers(ctx, subctx);
+                entry.cached_rows = KV;
+                entry.k_row_bytes = k_row_bytes;
+                entry.v_row_bytes = v_row_bytes;
+            }
+            k_buf = vk_subbuffer{ entry.k_buf, 0, k_need };
+            v_buf = vk_subbuffer{ entry.v_buf, 0, v_need };
+        }
+    }
     vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
     vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
@@ -21093,6 +21154,51 @@ static ggml_backend_buffer_type_t ggml_backend_vk_device_get_buffer_type(ggml_ba
     return ggml_backend_vk_buffer_type(ctx->device);
 }
 
+static ggml_backend_buffer_t ggml_backend_vk_kv_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    VK_LOG_MEMORY("ggml_backend_vk_kv_host_buffer_type_alloc_buffer(" << size << ")");
+    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+
+    vk_buffer host_buffer = nullptr;
+    try {
+        host_buffer = ggml_vk_create_buffer_check(ctx->device, size,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+    } catch (const vk::SystemError& e) {
+        UNUSED(e);
+        return nullptr;
+    }
+
+    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(host_buffer), ctx->name);
+
+    return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_vk_kv_host_buffer_type(ggml_backend_dev_t dev, size_t dev_num) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    static ggml_backend_buffer_type bufts[GGML_VK_MAX_DEVICES];
+    static bool initialized[GGML_VK_MAX_DEVICES] = {};
+    if (!initialized[dev_num]) {
+        const vk_device & vk_dev = ggml_vk_get_device(dev_num);
+        bufts[dev_num] = {
+            /* .iface   = */ {
+                /* .get_name         = */ ggml_backend_vk_buffer_type_name,
+                /* .alloc_buffer     = */ ggml_backend_vk_kv_host_buffer_type_alloc_buffer,
+                /* .alloc_buffer_n   = */ nullptr,
+                /* .get_alignment    = */ ggml_backend_vk_buffer_type_get_alignment,
+                /* .get_max_size     = */ ggml_backend_vk_buffer_type_get_max_size,
+                /* .get_alloc_size   = */ ggml_backend_vk_buffer_type_get_alloc_size,
+                /* .get_alloc_size_n = */ nullptr,
+                /* .is_host          = */ nullptr,
+            },
+            /* .device  = */ dev,
+            /* .context = */ new ggml_backend_vk_buffer_type_context{ vk_dev->name + "_KVHost", vk_dev },
+        };
+        initialized[dev_num] = true;
+    }
+    return &bufts[dev_num];
+}
+
 static ggml_backend_buffer_type_t ggml_backend_vk_device_get_host_buffer_type(ggml_backend_dev_t dev) {
     UNUSED(dev);
     return ggml_backend_vk_host_buffer_type();
@@ -22087,8 +22193,16 @@ static ggml_backend_feature * ggml_backend_vk_get_features(ggml_backend_reg_t re
     return features + 1;
 }
 
+static ggml_backend_buffer_type_t ggml_backend_vk_kv_host_buft_for_dev(ggml_backend_dev_t dev) {
+    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+    return ggml_backend_vk_kv_host_buffer_type(dev, ctx->device);
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_vk_kv_host_buffer_type") == 0) {
+        return (void *) ggml_backend_vk_kv_host_buft_for_dev;
+    }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *) ggml_backend_vk_get_features;
     }

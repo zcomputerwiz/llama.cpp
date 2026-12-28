@@ -1218,6 +1218,18 @@ struct vk_device_struct {
     vk_pipeline pipeline_fa_xattn_score_planar_q8_0;
     vk_pipeline pipeline_fa_xattn_score_planar_q4_0;
 
+    struct vk_kv_pool_entry {
+        vk_buffer k_buf = nullptr;
+        vk_buffer v_buf = nullptr;
+        uint64_t k_cap = 0;
+        uint64_t v_cap = 0;
+        uint64_t cached_rows = 0;
+        uint64_t k_row_bytes = 0;
+        uint64_t v_row_bytes = 0;
+    };
+    std::map<const void *, vk_kv_pool_entry> kv_pool;
+    uint64_t kv_pool_bytes_used = 0;
+
     vk_pipeline pipeline_fa_sparse_compact;
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
     bool fa_sparse_compact_use_subgroups;
