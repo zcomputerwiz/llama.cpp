@@ -16,20 +16,35 @@ namespace {
 struct mkvs_adapter {
     bool    attempted = false;
     bool    loaded    = false;
+    int32_t version   = 0;
     int32_t cut_layer = 0;
     int32_t n_layers  = 0;
     int32_t n_embd    = 0;
     int32_t n_kv      = 0;
+    int32_t hidden    = 0;
 
-    std::vector<float> wk_host;
-    std::vector<float> wv_host;
+    std::vector<int32_t> full_layers;
+    std::vector<float>   fc1_w_host;
+    std::vector<float>   fc1_b_host;
+    std::vector<float>   wk_host;
+    std::vector<float>   wv_host;
+    std::vector<float>   fc2_wk_host;
+    std::vector<float>   fc2_bk_host;
+    std::vector<float>   fc2_wv_host;
+    std::vector<float>   fc2_bv_host;
 
     struct dev_cache {
         ggml_backend_t        backend = nullptr;
         ggml_context *        ctx     = nullptr;
         ggml_backend_buffer_t buf     = nullptr;
+        ggml_tensor *         fc1_w   = nullptr;
+        ggml_tensor *         fc1_b   = nullptr;
         std::vector<ggml_tensor *> wk;
         std::vector<ggml_tensor *> wv;
+        std::vector<ggml_tensor *> fc2_wk;
+        std::vector<ggml_tensor *> fc2_bk;
+        std::vector<ggml_tensor *> fc2_wv;
+        std::vector<ggml_tensor *> fc2_bv;
     };
     std::vector<dev_cache> devs;
     std::mutex mtx;
@@ -51,11 +66,12 @@ struct mkvs_adapter {
         char magic[4] = {};
         int32_t hdr[5] = {};
         if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "MKVS", 4) != 0 ||
-            std::fread(hdr, sizeof(int32_t), 5, f) != 5 || hdr[0] != 1) {
+            std::fread(hdr, sizeof(int32_t), 5, f) != 5 || (hdr[0] != 1 && hdr[0] != 2)) {
             std::fclose(f);
             LLAMA_LOG_WARN("%s: invalid adapter header %s\n", __func__, path);
             return;
         }
+        version   = hdr[0];
         cut_layer = hdr[1];
         n_layers  = hdr[2];
         n_embd    = hdr[3];
@@ -66,22 +82,60 @@ struct mkvs_adapter {
             return;
         }
         const size_t mat_elems = (size_t) n_embd * n_kv;
-        wk_host.resize((size_t) n_upper * mat_elems);
-        wv_host.resize((size_t) n_upper * mat_elems);
-        for (int32_t l = 0; l < n_upper; ++l) {
-            if (std::fread(wk_host.data() + (size_t) l * mat_elems, sizeof(float), mat_elems, f) != mat_elems ||
-                std::fread(wv_host.data() + (size_t) l * mat_elems, sizeof(float), mat_elems, f) != mat_elems) {
+        if (version == 1) {
+            wk_host.resize((size_t) n_upper * mat_elems);
+            wv_host.resize((size_t) n_upper * mat_elems);
+            for (int32_t l = 0; l < n_upper; ++l) {
+                if (std::fread(wk_host.data() + (size_t) l * mat_elems, sizeof(float), mat_elems, f) != mat_elems ||
+                    std::fread(wv_host.data() + (size_t) l * mat_elems, sizeof(float), mat_elems, f) != mat_elems) {
+                    std::fclose(f);
+                    wk_host.clear();
+                    wv_host.clear();
+                    LLAMA_LOG_WARN("%s: truncated adapter %s\n", __func__, path);
+                    return;
+                }
+            }
+        } else {
+            int32_t ext[2] = {};
+            if (std::fread(ext, sizeof(int32_t), 2, f) != 2 || ext[0] <= 0 || ext[1] <= 0) {
                 std::fclose(f);
-                wk_host.clear();
-                wv_host.clear();
-                LLAMA_LOG_WARN("%s: truncated adapter %s\n", __func__, path);
+                LLAMA_LOG_WARN("%s: invalid MKVS v2 header %s\n", __func__, path);
+                return;
+            }
+            hidden = ext[0];
+            const int32_t n_full = ext[1];
+            full_layers.resize(n_full);
+            const size_t fc1_elems = (size_t) n_embd * hidden;
+            const size_t fc2_elems = (size_t) hidden * n_kv;
+            fc1_w_host.resize(fc1_elems);
+            fc1_b_host.resize(hidden);
+            wk_host.resize((size_t) n_full * mat_elems);
+            wv_host.resize((size_t) n_full * mat_elems);
+            fc2_wk_host.resize((size_t) n_full * fc2_elems);
+            fc2_bk_host.resize((size_t) n_full * n_kv);
+            fc2_wv_host.resize((size_t) n_full * fc2_elems);
+            fc2_bv_host.resize((size_t) n_full * n_kv);
+            bool ok = std::fread(full_layers.data(), sizeof(int32_t), n_full, f) == (size_t) n_full &&
+                      std::fread(fc1_w_host.data(), sizeof(float), fc1_elems, f) == fc1_elems &&
+                      std::fread(fc1_b_host.data(), sizeof(float), hidden, f) == (size_t) hidden;
+            for (int32_t j = 0; ok && j < n_full; ++j) {
+                ok = std::fread(wk_host.data() + (size_t) j * mat_elems, sizeof(float), mat_elems, f) == mat_elems &&
+                     std::fread(wv_host.data() + (size_t) j * mat_elems, sizeof(float), mat_elems, f) == mat_elems &&
+                     std::fread(fc2_wk_host.data() + (size_t) j * fc2_elems, sizeof(float), fc2_elems, f) == fc2_elems &&
+                     std::fread(fc2_bk_host.data() + (size_t) j * n_kv, sizeof(float), n_kv, f) == (size_t) n_kv &&
+                     std::fread(fc2_wv_host.data() + (size_t) j * fc2_elems, sizeof(float), fc2_elems, f) == fc2_elems &&
+                     std::fread(fc2_bv_host.data() + (size_t) j * n_kv, sizeof(float), n_kv, f) == (size_t) n_kv;
+            }
+            if (!ok) {
+                std::fclose(f);
+                LLAMA_LOG_WARN("%s: truncated MKVS v2 adapter %s\n", __func__, path);
                 return;
             }
         }
         std::fclose(f);
         loaded = true;
-        LLAMA_LOG_INFO("%s: loaded MKVS adapter %s (cut=%d, n_layers=%d, n_embd=%d, n_kv=%d)\n",
-                __func__, path, cut_layer, n_layers, n_embd, n_kv);
+        LLAMA_LOG_INFO("%s: loaded MKVS v%d adapter %s (cut=%d, n_layers=%d, n_embd=%d, n_kv=%d, hidden=%d)\n",
+                __func__, version, path, cut_layer, n_layers, n_embd, n_kv, hidden);
     }
 
     dev_cache * get_for_device(ggml_backend_dev_t dev) {
@@ -104,17 +158,35 @@ struct mkvs_adapter {
             return nullptr;
         }
         const int32_t n_upper = n_layers - cut_layer;
+        const int32_t n_t = version == 1 ? (2 * n_upper + 4) : (6 * (int32_t) full_layers.size() + 6);
         struct ggml_init_params p = {
-            /*.mem_size   =*/ (size_t) (2 * n_upper + 4) * ggml_tensor_overhead(),
+            /*.mem_size   =*/ (size_t) n_t * ggml_tensor_overhead(),
             /*.mem_buffer =*/ nullptr,
             /*.no_alloc   =*/ true,
         };
         dc.ctx = ggml_init(p);
         dc.wk.resize(n_layers, nullptr);
         dc.wv.resize(n_layers, nullptr);
-        for (int32_t il = cut_layer; il < n_layers; ++il) {
-            dc.wk[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
-            dc.wv[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
+        if (version == 1) {
+            for (int32_t il = cut_layer; il < n_layers; ++il) {
+                dc.wk[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
+                dc.wv[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
+            }
+        } else {
+            dc.fc2_wk.resize(n_layers, nullptr);
+            dc.fc2_bk.resize(n_layers, nullptr);
+            dc.fc2_wv.resize(n_layers, nullptr);
+            dc.fc2_bv.resize(n_layers, nullptr);
+            dc.fc1_w = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, hidden);
+            dc.fc1_b = ggml_new_tensor_1d(dc.ctx, GGML_TYPE_F32, hidden);
+            for (int32_t il : full_layers) {
+                dc.wk[il]     = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
+                dc.wv[il]     = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
+                dc.fc2_wk[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, hidden, n_kv);
+                dc.fc2_bk[il] = ggml_new_tensor_1d(dc.ctx, GGML_TYPE_F32, n_kv);
+                dc.fc2_wv[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, hidden, n_kv);
+                dc.fc2_bv[il] = ggml_new_tensor_1d(dc.ctx, GGML_TYPE_F32, n_kv);
+            }
         }
         dc.buf = ggml_backend_alloc_ctx_tensors(dc.ctx, dc.backend);
         if (!dc.buf) {
@@ -124,10 +196,26 @@ struct mkvs_adapter {
         }
         ggml_backend_buffer_set_usage(dc.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         const size_t mat_elems = (size_t) n_embd * n_kv;
-        for (int32_t il = cut_layer; il < n_layers; ++il) {
-            const int32_t l = il - cut_layer;
-            ggml_backend_tensor_set(dc.wk[il], wk_host.data() + (size_t) l * mat_elems, 0, mat_elems * sizeof(float));
-            ggml_backend_tensor_set(dc.wv[il], wv_host.data() + (size_t) l * mat_elems, 0, mat_elems * sizeof(float));
+        if (version == 1) {
+            for (int32_t il = cut_layer; il < n_layers; ++il) {
+                const int32_t l = il - cut_layer;
+                ggml_backend_tensor_set(dc.wk[il], wk_host.data() + (size_t) l * mat_elems, 0, mat_elems * sizeof(float));
+                ggml_backend_tensor_set(dc.wv[il], wv_host.data() + (size_t) l * mat_elems, 0, mat_elems * sizeof(float));
+            }
+        } else {
+            const size_t fc1_elems = (size_t) n_embd * hidden;
+            const size_t fc2_elems = (size_t) hidden * n_kv;
+            ggml_backend_tensor_set(dc.fc1_w, fc1_w_host.data(), 0, fc1_elems * sizeof(float));
+            ggml_backend_tensor_set(dc.fc1_b, fc1_b_host.data(), 0, (size_t) hidden * sizeof(float));
+            for (size_t j = 0; j < full_layers.size(); ++j) {
+                const int32_t il = full_layers[j];
+                ggml_backend_tensor_set(dc.wk[il],     wk_host.data() + j * mat_elems,     0, mat_elems * sizeof(float));
+                ggml_backend_tensor_set(dc.wv[il],     wv_host.data() + j * mat_elems,     0, mat_elems * sizeof(float));
+                ggml_backend_tensor_set(dc.fc2_wk[il], fc2_wk_host.data() + j * fc2_elems, 0, fc2_elems * sizeof(float));
+                ggml_backend_tensor_set(dc.fc2_bk[il], fc2_bk_host.data() + j * n_kv,      0, (size_t) n_kv * sizeof(float));
+                ggml_backend_tensor_set(dc.fc2_wv[il], fc2_wv_host.data() + j * fc2_elems, 0, fc2_elems * sizeof(float));
+                ggml_backend_tensor_set(dc.fc2_bv[il], fc2_bv_host.data() + j * n_kv,      0, (size_t) n_kv * sizeof(float));
+            }
         }
         devs.push_back(dc);
         return &devs.back();
@@ -248,14 +336,26 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
         if (il == skip_cut && mkvs_dev) {
             // project h_cut into upper-layer KV caches and skip remaining blocks
             ggml_tensor * h_cut = ggml_rms_norm(ctx0, inpL, 1e-6f);
+            ggml_tensor * h_mlp = nullptr;
+            if (mkvs_dev->fc1_w) {
+                h_mlp = ggml_mul_mat(ctx0, mkvs_dev->fc1_w, h_cut);
+                h_mlp = ggml_add(ctx0, h_mlp, mkvs_dev->fc1_b);
+                h_mlp = ggml_silu(ctx0, h_mlp);
+            }
             const bool full_only = mkvs_full_only();
             for (int jl = skip_cut; jl < n_layer; ++jl) {
                 const bool is_swa = hparams.is_swa(jl);
-                if (full_only && is_swa) {
+                if ((full_only && is_swa) || !mkvs_dev->wk[jl]) {
                     continue;
                 }
                 ggml_tensor * Kcur = ggml_mul_mat(ctx0, mkvs_dev->wk[jl], h_cut);
                 ggml_tensor * Vcur = ggml_mul_mat(ctx0, mkvs_dev->wv[jl], h_cut);
+                if (h_mlp && mkvs_dev->fc2_wk[jl]) {
+                    ggml_tensor * dk = ggml_add(ctx0, ggml_mul_mat(ctx0, mkvs_dev->fc2_wk[jl], h_mlp), mkvs_dev->fc2_bk[jl]);
+                    ggml_tensor * dv = ggml_add(ctx0, ggml_mul_mat(ctx0, mkvs_dev->fc2_wv[jl], h_mlp), mkvs_dev->fc2_bv[jl]);
+                    Kcur = ggml_add(ctx0, Kcur, dk);
+                    Vcur = ggml_add(ctx0, Vcur, dv);
+                }
                 Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
                 Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
                 Kcur = build_norm(Kcur, model.layers[jl].attn_k_norm, NULL, LLM_NORM_RMS, jl);
