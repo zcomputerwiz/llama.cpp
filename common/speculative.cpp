@@ -1521,13 +1521,14 @@ public:
 
         const int32_t n_tokens = batch_in.size();
 
-        // skipped MKVS prefill chunks do not populate layer_inp_dev for upper layers
+        // skipped MKVS prefill chunks skip DFlash inject unless DFPF predictor is loaded
         if (n_tokens >= 64) {
-            static const bool mkvs_enabled = [] {
-                const char * s = std::getenv("LLAMA_MUSE_KV_SKIP_ADAPTER");
-                return s != nullptr && s[0] != '\0';
+            static const bool skip_dflash_inject = [] {
+                const char * mkvs = std::getenv("LLAMA_MUSE_KV_SKIP_ADAPTER");
+                const char * dfpf = std::getenv("LLAMA_MUSE_DFLASH_PRED");
+                return (mkvs && mkvs[0]) && !(dfpf && dfpf[0]);
             }();
-            if (mkvs_enabled) {
+            if (skip_dflash_inject) {
                 bool has_outputs = false;
                 for (int32_t k = 0; k < n_tokens; ++k) {
                     if (batch_in.tokens[k].output) {
