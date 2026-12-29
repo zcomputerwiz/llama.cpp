@@ -65,7 +65,7 @@ Use `--muse-tree-early` to queue the DFlash2 KV projections for all 16 Muse tree
 
 Use `--muse-gpu-tree` to score candidates and build the 16-node Muse verification tree on CUDA. The server copies the selected tokens, parents and depths to the host (192 bytes per round). This experimental option requires asynchronous tree drafting, the learned scoring model and a single CUDA selector output. Other configurations and confidence recording use the CPU builder. Floating-point rounding and tied scores can change the selected tree. Disable with `--no-muse-gpu-tree` (default).
 
-With `--muse-gpu-tree`, use `--muse-device-tree-verify` to hand the packed tree to an eligible two-GPU CUDA tensor-split verifier before the host waits for the draft. This experimental option defaults to off. Disable it with `--no-muse-device-tree-verify`. Set `--muse-device-tree-scatter` to use one peer copy and write the verifier inputs on each GPU. This variant is experimental and defaults to off.
+With `--muse-gpu-tree`, use `--muse-device-tree-verify` to hand the packed tree to an eligible two-GPU CUDA tensor-split verifier before the host waits for the draft. This experimental option defaults to off. Disable it with `--no-muse-device-tree-verify`. Device-tree verification uses one peer copy by default and writes the verifier inputs on each GPU. Use `--no-muse-device-tree-scatter` to restore the four-copy handoff.
 
 Muse DFlash builds eligible single-sequence, 16-token non-causal attention masks on device by default. Use `--no-dflash-device-mask` or set `LLAMA_DFLASH_DEVICE_MASK=0` to restore host mask construction. Use `--dflash-device-mask` to enable it explicitly.
 

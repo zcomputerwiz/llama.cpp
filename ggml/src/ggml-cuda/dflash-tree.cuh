@@ -225,7 +225,7 @@ static bool ggml_backend_cuda_dflash_patch_verify(
         }
     }
 
-    static const bool scatter = ggml_cuda_env_flag("GGML_CUDA_DFLASH_TREE_SCATTER");
+    static const bool scatter = ggml_cuda_env_int("GGML_CUDA_DFLASH_TREE_SCATTER", 1) != 0;
     const int src_device = ggml_cuda_get_physical_device(src->device);
     constexpr size_t tree_bytes = 48*sizeof(int32_t);
     if (scatter) {
