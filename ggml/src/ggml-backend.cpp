@@ -2872,6 +2872,39 @@ ggml_tensor * ggml_backend_sched_get_input_copy(ggml_backend_sched_t sched, cons
     return nullptr;
 }
 
+size_t ggml_backend_meta_sched_stage_host_inputs(ggml_backend_sched_t sched,
+        const ggml_tensor ** inputs, size_t count, size_t capacity) {
+    if (!sched->is_alloc || sched->n_splits != 1 || sched->n_copies != 1) {
+        return count;
+    }
+    const auto * split = &sched->splits[0];
+    const int id = split->backend_id;
+    auto * backend = sched->backends[id];
+    if (!ggml_backend_is_meta(backend) || !ggml_backend_meta_device_all_cuda(ggml_backend_get_device(backend)) ||
+            !sched->fast_async_host_input[id] || sched->events[id][sched->cur_copy]) {
+        return count;
+    }
+    for (int i = 0; i < split->n_inputs && count < capacity; ++i) {
+        auto * input = split->inputs[i].tensor;
+        if (!(input->flags & GGML_TENSOR_FLAG_INPUT) || (input->flags & GGML_TENSOR_FLAG_INPUT_DELTA) ||
+                !input->buffer || !ggml_backend_buffer_is_host(input->buffer) || ggml_backend_sched_is_host_weight(input) ||
+                !ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[i]) ||
+                std::find(inputs, inputs + count, input) != inputs + count) {
+            continue;
+        }
+        const size_t bytes = ggml_nbytes(input);
+        auto * owner = ggml_backend_sched_get_tensor_backend(sched, input);
+        if (!bytes || bytes > 256*1024 || !owner ||
+                ggml_backend_dev_type(ggml_backend_get_device(owner)) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            continue;
+        }
+        auto * copy = ggml_backend_sched_split_input_copy(sched, split, i);
+        ggml_backend_tensor_set_async(backend, copy, input->data, 0, bytes);
+        inputs[count++] = input;
+    }
+    return count;
+}
+
 void ggml_backend_sched_set_preloaded_inputs(ggml_backend_sched_t sched, const ggml_tensor * const * inputs, size_t count) {
     sched->preloaded_inputs = inputs;
     sched->n_preloaded_inputs = count;

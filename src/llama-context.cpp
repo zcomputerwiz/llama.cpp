@@ -1,5 +1,6 @@
 #include "llama-context.h"
 #include "ggml-dflash-shadow.h"
+#include "ggml-backend-meta-graph.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -6660,7 +6661,7 @@ bool llama_context::decode_submit_device_tree(llama_context & draft) {
     }
 
     static const bool log_paths = std::getenv("LLAMA_OPT_PATH_LOG") != nullptr;
-    const ggml_tensor * inputs[] = {prep.tokens.tensor, prep.positions.tensor, prep.causal.tensor, prep.causal_swa.tensor};
+    const ggml_tensor * inputs[32] = {prep.tokens.tensor, prep.positions.tensor, prep.causal.tensor, prep.causal_swa.tensor};
     ggml_tensor * copies[4];
     ggml_backend_t target_backend = nullptr;
     auto * sched = active_sched();
@@ -6683,6 +6684,16 @@ bool llama_context::decode_submit_device_tree(llama_context & draft) {
     using patch_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, ggml_backend_t, ggml_backend_buffer_t &,
             const ggml_tensor * const *, ggml_tensor * const *, int32_t, int32_t);
     auto patch = reg ? reinterpret_cast<patch_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_patch_verify")) : nullptr;
+    static const bool stage_inputs = [] {
+        const char * value = std::getenv("LLAMA_MUSE_TREE_STAGE_INPUTS");
+        return value && std::atoi(value) != 0;
+    }();
+    const size_t n_preloaded = stage_inputs && patch ?
+        ggml_backend_meta_sched_stage_host_inputs(sched, inputs, 4, sizeof(inputs)/sizeof(inputs[0])) : 4;
+    static std::atomic<bool> logged_stage{false};
+    if (log_paths && n_preloaded > 4 && !logged_stage.exchange(true)) {
+        LLAMA_LOG_INFO("%s: staged %zu verifier inputs before tree handoff\n", __func__, n_preloaded - 4);
+    }
     auto peer_tree = buf_dflash_peer_tree.get();
     const bool patched = patch && patch(source, draft.buf_dflash_tree.get(), target_backend, peer_tree,
             inputs, copies, prep.ubatch.token[0], prep.ubatch.pos[0]);
@@ -6701,7 +6712,7 @@ bool llama_context::decode_submit_device_tree(llama_context & draft) {
         ggml_backend_sched_t sched;
         ~clear_preloaded_inputs() { ggml_backend_sched_set_preloaded_inputs(sched, nullptr, 0); }
     } clear{sched};
-    ggml_backend_sched_set_preloaded_inputs(sched, inputs, 4);
+    ggml_backend_sched_set_preloaded_inputs(sched, inputs, n_preloaded);
     prep.status = decode_submit_verify(prep);
     prep.submitted = true;
     return true;
