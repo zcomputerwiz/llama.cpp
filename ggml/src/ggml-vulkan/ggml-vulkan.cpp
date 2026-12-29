@@ -4514,6 +4514,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             {GGML_TYPE_Q2_K,    arr_dmmv_q2_k_q8_x8},
             {GGML_TYPE_Q3_K,    arr_dmmv_q3_k_q8_x8},
             {GGML_TYPE_Q4_K,    arr_dmmv_q4_k_q8_x8},
+            {GGML_TYPE_Q6_K,    arr_dmmv_q6_k_q8_x8},
             {GGML_TYPE_Q2_0,    arr_dmmv_q2_0_q8_x8},
             {GGML_TYPE_Q8_0,    arr_dmmv_q8_0_q8_x8},
             {GGML_TYPE_IQ1_S,   arr_dmmv_iq1_s_q8_x8},
@@ -4542,6 +4543,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q2_K,    q2_k)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q3_K,    q3_k)
         CREATE_MAT_VEC_COLS(GGML_TYPE_Q4_K,    q4_k)
+        CREATE_MAT_VEC_COLS(GGML_TYPE_Q6_K,    q6_k)
         CREATE_MAT_VEC_COLS(GGML_TYPE_IQ1_S,   iq1_s)
         CREATE_MAT_VEC_COLS(GGML_TYPE_IQ1_M,   iq1_m)
         CREATE_MAT_VEC_COLS(GGML_TYPE_IQ2_XXS, iq2_xxs)
@@ -9057,8 +9059,8 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     }
 
     // q6_k only has 2-byte alignment which makes it somewhat problematic,
-    // using MMVQ is only a win on Intel, and on RDNA2 with several columns.
-    bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL || (device->architecture == AMD_RDNA2 && n > 1);
+    // using MMVQ is only a win on Intel, and on RDNA2 which has special shaders for it.
+    bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL || device->architecture == AMD_RDNA2;
     if (src0_type == GGML_TYPE_Q6_K && !mmvq_q6) {
         return false;
     }
@@ -17684,8 +17686,8 @@ enum ggml_status ggml_backend_vk_buffer_init_tensor(ggml_backend_buffer_t buffer
 // Converts between the normal order and the order of load_block() in mul_mat_vecq_block.glsl.
 static void ggml_vk_reorder_weights(const ggml_tensor * t, const uint8_t * src, uint8_t * dst, bool restore) {
     const size_t block_size = ggml_row_size(t->type, 256), num_blocks = t->ne[0] / 256, full = block_size / 4;
-    // these types start with a 16-bit scale, it goes to the end
-    const bool scale_first = block_size % 4 != 0 && t->type != GGML_TYPE_Q3_K;
+    // the IQ types start with a 16-bit scale, it goes to the end
+    const bool scale_first = block_size % 4 != 0 && t->type != GGML_TYPE_Q3_K && t->type != GGML_TYPE_Q6_K;
     ggml_vk_parallel_for(t->ne[1] / 32, [&](size_t group) {
         for (size_t i = 0; i < 32 * num_blocks; i++) {
             const size_t row = i / num_blocks, block = i % num_blocks;
@@ -17714,9 +17716,17 @@ static bool ggml_vk_should_reorder(const vk_device & device, const ggml_tensor *
         case GGML_TYPE_IQ2_XS:
         case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_Q6_K:
+            break;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_IQ3_S:
+            // slower with 8 columns, but not on Mesa
+            if (device->driver_id == vk::DriverId::eAmdProprietary) {
+                return false;
+            }
             break;
         default:
-            // the others are slower with 8 columns, or they have no shader for many columns
+            // the others have no shader for few or for many columns
             return false;
     }
     return !device->disable_weight_reorder && device->pipeline_mul_mat_vec_row[t->type][1][0] && ggml_vk_mmvq_type_ok(device, t->type) && ggml_vk_should_use_mmvq(device, t->ne[1], 1, t->ne[0], t->type) &&

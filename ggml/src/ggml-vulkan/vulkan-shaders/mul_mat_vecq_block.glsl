@@ -8,6 +8,8 @@ layout (binding = 0) readonly buffer A_WORDS {uint data_a_words[];};
 #define BLOCK_BYTES 110
 #elif defined(DATA_A_Q4_K)
 #define BLOCK_BYTES 144
+#elif defined(DATA_A_Q6_K)
+#define BLOCK_BYTES 210
 #elif defined(DATA_A_IQ1_S)
 #define BLOCK_BYTES 50
 #elif defined(DATA_A_IQ1_M)
@@ -66,8 +68,8 @@ void load_block(const uint row, const uint block, const uint num_blocks) {
 
 // the scale of a block with an odd number of 16-bit words
 float half_word_scale() {
-#if defined(DATA_A_Q3_K)
-    const uint i = 27;
+#if defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
+    const uint i = NUM_WORDS - 1;
 #else
     const uint i = REORDERED ? NUM_WORDS - 1 : 0;
 #endif

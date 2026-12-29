@@ -32,7 +32,7 @@ const uint SPLIT = BLOCK_SIZE / NUM_ROWS;
 #define REPEAT16(f) REPEAT8(f); f(8); f(9); f(10); f(11); f(12); f(13); f(14); f(15)
 
 // steps of 16 weights that share a scale
-#if defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_Q3_K)
+#if defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
 #define SCALE_STEPS 1
 #elif defined(DATA_A_Q2_0)
 #define SCALE_STEPS 4
@@ -42,7 +42,7 @@ const uint SPLIT = BLOCK_SIZE / NUM_ROWS;
 #define SCALE_STEPS 2
 #endif
 
-#if !defined(DATA_A_Q2_K) && !defined(DATA_A_Q3_K) && !defined(DATA_A_Q2_0) && !defined(DATA_A_IQ4_XS)
+#if !defined(DATA_A_Q2_K) && !defined(DATA_A_Q3_K) && !defined(DATA_A_Q6_K) && !defined(DATA_A_Q2_0) && !defined(DATA_A_IQ4_XS)
 #define UINT_SUMS
 #define SUM_TYPE uint
 #else
@@ -164,6 +164,19 @@ void unpack_block() {
     FOR(k, 4) scale_bytes[k] = ((field(24 + k % 2) >> (4 * (k / 2))) & 0x0f0f0f0f) | (((field(26) >> (2 * k)) & 0x03030303) << 4);
     // the weights are 4 too high
     FOR(k, 4) mins[k] = (scale_bytes[k] << 2) ^ 0x80808080;
+    REPEAT16(unpack_step);
+}
+#elif defined(DATA_A_Q6_K)
+void unpack_step(const uint i) {
+    FOR(j, 4) q[i][j] = ((field((i / 8) * 16 + ((i / 2) % 2) * 8 + (i % 2) * 4 + j) >> (4 * ((i / 4) % 2))) & 0x0f0f0f0f) |
+                        (((field(32 + (i / 8) * 8 + (i % 2) * 4 + j) >> (2 * ((i / 2) % 4))) & 0x03030303) << 4);
+    scales[i] = float(bitfieldExtract(int(mins[i / 4]), int(8 * (i % 4)), 8));
+}
+
+void unpack_block() {
+    d.x = half_word_scale();
+    // the weights are 32 too high
+    FOR(k, 4) mins[k] = field(48 + k);
     REPEAT16(unpack_step);
 }
 #elif defined(DATA_A_IQ4_XS)
@@ -338,7 +351,7 @@ void add_block(const uint part, const uint first_col) {
         m[c] = dot4(mins[1], y[c].w, dotPacked4x8EXT(int32_t(mins[0]), y[c].z));
         m[c] = dot4(mins[1], y[c].y, dot4(mins[0], y[c].x, m[c] << 7));
     }
-#elif defined(DATA_A_Q2_K) || defined(DATA_A_Q3_K) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
+#elif defined(DATA_A_Q2_K) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
     add_mins();
 #endif
 
@@ -359,6 +372,8 @@ void add_block(const uint part, const uint first_col) {
 #endif
 #if defined(DATA_A_Q2_K) || defined(DATA_A_Q4_K)
         r = fma(-d.y, float(m[c]), r);
+#elif defined(DATA_A_Q6_K)
+        r = fma(-32.0 * d.x, float(m[c]), r);
 #elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M)
         r = fma(-16.0 * d.x, float(m[c]), r);
 #endif

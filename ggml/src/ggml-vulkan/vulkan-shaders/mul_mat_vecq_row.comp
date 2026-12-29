@@ -114,6 +114,21 @@ void block() {
         m[c] = dot4(mins[1], y[c].w, dotPacked4x8EXT(int32_t(mins[0]), y[c].z));
         m[c] = dot4(mins[1], y[c].y, dot4(mins[0], y[c].x, m[c] << 7));
     }
+#elif defined(DATA_A_Q6_K)
+    const float d = half_word_scale();
+    uvec4 scales;
+    FOR(k, 4) scales[k] = field(48 + k);
+    FOR(i, 16) {
+        const uint shift = 2 * ((i / 2) % 4);
+        uint q[4];
+        FOR(j, 4) q[j] = ((field((i / 8) * 16 + ((i / 2) % 2) * 8 + (i % 2) * 4 + j) >> (4 * ((i / 4) % 2))) & 0x0f0f0f0f) |
+                         (((field(32 + (i / 8) * 8 + (i % 2) * 4 + j) >> shift) & 0x03030303) << 4);
+        dot16(q, i, true);
+        add_scaled(float(bitfieldExtract(int(scales[i / 4]), int(8 * (i % 4)), 8)), i == 0);
+    }
+    // the weights are 32 too high
+    add_mins(scales);
+    FOR_COLS s[c] = fma(-32.0, float(m[c]), s[c]);
 #elif defined(DATA_A_Q8_0)
     const float d = 1;
     FOR(j, 8) {
