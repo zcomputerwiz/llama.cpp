@@ -22709,7 +22709,11 @@ static void ggml_backend_vk_kv_set_planar(ggml_tensor * tensor) {
         (tensor->type != GGML_TYPE_Q8_0 && tensor->type != GGML_TYPE_Q4_0) || tensor->ne[0] % 128 != 0 || !ggml_is_contiguous(tensor)) {
         return;
     }
-    const vk_device & device = ((ggml_backend_vk_buffer_context *) tensor->buffer->context)->dev_buffer->device;
+    const auto * buf_ctx = (const ggml_backend_vk_buffer_context *) tensor->buffer->context;
+    if (!buf_ctx || !buf_ctx->dev_buffer) {
+        return;
+    }
+    const vk_device & device = buf_ctx->dev_buffer->device;
     if (!ggml_vk_fa_bcast_q_device(device)) {
         return;
     }
