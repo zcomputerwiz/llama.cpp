@@ -1521,6 +1521,26 @@ public:
 
         const int32_t n_tokens = batch_in.size();
 
+        // skipped MKVS prefill chunks do not populate layer_inp_dev for upper layers
+        if (n_tokens >= 64) {
+            static const bool mkvs_enabled = [] {
+                const char * s = std::getenv("LLAMA_MUSE_KV_SKIP_ADAPTER");
+                return s != nullptr && s[0] != '\0';
+            }();
+            if (mkvs_enabled) {
+                bool has_outputs = false;
+                for (int32_t k = 0; k < n_tokens; ++k) {
+                    if (batch_in.tokens[k].output) {
+                        has_outputs = true;
+                        break;
+                    }
+                }
+                if (!has_outputs) {
+                    return true;
+                }
+            }
+        }
+
         // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
         std::vector<int32_t> i_batch_beg(n_seq, -1);
         std::vector<int32_t> i_batch_end(n_seq, -1);
