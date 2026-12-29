@@ -3456,18 +3456,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                 float * embd_nextn_out = embd_nextn.data + offset*n_embd;
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
+                const auto cuda_lattice_backend = [&](const ggml_tensor * & lattice) {
+                    if (cparams.ctx_other && cparams.ctx_other->model.arch == LLM_ARCH_MUSE_GLIMMER &&
+                            ggml_backend_meta_device_all_cuda(ggml_backend_get_device(backend_h))) {
+                        if (auto * local = ggml_backend_meta_mirrored_output(backend_h, t_h_nextn, &lattice)) {
+                            return local;
+                        }
+                    }
+                    return backend_h;
+                };
                 if (selection && model.arch == LLM_ARCH_DFLASH && hparams.dflash_selector_top_k == 16 &&
                         !masked && offset == 0 && n_rows == n_tokens_all && ubatch.n_seqs_unq == 1 &&
                         selection->steps > 0 && selection->steps < n_rows && selection->steps <= 15) {
                     using select_fn = bool (*)(ggml_backend_t, const ggml_tensor *, int32_t *, int32_t);
-                    auto * select_backend = backend_h;
                     const ggml_tensor * lattice = t_h_nextn;
-                    if (cparams.ctx_other && cparams.ctx_other->model.arch == LLM_ARCH_MUSE_GLIMMER &&
-                            ggml_backend_meta_device_all_cuda(ggml_backend_get_device(backend_h))) {
-                        if (auto * local = ggml_backend_meta_mirrored_output(backend_h, t_h_nextn, &lattice)) {
-                            select_backend = local;
-                        }
-                    }
+                    auto * select_backend = cuda_lattice_backend(lattice);
                     auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(select_backend));
                     auto select = reg ? reinterpret_cast<select_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_greedy")) : nullptr;
                     auto * target = cparams.ctx_other;
@@ -3533,12 +3536,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
                         ubatch.n_seqs_unq == 1 && model.arch == LLM_ARCH_DFLASH && hparams.dflash_selector_top_k == 16 &&
                         llama_model_dflash_variant(&model) == LLAMA_DFLASH_VARIANT_DFLASH2) {
                     using tree_fn = bool (*)(ggml_backend_t, const ggml_tensor *, ggml_backend_buffer_t &, int32_t *);
-                    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_h));
+                    const ggml_tensor * lattice = t_h_nextn;
+                    auto * tree_backend = cuda_lattice_backend(lattice);
+                    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(tree_backend));
                     const auto tree = reg ? reinterpret_cast<tree_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_tree")) : nullptr;
                     auto result = buf_dflash_tree.get();
-                    selection->selected = tree && tree(backend_h, t_h_nextn, result, reinterpret_cast<int32_t *>(embd_nextn_out));
+                    selection->selected = tree && tree(tree_backend, lattice, result, reinterpret_cast<int32_t *>(embd_nextn_out));
                     if (selection->selected) {
-                        dflash_tree_backend = backend_h;
+                        dflash_tree_backend = tree_backend;
                     }
                     if (result != buf_dflash_tree.get()) {
                         buf_dflash_tree.reset(result);
