@@ -169,22 +169,22 @@ struct mkvs_adapter {
         dc.wv.resize(n_layers, nullptr);
         if (version == 1) {
             for (int32_t il = cut_layer; il < n_layers; ++il) {
-                dc.wk[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
-                dc.wv[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
+                dc.wk[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F16, n_embd, n_kv);
+                dc.wv[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F16, n_embd, n_kv);
             }
         } else {
             dc.fc2_wk.resize(n_layers, nullptr);
             dc.fc2_bk.resize(n_layers, nullptr);
             dc.fc2_wv.resize(n_layers, nullptr);
             dc.fc2_bv.resize(n_layers, nullptr);
-            dc.fc1_w = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, hidden);
+            dc.fc1_w = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F16, n_embd, hidden);
             dc.fc1_b = ggml_new_tensor_1d(dc.ctx, GGML_TYPE_F32, hidden);
             for (int32_t il : full_layers) {
-                dc.wk[il]     = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
-                dc.wv[il]     = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
-                dc.fc2_wk[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, hidden, n_kv);
+                dc.wk[il]     = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F16, n_embd, n_kv);
+                dc.wv[il]     = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F16, n_embd, n_kv);
+                dc.fc2_wk[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F16, hidden, n_kv);
                 dc.fc2_bk[il] = ggml_new_tensor_1d(dc.ctx, GGML_TYPE_F32, n_kv);
-                dc.fc2_wv[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, hidden, n_kv);
+                dc.fc2_wv[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F16, hidden, n_kv);
                 dc.fc2_bv[il] = ggml_new_tensor_1d(dc.ctx, GGML_TYPE_F32, n_kv);
             }
         }
@@ -195,25 +195,30 @@ struct mkvs_adapter {
             return nullptr;
         }
         ggml_backend_buffer_set_usage(dc.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        auto set_f32_as_f16 = [](ggml_tensor * t, const float * src, size_t n) {
+            std::vector<ggml_fp16_t> tmp(n);
+            ggml_fp32_to_fp16_row(src, tmp.data(), (int64_t) n);
+            ggml_backend_tensor_set(t, tmp.data(), 0, n * sizeof(ggml_fp16_t));
+        };
         const size_t mat_elems = (size_t) n_embd * n_kv;
         if (version == 1) {
             for (int32_t il = cut_layer; il < n_layers; ++il) {
                 const int32_t l = il - cut_layer;
-                ggml_backend_tensor_set(dc.wk[il], wk_host.data() + (size_t) l * mat_elems, 0, mat_elems * sizeof(float));
-                ggml_backend_tensor_set(dc.wv[il], wv_host.data() + (size_t) l * mat_elems, 0, mat_elems * sizeof(float));
+                set_f32_as_f16(dc.wk[il], wk_host.data() + (size_t) l * mat_elems, mat_elems);
+                set_f32_as_f16(dc.wv[il], wv_host.data() + (size_t) l * mat_elems, mat_elems);
             }
         } else {
             const size_t fc1_elems = (size_t) n_embd * hidden;
             const size_t fc2_elems = (size_t) hidden * n_kv;
-            ggml_backend_tensor_set(dc.fc1_w, fc1_w_host.data(), 0, fc1_elems * sizeof(float));
+            set_f32_as_f16(dc.fc1_w, fc1_w_host.data(), fc1_elems);
             ggml_backend_tensor_set(dc.fc1_b, fc1_b_host.data(), 0, (size_t) hidden * sizeof(float));
             for (size_t j = 0; j < full_layers.size(); ++j) {
                 const int32_t il = full_layers[j];
-                ggml_backend_tensor_set(dc.wk[il],     wk_host.data() + j * mat_elems,     0, mat_elems * sizeof(float));
-                ggml_backend_tensor_set(dc.wv[il],     wv_host.data() + j * mat_elems,     0, mat_elems * sizeof(float));
-                ggml_backend_tensor_set(dc.fc2_wk[il], fc2_wk_host.data() + j * fc2_elems, 0, fc2_elems * sizeof(float));
+                set_f32_as_f16(dc.wk[il],     wk_host.data() + j * mat_elems,     mat_elems);
+                set_f32_as_f16(dc.wv[il],     wv_host.data() + j * mat_elems,     mat_elems);
+                set_f32_as_f16(dc.fc2_wk[il], fc2_wk_host.data() + j * fc2_elems, fc2_elems);
                 ggml_backend_tensor_set(dc.fc2_bk[il], fc2_bk_host.data() + j * n_kv,      0, (size_t) n_kv * sizeof(float));
-                ggml_backend_tensor_set(dc.fc2_wv[il], fc2_wv_host.data() + j * fc2_elems, 0, fc2_elems * sizeof(float));
+                set_f32_as_f16(dc.fc2_wv[il], fc2_wv_host.data() + j * fc2_elems, fc2_elems);
                 ggml_backend_tensor_set(dc.fc2_bv[il], fc2_bv_host.data() + j * n_kv,      0, (size_t) n_kv * sizeof(float));
             }
         }
@@ -360,13 +365,13 @@ struct dfpf_adapter {
         for (size_t i = 0; i < n_ent; ++i) {
             const int32_t il = target_layers[i];
             if (il >= 0 && il < n_layers) {
-                dc.w[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_BF16, n_embd, n_embd);
+                dc.w[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F16, n_embd, n_embd);
             }
         }
         if (version == 2) {
-            dc.fc1_w = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_BF16, n_embd, hidden);
+            dc.fc1_w = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F16, n_embd, hidden);
             dc.fc1_b = ggml_new_tensor_1d(dc.ctx, GGML_TYPE_F32, hidden);
-            dc.fc2_w = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_BF16, hidden, n_embd);
+            dc.fc2_w = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F16, hidden, n_embd);
             dc.fc2_b = ggml_new_tensor_1d(dc.ctx, GGML_TYPE_F32, n_embd);
         }
         dc.buf = ggml_backend_alloc_ctx_tensors(dc.ctx, dc.backend);
@@ -376,18 +381,28 @@ struct dfpf_adapter {
             return nullptr;
         }
         ggml_backend_buffer_set_usage(dc.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        auto set_bf16_as_f16 = [](ggml_tensor * t, const uint16_t * src, size_t n) {
+            std::vector<ggml_fp16_t> tmp(n);
+            for (size_t k = 0; k < n; ++k) {
+                uint32_t bits = (uint32_t) src[k] << 16;
+                float fv = 0.0f;
+                std::memcpy(&fv, &bits, 4);
+                tmp[k] = ggml_fp32_to_fp16(fv);
+            }
+            ggml_backend_tensor_set(t, tmp.data(), 0, n * sizeof(ggml_fp16_t));
+        };
         const size_t mat_elems = (size_t) n_embd * n_embd;
         for (size_t i = 0; i < n_ent; ++i) {
             const int32_t il = target_layers[i];
             if (il >= 0 && il < n_layers && dc.w[il]) {
-                ggml_backend_tensor_set(dc.w[il], w_bf16_host[i].data(), 0, mat_elems * sizeof(uint16_t));
+                set_bf16_as_f16(dc.w[il], w_bf16_host[i].data(), mat_elems);
             }
         }
         if (version == 2) {
             const size_t fc_elems = (size_t) n_embd * hidden;
-            ggml_backend_tensor_set(dc.fc1_w, fc1_w_host.data(), 0, fc_elems * sizeof(uint16_t));
+            set_bf16_as_f16(dc.fc1_w, fc1_w_host.data(), fc_elems);
             ggml_backend_tensor_set(dc.fc1_b, fc1_b_host.data(), 0, (size_t) hidden * sizeof(float));
-            ggml_backend_tensor_set(dc.fc2_w, fc2_w_host.data(), 0, fc_elems * sizeof(uint16_t));
+            set_bf16_as_f16(dc.fc2_w, fc2_w_host.data(), fc_elems);
             ggml_backend_tensor_set(dc.fc2_b, fc2_b_host.data(), 0, (size_t) n_embd * sizeof(float));
         }
         devs.push_back(dc);
