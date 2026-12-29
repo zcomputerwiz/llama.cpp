@@ -224,6 +224,179 @@ struct mkvs_adapter {
 
 static mkvs_adapter g_mkvs;
 
+struct dfpf_adapter {
+    bool    attempted = false;
+    bool    loaded    = false;
+    int32_t version   = 0;
+    int32_t cut_layer = 0;
+    int32_t n_embd    = 0;
+    int32_t hidden    = 0;
+    std::vector<int32_t>  target_layers;
+    std::vector<std::vector<uint16_t>> w_bf16_host;
+    std::vector<uint16_t> fc1_w_host;
+    std::vector<float>    fc1_b_host;
+    std::vector<uint16_t> fc2_w_host;
+    std::vector<float>    fc2_b_host;
+
+    struct dev_cache {
+        ggml_backend_t        backend = nullptr;
+        ggml_context *        ctx     = nullptr;
+        ggml_backend_buffer_t buf     = nullptr;
+        std::vector<ggml_tensor *> w; // indexed by layer id
+        ggml_tensor * fc1_w = nullptr;
+        ggml_tensor * fc1_b = nullptr;
+        ggml_tensor * fc2_w = nullptr;
+        ggml_tensor * fc2_b = nullptr;
+    };
+    std::vector<dev_cache> devs;
+    std::mutex mtx;
+
+    void load_host_once() {
+        if (attempted) {
+            return;
+        }
+        attempted = true;
+        const char * path = std::getenv("LLAMA_MUSE_DFLASH_PRED");
+        if (!path || !path[0]) {
+            return;
+        }
+        FILE * f = std::fopen(path, "rb");
+        if (!f) {
+            LLAMA_LOG_WARN("%s: failed to open DFPF %s\n", __func__, path);
+            return;
+        }
+        char magic[4] = {};
+        int32_t hdr[4] = {};
+        if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "DFPF", 4) != 0 ||
+            std::fread(hdr, sizeof(int32_t), 4, f) != 4 || (hdr[0] != 1 && hdr[0] != 2)) {
+            std::fclose(f);
+            LLAMA_LOG_WARN("%s: invalid DFPF header %s\n", __func__, path);
+            return;
+        }
+        version   = hdr[0];
+        cut_layer = hdr[1];
+        n_embd    = hdr[2];
+        const size_t mat_elems = (size_t) n_embd * n_embd;
+        if (version == 1) {
+            const int32_t n_ent = hdr[3];
+            if (cut_layer <= 0 || n_embd <= 0 || n_ent <= 0) {
+                std::fclose(f);
+                return;
+            }
+            target_layers.resize(n_ent);
+            w_bf16_host.resize(n_ent);
+            for (int32_t i = 0; i < n_ent; ++i) {
+                if (std::fread(&target_layers[i], sizeof(int32_t), 1, f) != 1) {
+                    std::fclose(f);
+                    return;
+                }
+                w_bf16_host[i].resize(mat_elems);
+                if (std::fread(w_bf16_host[i].data(), sizeof(uint16_t), mat_elems, f) != mat_elems) {
+                    std::fclose(f);
+                    w_bf16_host.clear();
+                    return;
+                }
+            }
+        } else {
+            hidden = hdr[3];
+            int32_t ext[2] = {};
+            if (std::fread(ext, sizeof(int32_t), 2, f) != 2 || hidden <= 0 || ext[0] != 1) {
+                std::fclose(f);
+                LLAMA_LOG_WARN("%s: invalid DFPF v2 header %s\n", __func__, path);
+                return;
+            }
+            target_layers = { ext[1] };
+            w_bf16_host.resize(1);
+            w_bf16_host[0].resize(mat_elems);
+            const size_t fc_elems = (size_t) n_embd * hidden;
+            fc1_w_host.resize(fc_elems);
+            fc1_b_host.resize(hidden);
+            fc2_w_host.resize(fc_elems);
+            fc2_b_host.resize(n_embd);
+            bool ok = std::fread(w_bf16_host[0].data(), sizeof(uint16_t), mat_elems, f) == mat_elems &&
+                      std::fread(fc1_w_host.data(), sizeof(uint16_t), fc_elems, f) == fc_elems &&
+                      std::fread(fc1_b_host.data(), sizeof(float), hidden, f) == (size_t) hidden &&
+                      std::fread(fc2_w_host.data(), sizeof(uint16_t), fc_elems, f) == fc_elems &&
+                      std::fread(fc2_b_host.data(), sizeof(float), n_embd, f) == (size_t) n_embd;
+            if (!ok) {
+                std::fclose(f);
+                LLAMA_LOG_WARN("%s: truncated DFPF v2 %s\n", __func__, path);
+                return;
+            }
+        }
+        std::fclose(f);
+        loaded = true;
+        LLAMA_LOG_INFO("%s: loaded DFPF v%d %s (cut=%d, n_embd=%d, hidden=%d, n_targets=%zu)\n",
+                __func__, version, path, cut_layer, n_embd, hidden, target_layers.size());
+    }
+
+    dev_cache * get_for_device(ggml_backend_dev_t dev, int32_t n_layers) {
+        if (!dev) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        load_host_once();
+        if (!loaded) {
+            return nullptr;
+        }
+        for (auto & d : devs) {
+            if (ggml_backend_get_device(d.backend) == dev) {
+                return &d;
+            }
+        }
+        dev_cache dc;
+        dc.backend = ggml_backend_dev_init(dev, nullptr);
+        if (!dc.backend) {
+            return nullptr;
+        }
+        const size_t n_ent = target_layers.size();
+        struct ggml_init_params p = {
+            /*.mem_size   =*/ (n_ent + (version == 2 ? 8 : 4)) * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        dc.ctx = ggml_init(p);
+        dc.w.resize(n_layers, nullptr);
+        for (size_t i = 0; i < n_ent; ++i) {
+            const int32_t il = target_layers[i];
+            if (il >= 0 && il < n_layers) {
+                dc.w[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_BF16, n_embd, n_embd);
+            }
+        }
+        if (version == 2) {
+            dc.fc1_w = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_BF16, n_embd, hidden);
+            dc.fc1_b = ggml_new_tensor_1d(dc.ctx, GGML_TYPE_F32, hidden);
+            dc.fc2_w = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_BF16, hidden, n_embd);
+            dc.fc2_b = ggml_new_tensor_1d(dc.ctx, GGML_TYPE_F32, n_embd);
+        }
+        dc.buf = ggml_backend_alloc_ctx_tensors(dc.ctx, dc.backend);
+        if (!dc.buf) {
+            ggml_free(dc.ctx);
+            ggml_backend_free(dc.backend);
+            return nullptr;
+        }
+        ggml_backend_buffer_set_usage(dc.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        const size_t mat_elems = (size_t) n_embd * n_embd;
+        for (size_t i = 0; i < n_ent; ++i) {
+            const int32_t il = target_layers[i];
+            if (il >= 0 && il < n_layers && dc.w[il]) {
+                ggml_backend_tensor_set(dc.w[il], w_bf16_host[i].data(), 0, mat_elems * sizeof(uint16_t));
+            }
+        }
+        if (version == 2) {
+            const size_t fc_elems = (size_t) n_embd * hidden;
+            ggml_backend_tensor_set(dc.fc1_w, fc1_w_host.data(), 0, fc_elems * sizeof(uint16_t));
+            ggml_backend_tensor_set(dc.fc1_b, fc1_b_host.data(), 0, (size_t) hidden * sizeof(float));
+            ggml_backend_tensor_set(dc.fc2_w, fc2_w_host.data(), 0, fc_elems * sizeof(uint16_t));
+            ggml_backend_tensor_set(dc.fc2_b, fc2_b_host.data(), 0, (size_t) n_embd * sizeof(float));
+        }
+        devs.push_back(dc);
+        return &devs.back();
+    }
+};
+
+static dfpf_adapter g_dfpf;
+
 static bool mkvs_full_only() {
     static const bool val = [] {
         const char * s = std::getenv("LLAMA_MUSE_KV_SKIP_FULL_ONLY");
@@ -373,6 +546,22 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                 ggml_tensor * v_idxs = is_swa ? inp_attn->get_v_idxs_swa() : inp_attn->get_v_idxs();
                 ggml_build_forward_expand(gf, kv->cpy_k(ctx0, Kcur, k_idxs, jl));
                 ggml_build_forward_expand(gf, kv->cpy_v(ctx0, Vcur, v_idxs, jl));
+            }
+            // predict missing DFlash2 target layer inputs from inpL if DFPF adapter is loaded
+            g_dfpf.load_host_once();
+            if (g_dfpf.loaded && g_dfpf.cut_layer == skip_cut && g_dfpf.n_embd == n_embd) {
+                if (auto * dfpf_dev = g_dfpf.get_for_device(model.devices[0].dev, n_layer)) {
+                    for (int32_t tl : g_dfpf.target_layers) {
+                        if (tl >= 0 && tl < n_layer && dfpf_dev->w[tl]) {
+                            ggml_tensor * pred = ggml_mul_mat(ctx0, dfpf_dev->w[tl], inpL);
+                            if (dfpf_dev->fc1_w) {
+                                ggml_tensor * h = ggml_silu(ctx0, ggml_add(ctx0, ggml_mul_mat(ctx0, dfpf_dev->fc1_w, inpL), dfpf_dev->fc1_b));
+                                pred = ggml_add(ctx0, pred, ggml_add(ctx0, ggml_mul_mat(ctx0, dfpf_dev->fc2_w, h), dfpf_dev->fc2_b));
+                            }
+                            res->t_layer_inp[tl] = pred;
+                        }
+                    }
+                }
             }
             res->t_embd = nullptr;
             res->t_logits = nullptr;
