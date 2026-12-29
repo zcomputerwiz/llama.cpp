@@ -161,6 +161,49 @@ static __global__ void scatter_verify(const int32_t * tree, int32_t anchor, int3
     causal[16 + node] = causal_swa[16 + node] = (int32_t) mask;
 }
 
+struct verify_pack {
+    ggml_backend_cuda_context * ctx = nullptr;
+    const int32_t * tree = nullptr;
+    int32_t * outputs[4] = {};
+};
+
+static thread_local verify_pack pending[2];
+
+static __global__ void scatter_verify_packet(const int32_t * tree,
+        int32_t * tokens, int32_t * positions, int32_t * causal, int32_t * causal_swa) {
+    const int node = threadIdx.x;
+    const int32_t pos = tree[49] + tree[16 + node];
+    uint32_t mask = 0;
+    for (int parent = node; parent >= 0; parent = tree[parent]) {
+        mask |= 1u << parent;
+    }
+    tokens[node] = node ? tree[32 + node] : tree[48];
+    positions[node] = pos;
+    causal[node] = causal_swa[node] = pos;
+    causal[16 + node] = causal_swa[16 + node] = (int32_t) mask;
+}
+
+static void enqueue_pack(const verify_pack & p) {
+    ggml_cuda_set_device(p.ctx->device);
+    scatter_verify_packet<<<1, 16, 0, p.ctx->stream()>>>(p.tree, p.outputs[0], p.outputs[1], p.outputs[2], p.outputs[3]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+static void flush_pack(ggml_backend_cuda_context * ctx) {
+    for (auto & p : pending) {
+        if (p.ctx == ctx) {
+            enqueue_pack(p);
+            p = {};
+        }
+    }
+}
+
+static void clear_pack() {
+    for (auto & p : pending) {
+        p = {};
+    }
+}
+
 } // namespace dflash_tree_cuda
 
 static bool ggml_backend_cuda_dflash_tree(ggml_backend_t backend, const ggml_tensor * lattice, ggml_backend_buffer_t & result, int32_t * output) {
@@ -188,11 +231,11 @@ static bool ggml_backend_cuda_dflash_tree(ggml_backend_t backend, const ggml_ten
 }
 
 static bool ggml_backend_cuda_dflash_patch_verify(
-        ggml_backend_t draft, ggml_backend_buffer_t tree, ggml_backend_t target, ggml_backend_buffer_t & peer_tree,
+        ggml_backend_t draft, ggml_backend_buffer_t tree, ggml_backend_t target, ggml_backend_buffer_t & peer_tree, ggml_backend_buffer_t & same_device_tree,
         const ggml_tensor * const * inputs, ggml_tensor * const * copies, int32_t anchor, int32_t pos0) {
 #ifdef GGML_CUDA_NO_PEER_COPY
     GGML_UNUSED(draft); GGML_UNUSED(tree); GGML_UNUSED(target); GGML_UNUSED(inputs);
-    GGML_UNUSED(copies); GGML_UNUSED(anchor); GGML_UNUSED(pos0); GGML_UNUSED(peer_tree);
+    GGML_UNUSED(copies); GGML_UNUSED(anchor); GGML_UNUSED(pos0); GGML_UNUSED(peer_tree); GGML_UNUSED(same_device_tree);
     return false;
 #else
     if (!ggml_backend_is_meta(target) || ggml_backend_meta_n_backends(target) != 2) {
@@ -228,15 +271,27 @@ static bool ggml_backend_cuda_dflash_patch_verify(
     static const bool scatter = ggml_cuda_env_int("GGML_CUDA_DFLASH_TREE_SCATTER", 1) != 0;
     const int src_device = ggml_cuda_get_physical_device(src->device);
     constexpr size_t tree_bytes = 48*sizeof(int32_t);
+#if defined(USE_CUDA_GRAPH) && defined(_WIN32)
+    static const bool graph_pack_enabled = ggml_cuda_env_flag("GGML_CUDA_DFLASH_TREE_GRAPH_PACK");
+    const auto device0 = ggml_cuda_get_physical_device(static_cast<ggml_backend_cuda_context *>(destinations[0]->context)->device);
+    const auto device1 = ggml_cuda_get_physical_device(static_cast<ggml_backend_cuda_context *>(destinations[1]->context)->device);
+    const bool graph_pack = scatter && graph_pack_enabled && device0 != device1 &&
+            (src_device == device0 || src_device == device1);
+#else
+    const bool graph_pack = false;
+#endif
+    constexpr size_t packet_bytes = 50*sizeof(int32_t);
     if (scatter) {
         for (auto backend : destinations) {
             auto * dst = static_cast<ggml_backend_cuda_context *>(backend->context);
-            if (ggml_cuda_get_physical_device(dst->device) != src_device) {
+            const bool remote = ggml_cuda_get_physical_device(dst->device) != src_device;
+            if (remote || graph_pack) {
                 auto * buft = ggml_backend_cuda_buffer_type(dst->device);
-                if (!peer_tree) {
-                    peer_tree = ggml_backend_buft_alloc_buffer(buft, tree_bytes);
+                auto & buffer = remote ? peer_tree : same_device_tree;
+                if (!buffer) {
+                    buffer = ggml_backend_buft_alloc_buffer(buft, graph_pack ? packet_bytes : tree_bytes);
                 }
-                if (!peer_tree || peer_tree->buft != buft) {
+                if (!buffer || buffer->buft != buft) {
                     return false;
                 }
             }
@@ -260,11 +315,36 @@ static bool ggml_backend_cuda_dflash_patch_verify(
         for (int i = 2; i < 4; ++i) {
             ggml_backend_tensor_set_async(destinations[g], mirrors[g][i], inputs[i]->data, 0, offsets[i]);
         }
+        const int dst_device = ggml_cuda_get_physical_device(dst->device);
+        if (graph_pack) {
+            const int32_t header[] = {anchor, pos0};
+            auto * buffer = src_device == dst_device ? same_device_tree : peer_tree;
+            auto * packet = static_cast<int32_t *>(ggml_backend_buffer_get_base(buffer));
+            if (!dst->h2d_batch_add(packet + 48, header, sizeof(header))) {
+                auto * stream = dst->stream();
+                auto * staged = dst->stage_h2d(header, sizeof(header), stream);
+                CUDA_CHECK(cudaMemcpyAsync(packet + 48, staged, sizeof(header), cudaMemcpyHostToDevice, stream));
+            }
+        }
         if (dst != src) {
             CUDA_CHECK(cudaStreamWaitEvent(dst->stream(), src->copy_event, 0));
         }
-        const int dst_device = ggml_cuda_get_physical_device(dst->device);
-        if (scatter) {
+        if (graph_pack) {
+            const bool remote = src_device != dst_device;
+            auto * buffer = remote ? peer_tree : same_device_tree;
+            auto * packet = static_cast<int32_t *>(ggml_backend_buffer_get_base(buffer));
+            if (remote) {
+                CUDA_CHECK(cudaMemcpyPeerAsync(packet, dst_device, data, src_device, tree_bytes, dst->stream()));
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(packet, data, tree_bytes, cudaMemcpyDeviceToDevice, dst->stream()));
+            }
+            auto & pack = dflash_tree_cuda::pending[g];
+            pack.ctx = dst;
+            pack.tree = packet;
+            for (int i = 0; i < 4; ++i) {
+                pack.outputs[i] = reinterpret_cast<int32_t *>(static_cast<char *>(mirrors[g][i]->data) + offsets[i]);
+            }
+        } else if (scatter) {
             auto * local_tree = data;
             if (src_device != dst_device) {
                 local_tree = static_cast<int32_t *>(ggml_backend_buffer_get_base(peer_tree));

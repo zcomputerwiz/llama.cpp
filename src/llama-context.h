@@ -606,6 +606,7 @@ private:
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_dflash_tree;
     ggml_backend_buffer_ptr buf_dflash_peer_tree;
+    ggml_backend_buffer_ptr buf_dflash_local_tree;
     ggml_backend_t          dflash_tree_backend = nullptr;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;

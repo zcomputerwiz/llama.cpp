@@ -6681,7 +6681,7 @@ bool llama_context::decode_submit_device_tree(llama_context & draft) {
 
     auto * source = draft.dflash_tree_backend;
     auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(source));
-    using patch_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, ggml_backend_t, ggml_backend_buffer_t &,
+    using patch_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, ggml_backend_t, ggml_backend_buffer_t &, ggml_backend_buffer_t &,
             const ggml_tensor * const *, ggml_tensor * const *, int32_t, int32_t);
     auto patch = reg ? reinterpret_cast<patch_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_patch_verify")) : nullptr;
     static const bool stage_inputs = [] {
@@ -6695,8 +6695,12 @@ bool llama_context::decode_submit_device_tree(llama_context & draft) {
         LLAMA_LOG_INFO("%s: staged %zu verifier inputs before tree handoff\n", __func__, n_preloaded - 4);
     }
     auto peer_tree = buf_dflash_peer_tree.get();
-    const bool patched = patch && patch(source, draft.buf_dflash_tree.get(), target_backend, peer_tree,
+    auto local_tree = buf_dflash_local_tree.get();
+    const bool patched = patch && patch(source, draft.buf_dflash_tree.get(), target_backend, peer_tree, local_tree,
             inputs, copies, prep.ubatch.token[0], prep.ubatch.pos[0]);
+    if (local_tree != buf_dflash_local_tree.get()) {
+        buf_dflash_local_tree.reset(local_tree);
+    }
     if (peer_tree != buf_dflash_peer_tree.get()) {
         buf_dflash_peer_tree.reset(peer_tree);
     }
@@ -6708,10 +6712,19 @@ bool llama_context::decode_submit_device_tree(llama_context & draft) {
         return false;
     }
 
+    using clear_pack_fn = void (*)();
+    auto clear_pack = local_tree ? reinterpret_cast<clear_pack_fn>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_clear_pack")) : nullptr;
     struct clear_preloaded_inputs {
         ggml_backend_sched_t sched;
-        ~clear_preloaded_inputs() { ggml_backend_sched_set_preloaded_inputs(sched, nullptr, 0); }
-    } clear{sched};
+        clear_pack_fn clear_pack;
+        ~clear_preloaded_inputs() {
+            ggml_backend_sched_set_preloaded_inputs(sched, nullptr, 0);
+            if (clear_pack) {
+                clear_pack();
+            }
+        }
+    } clear{sched, clear_pack};
     ggml_backend_sched_set_preloaded_inputs(sched, inputs, n_preloaded);
     prep.status = decode_submit_verify(prep);
     prep.submitted = true;

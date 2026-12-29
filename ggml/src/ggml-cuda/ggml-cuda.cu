@@ -3337,7 +3337,14 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "dflash-tree.cuh"
+#endif
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    dflash_tree_cuda::flush_pack(static_cast<ggml_backend_cuda_context *>(backend->context));
+#endif
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
@@ -3926,6 +3933,29 @@ static bool ggml_backend_cuda_comm_graph_compute(
     static const int early_ready_env = ggml_cuda_env_int("GGML_CUDA_META_GRAPH_EARLY_READY", -1);
     const bool early_ready = event_graph && (early_ready_env < 0 ? warmup_enabled : early_ready_env != 0);
 
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const auto & tree_packs = dflash_tree_cuda::pending;
+    const bool graph_pack = (tree_packs[0].ctx == cuda_ctxs[0] && tree_packs[1].ctx == cuda_ctxs[1]) ||
+                            (tree_packs[0].ctx == cuda_ctxs[1] && tree_packs[1].ctx == cuda_ctxs[0]);
+    if (!graph_pack && (tree_packs[0].ctx || tree_packs[1].ctx)) {
+        return false;
+    }
+    // Separate graphs with packet packing and bind them to the packet and input addresses.
+    uint64_t tree_key = 0;
+    if (graph_pack) {
+        tree_key = 0xa1d6f55672ab4229ULL;
+        for (const auto & pack : tree_packs) {
+            tree_key = (tree_key ^ reinterpret_cast<uintptr_t>(pack.tree))*1099511628211ULL;
+            for (const auto * out : pack.outputs) {
+                tree_key = (tree_key ^ reinterpret_cast<uintptr_t>(out))*1099511628211ULL;
+            }
+        }
+        if (graph_uid) {
+            graph_uid ^= tree_key;
+        }
+    }
+#endif
+
     auto launch_unified = [&](ggml_backend_cuda_comm_context::ggml_cuda_unified_graph * ug) {
         if (event_graph) {
             const cudaStream_t streams[2] = {cuda_ctxs[0]->stream(), cuda_ctxs[1]->stream()};
@@ -4009,7 +4039,10 @@ static bool ggml_backend_cuda_comm_graph_compute(
     }
 
     const int64_t time_now  = ggml_time_us();
-    const uint64_t shape_key = ggml_cuda_unified_graph_shape_key(subgraphs, 2, n_subgraphs);
+    uint64_t shape_key = ggml_cuda_unified_graph_shape_key(subgraphs, 2, n_subgraphs);
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    shape_key ^= tree_key;
+#endif
     const bool prep_stats = ggml_cuda_meta_prep_stats_enabled();
 
     if (!comm_ctx->unified_graphs.empty() && time_now - comm_ctx->last_unified_use_time >= 10'000'000) {
@@ -4217,6 +4250,18 @@ static bool ggml_backend_cuda_comm_graph_compute(
                 ggml_cuda_lock_counter.fetch_add(1, std::memory_order_relaxed);
             }
             ggml_cuda_ar_graph_begin(pipeline, streams);
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+            if (graph_pack) {
+                for (const auto & pack : tree_packs) {
+                    dflash_tree_cuda::enqueue_pack(pack);
+                }
+                static const bool log_paths = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
+                static std::atomic<bool> logged{false};
+                if (log_paths && !logged.exchange(true)) {
+                    GGML_LOG_WARN("optimization path: CUDA unified graph captures Muse verifier packing on both ranks\n");
+                }
+            }
+#endif
             size_t reduce_index = 0;
             size_t gather_index = 0;
             bool consumed_mm = false;
@@ -4537,6 +4582,13 @@ static bool ggml_backend_cuda_comm_graph_compute(
     }
 
     // Eager warmup execution preserves normal lockstep AllReduce behavior.
+#if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (graph_pack) {
+        for (const auto & pack : tree_packs) {
+            dflash_tree_cuda::enqueue_pack(pack);
+        }
+    }
+#endif
     for (size_t i = 0; i < n_subgraphs; ++i) {
         for (int j = 0; j < 2; ++j) {
             ggml_cuda_set_device(cuda_ctxs[j]->device);
@@ -5945,12 +5997,14 @@ static bool ggml_backend_cuda_dflash_greedy(ggml_backend_t backend, const ggml_t
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "dflash-shadow.cuh"
-#include "dflash-tree.cuh"
 #endif
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_backend_cuda_dflash_clear_pack") == 0) {
+        return (void *) dflash_tree_cuda::clear_pack;
+    }
     if (strcmp(name, "ggml_backend_cuda_dflash_patch_verify") == 0) {
         return (void *) ggml_backend_cuda_dflash_patch_verify;
     }
