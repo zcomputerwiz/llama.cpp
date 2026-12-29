@@ -1,5 +1,151 @@
 #include "models.h"
 
+#include "llama-impl.h"
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
+#include "ggml-backend.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+namespace {
+
+struct mkvs_adapter {
+    bool    attempted = false;
+    bool    loaded    = false;
+    int32_t cut_layer = 0;
+    int32_t n_layers  = 0;
+    int32_t n_embd    = 0;
+    int32_t n_kv      = 0;
+
+    std::vector<float> wk_host;
+    std::vector<float> wv_host;
+
+    struct dev_cache {
+        ggml_backend_t        backend = nullptr;
+        ggml_context *        ctx     = nullptr;
+        ggml_backend_buffer_t buf     = nullptr;
+        std::vector<ggml_tensor *> wk;
+        std::vector<ggml_tensor *> wv;
+    };
+    std::vector<dev_cache> devs;
+    std::mutex mtx;
+
+    void load_host_once() {
+        if (attempted) {
+            return;
+        }
+        attempted = true;
+        const char * path = std::getenv("LLAMA_MUSE_KV_SKIP_ADAPTER");
+        if (!path || !path[0]) {
+            return;
+        }
+        FILE * f = std::fopen(path, "rb");
+        if (!f) {
+            LLAMA_LOG_WARN("%s: failed to open adapter %s\n", __func__, path);
+            return;
+        }
+        char magic[4] = {};
+        int32_t hdr[5] = {};
+        if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "MKVS", 4) != 0 ||
+            std::fread(hdr, sizeof(int32_t), 5, f) != 5 || hdr[0] != 1) {
+            std::fclose(f);
+            LLAMA_LOG_WARN("%s: invalid adapter header %s\n", __func__, path);
+            return;
+        }
+        cut_layer = hdr[1];
+        n_layers  = hdr[2];
+        n_embd    = hdr[3];
+        n_kv      = hdr[4];
+        const int32_t n_upper = n_layers - cut_layer;
+        if (cut_layer <= 0 || n_upper <= 0 || n_embd <= 0 || n_kv <= 0) {
+            std::fclose(f);
+            return;
+        }
+        const size_t mat_elems = (size_t) n_embd * n_kv;
+        wk_host.resize((size_t) n_upper * mat_elems);
+        wv_host.resize((size_t) n_upper * mat_elems);
+        for (int32_t l = 0; l < n_upper; ++l) {
+            if (std::fread(wk_host.data() + (size_t) l * mat_elems, sizeof(float), mat_elems, f) != mat_elems ||
+                std::fread(wv_host.data() + (size_t) l * mat_elems, sizeof(float), mat_elems, f) != mat_elems) {
+                std::fclose(f);
+                wk_host.clear();
+                wv_host.clear();
+                LLAMA_LOG_WARN("%s: truncated adapter %s\n", __func__, path);
+                return;
+            }
+        }
+        std::fclose(f);
+        loaded = true;
+        LLAMA_LOG_INFO("%s: loaded MKVS adapter %s (cut=%d, n_layers=%d, n_embd=%d, n_kv=%d)\n",
+                __func__, path, cut_layer, n_layers, n_embd, n_kv);
+    }
+
+    dev_cache * get_for_device(ggml_backend_dev_t dev) {
+        if (!dev) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        load_host_once();
+        if (!loaded) {
+            return nullptr;
+        }
+        for (auto & d : devs) {
+            if (ggml_backend_get_device(d.backend) == dev) {
+                return &d;
+            }
+        }
+        dev_cache dc;
+        dc.backend = ggml_backend_dev_init(dev, nullptr);
+        if (!dc.backend) {
+            return nullptr;
+        }
+        const int32_t n_upper = n_layers - cut_layer;
+        struct ggml_init_params p = {
+            /*.mem_size   =*/ (size_t) (2 * n_upper + 4) * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        dc.ctx = ggml_init(p);
+        dc.wk.resize(n_layers, nullptr);
+        dc.wv.resize(n_layers, nullptr);
+        for (int32_t il = cut_layer; il < n_layers; ++il) {
+            dc.wk[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
+            dc.wv[il] = ggml_new_tensor_2d(dc.ctx, GGML_TYPE_F32, n_embd, n_kv);
+        }
+        dc.buf = ggml_backend_alloc_ctx_tensors(dc.ctx, dc.backend);
+        if (!dc.buf) {
+            ggml_free(dc.ctx);
+            ggml_backend_free(dc.backend);
+            return nullptr;
+        }
+        ggml_backend_buffer_set_usage(dc.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        const size_t mat_elems = (size_t) n_embd * n_kv;
+        for (int32_t il = cut_layer; il < n_layers; ++il) {
+            const int32_t l = il - cut_layer;
+            ggml_backend_tensor_set(dc.wk[il], wk_host.data() + (size_t) l * mat_elems, 0, mat_elems * sizeof(float));
+            ggml_backend_tensor_set(dc.wv[il], wv_host.data() + (size_t) l * mat_elems, 0, mat_elems * sizeof(float));
+        }
+        devs.push_back(dc);
+        return &devs.back();
+    }
+};
+
+static mkvs_adapter g_mkvs;
+
+static bool mkvs_full_only() {
+    static const bool val = [] {
+        const char * s = std::getenv("LLAMA_MUSE_KV_SKIP_FULL_ONLY");
+        return !s || std::atoi(s) != 0;
+    }();
+    return val;
+}
+
+} // namespace
+
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
@@ -72,11 +218,64 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
     ggml_tensor * inp_pos = build_inp_pos();
     auto * inp_attn = build_attn_inp_kv_iswa();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
+    bool has_outputs = false;
+    if (ubatch.output) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            if (ubatch.output[i]) {
+                has_outputs = true;
+                break;
+            }
+        }
+    }
+    mkvs_adapter::dev_cache * mkvs_dev = nullptr;
+    if (n_tokens >= 64 && !has_outputs && model.devices.size() == 1) {
+        g_mkvs.load_host_once();
+        if (g_mkvs.loaded && g_mkvs.cut_layer < n_layer && g_mkvs.n_embd == n_embd && g_mkvs.n_kv == n_embd_head * n_head_kv) {
+            mkvs_dev = g_mkvs.get_for_device(model.devices[0].dev);
+        }
+    }
+    const int skip_cut = mkvs_dev ? g_mkvs.cut_layer : n_layer;
+
+    ggml_tensor * inp_out_ids = mkvs_dev ? nullptr : build_inp_out_ids();
+
     for (int il = 0; il < n_layer; ++il) {
+        if (il == skip_cut && mkvs_dev) {
+            // project h_cut into upper-layer KV caches and skip remaining blocks
+            ggml_tensor * h_cut = ggml_rms_norm(ctx0, inpL, 1e-6f);
+            const bool full_only = mkvs_full_only();
+            for (int jl = skip_cut; jl < n_layer; ++jl) {
+                const bool is_swa = hparams.is_swa(jl);
+                if (full_only && is_swa) {
+                    continue;
+                }
+                ggml_tensor * Kcur = ggml_mul_mat(ctx0, mkvs_dev->wk[jl], h_cut);
+                ggml_tensor * Vcur = ggml_mul_mat(ctx0, mkvs_dev->wv[jl], h_cut);
+                Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+                Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+                Kcur = build_norm(Kcur, model.layers[jl].attn_k_norm, NULL, LLM_NORM_RMS, jl);
+                Kcur = build_rope(Kcur, inp_pos, jl);
+                auto * k_rot = is_swa ? inp_attn->self_k_rot_swa[jl] : inp_attn->self_k_rot[jl];
+                auto * v_rot = is_swa ? inp_attn->self_v_rot_swa[jl] : inp_attn->self_v_rot[jl];
+                if (k_rot) {
+                    Kcur = llama_mul_mat_hadamard(ctx0, Kcur, k_rot);
+                }
+                if (v_rot) {
+                    Vcur = llama_mul_mat_hadamard(ctx0, Vcur, v_rot);
+                }
+                const auto * kv = is_swa ? inp_attn->mctx->get_swa() : inp_attn->mctx->get_base();
+                ggml_tensor * k_idxs = is_swa ? inp_attn->get_k_idxs_swa() : inp_attn->get_k_idxs();
+                ggml_tensor * v_idxs = is_swa ? inp_attn->get_v_idxs_swa() : inp_attn->get_v_idxs();
+                ggml_build_forward_expand(gf, kv->cpy_k(ctx0, Kcur, k_idxs, jl));
+                ggml_build_forward_expand(gf, kv->cpy_v(ctx0, Vcur, v_idxs, jl));
+            }
+            res->t_embd = nullptr;
+            res->t_logits = nullptr;
+            return;
+        }
+
         // expose per-layer residual for speculative drafts (see LLM_KV_TARGET_LAYERS).
         res->t_layer_inp[il] = inpL;
 
