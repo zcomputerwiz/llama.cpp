@@ -6680,10 +6680,16 @@ bool llama_context::decode_submit_device_tree(llama_context & draft) {
 
     auto * source = draft.dflash_tree_backend;
     auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(source));
-    using patch_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, ggml_backend_t,
+    using patch_fn = bool (*)(ggml_backend_t, ggml_backend_buffer_t, ggml_backend_t, ggml_backend_buffer_t &,
             const ggml_tensor * const *, ggml_tensor * const *, int32_t, int32_t);
     auto patch = reg ? reinterpret_cast<patch_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_dflash_patch_verify")) : nullptr;
-    if (!patch || !patch(source, draft.buf_dflash_tree.get(), target_backend, inputs, copies, prep.ubatch.token[0], prep.ubatch.pos[0])) {
+    auto peer_tree = buf_dflash_peer_tree.get();
+    const bool patched = patch && patch(source, draft.buf_dflash_tree.get(), target_backend, peer_tree,
+            inputs, copies, prep.ubatch.token[0], prep.ubatch.pos[0]);
+    if (peer_tree != buf_dflash_peer_tree.get()) {
+        buf_dflash_peer_tree.reset(peer_tree);
+    }
+    if (!patched) {
         static std::atomic<bool> logged{false};
         if (log_paths && !logged.exchange(true)) {
             LLAMA_LOG_INFO("%s: target input copies do not support the CUDA tree handoff\n", __func__);

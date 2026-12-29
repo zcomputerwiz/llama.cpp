@@ -3360,6 +3360,11 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_DEVICE_TREE_VERIFY"] = value ? "1" : "0"; }
     ).set_startup());
     add_opt(common_arg(
+        {"--muse-device-tree-scatter"}, {"--no-muse-device-tree-scatter"},
+        "use one peer copy and pack Muse verifier inputs on each GPU (experimental, default: off)",
+        [](common_params & params, bool value) { params.startup_env["GGML_CUDA_DFLASH_TREE_SCATTER"] = value ? "1" : "0"; }
+    ).set_startup());
+    add_opt(common_arg(
         {"--muse-tree-early"}, {"--no-muse-tree-early"},
         "queue all 16 Muse tree KV projections before target synchronization (experimental, default: disabled)",
         [](common_params & params, bool value) { params.startup_env["LLAMA_MUSE_TREE_EARLY"] = value ? "1" : "0"; }
