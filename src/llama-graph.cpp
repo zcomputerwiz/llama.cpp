@@ -4822,6 +4822,9 @@ void llm_graph_context::build_layer_inp_dev() const {
     if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
         return;
     }
+    if (res->t_embd == nullptr && res->t_logits == nullptr) {
+        return;
+    }
 
     auto inp = std::make_unique<llm_graph_input_batch_idxs>();
 
