@@ -1000,8 +1000,8 @@ struct vk_device_struct {
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
-    // [type][reordered weights][1, 2, 4, 6 or 8 columns], null if the device does not use them
-    vk_pipeline pipeline_mul_mat_vec_row[GGML_TYPE_COUNT][2][5];
+    // [type][reordered weights][columns - 1], null if the device does not use them
+    vk_pipeline pipeline_mul_mat_vec_row[GGML_TYPE_COUNT][2][mul_mat_vec_max_cols];
     // for more columns, null if the device does not use it
     vk_pipeline pipeline_mul_mat_vec_cols[GGML_TYPE_COUNT][2];
     vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -1590,8 +1590,8 @@ struct ggml_backend_vk_context {
     bool prealloc_y_last_k_padded {};
     // The row shaders in the order in which the graphs use them, for each number of columns (see ggml_vk_preload_row_pipeline).
     // row_pos is the next position in the current graph.
-    std::vector<vk_pipeline> row_pipelines[5];
-    std::array<size_t, 5>    row_pos {};
+    std::vector<vk_pipeline> row_pipelines[mul_mat_vec_max_cols];
+    std::array<size_t, mul_mat_vec_max_cols> row_pos {};
 
     // Track which nodes have been used since the last sync, and whether they were written to
     std::vector<const ggml_tensor *> unsynced_nodes_written;

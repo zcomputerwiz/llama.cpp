@@ -4509,7 +4509,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         device->subgroup_min_size <= 32 && device->subgroup_max_size >= 64 && device->subgroup_arithmetic && device->subgroup_ballot && device->subgroup_clustered) {
         const struct {
             ggml_type type;
-            const vk_mat_vec_shader (&variants)[5];
+            const vk_mat_vec_shader (&variants)[mul_mat_vec_max_cols];
         } shaders[] = {
             {GGML_TYPE_Q2_K,    arr_dmmv_q2_k_q8_x8},
             {GGML_TYPE_Q3_K,    arr_dmmv_q3_k_q8_x8},
@@ -4526,10 +4526,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             {GGML_TYPE_IQ3_S,   arr_dmmv_iq3_s_q8_x8},
         };
         for (const auto & shader : shaders) {
-            for (uint32_t i = 0; i < 10; ++i) {
-                const vk_mat_vec_shader & v = shader.variants[i % 5];
-                const uint32_t reordered = i / 5, cols = std::max(1u, 2 * (i % 5));
-                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_row[shader.type][reordered][i % 5], v.name, v.len, v.data, "main", mul_mat_vec_num_bindings,
+            for (uint32_t i = 0; i < 2 * mul_mat_vec_max_cols; ++i) {
+                const vk_mat_vec_shader & v = shader.variants[i % mul_mat_vec_max_cols];
+                const uint32_t reordered = i / mul_mat_vec_max_cols, cols = i % mul_mat_vec_max_cols + 1;
+                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_row[shader.type][reordered][cols - 1], v.name, v.len, v.data, "main", mul_mat_vec_num_bindings,
                                         sizeof(vk_mat_vec_push_constants), {32, 1, 1}, {128, 32, cols, 0, reordered}, 1, true, true, 32);
             }
         }
@@ -9175,9 +9175,9 @@ static vk_pipeline ggml_vk_mat_vec_cols_pipeline(const vk_device & device, const
     return pipeline;
 }
 
-// The index in pipeline_mul_mat_vec_row for this number of columns.
+// The index in pipeline_mul_mat_vec_row for this number of columns. A batch without outputs has a product with 0 columns.
 static uint32_t ggml_vk_mat_vec_row_index(int64_t cols) {
-    return cols == 1 ? 0 : (std::min<uint32_t>(cols, mul_mat_vec_max_cols) + 1) / 2;
+    return std::clamp<int64_t>(cols, 1, mul_mat_vec_max_cols) - 1;
 }
 
 // Loads the code of the row shader that the next product will use, because the instruction cache does not hold all shaders of
