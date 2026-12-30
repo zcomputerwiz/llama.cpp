@@ -54,6 +54,9 @@ LLAMA_API int32_t llama_decode_launch_tree(struct llama_context * ctx, const lla
 LLAMA_API void llama_set_verify_tree(struct llama_context * ctx, const int32_t * parents, int32_t n_nodes);
 LLAMA_API void llama_commit_verify_tree(struct llama_context * ctx, llama_seq_id seq_id, uint32_t accept_mask);
 
+// Internal single-slot SWA snapshots retain physical row order and the next write location.
+constexpr llama_state_seq_flags LLAMA_STATE_SEQ_FLAGS_SWA_LAYOUT = 4;
+
 // A single Muse prompt. Keep the warmup boundary across all physical batches.
 struct llama_muse_prefill {
     bool prefix = false;

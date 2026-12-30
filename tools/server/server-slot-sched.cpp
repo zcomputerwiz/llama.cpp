@@ -686,7 +686,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     }
 
     // calculate checkpoints size to see if it will fit with the prompt
-    size_t checkpoints_size = 0;
+    size_t checkpoints_size = prompt.muse_prefix ? prompt.muse_prefix->state.size() : 0;
     for (const auto & ckpt : prompt.checkpoints) {
         checkpoints_size += ckpt->size();
     }

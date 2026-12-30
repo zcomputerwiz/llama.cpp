@@ -21,6 +21,12 @@ struct server_prompt_reuse {
     std::shared_ptr<const common_prompt_checkpoint> ckpt;
 };
 
+// Only the lower sliding-window layers are ready here. Resume with a full warmup tail.
+struct server_muse_prefix {
+    common_prompt_checkpoint state;
+    int32_t cut = 0;
+};
+
 struct server_prompt {
     server_tokens tokens;
 
@@ -37,7 +43,10 @@ struct server_prompt {
     int32_t last_user_pos = -1;
     llama_pos mkvs_reuse_min = 0; // first query with a complete upper SWA window
 
+    std::shared_ptr<const server_muse_prefix> muse_prefix;
+
     void clear() {
+        muse_prefix.reset();
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
@@ -57,6 +66,7 @@ struct server_prompt {
             n_system,
             last_user_pos,
             mkvs_reuse_min,
+            muse_prefix,
         };
     }
 
@@ -84,7 +94,7 @@ struct server_prompt_cache_state {
     server_prompt_data data;
 
     size_t size() const {
-        size_t res = data.size();
+        size_t res = data.size() + (prompt.muse_prefix ? prompt.muse_prefix->state.size() : 0);
 
         for (const auto & ckpt : prompt.checkpoints) {
             res += ckpt->size();

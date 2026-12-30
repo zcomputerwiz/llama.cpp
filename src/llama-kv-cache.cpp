@@ -2983,6 +2983,14 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
             continue;
         }
 
+        if (flags & LLAMA_STATE_SEQ_FLAGS_SWA_LAYOUT) {
+            io.write(&v_heads[s], sizeof(uint32_t));
+            for (const auto & range : cr.data) {
+                for (uint32_t i = range.first; i < range.second; ++i) {
+                    io.write(&i, sizeof(i));
+                }
+            }
+        }
         state_write_meta(io, cr, seq_id);
         state_write_data(io, cr);
     }
@@ -3046,8 +3054,28 @@ const slot_info_vec_t *   sinfos_in) {
 
         slot_info sinfo;
 
-        bool res = true;
-        res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id, sinfos_in ? &(*sinfos_in)[s] : nullptr);
+        slot_info layout;
+        uint32_t saved_head = 0;
+        const slot_info * source = sinfos_in ? &(*sinfos_in)[s] : nullptr;
+        if (flags & LLAMA_STATE_SEQ_FLAGS_SWA_LAYOUT) {
+            const auto capacity = v_cells[strm].size();
+            io.read(&saved_head, sizeof(saved_head));
+            if (cell_count > capacity || saved_head > capacity || seq_id < 0 || source) {
+                throw std::runtime_error("invalid SWA snapshot layout");
+            }
+            layout.resize(1);
+            layout.s0 = layout.s1 = layout.strm[0] = strm;
+            auto & indices = layout.idxs[0];
+            indices.resize(cell_count);
+            io.read(indices.data(), cell_count*sizeof(uint32_t));
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                if (indices[i] >= capacity || (i && indices[i] <= indices[i - 1])) {
+                    throw std::runtime_error("invalid SWA snapshot row");
+                }
+            }
+            source = &layout;
+        }
+        bool res = state_read_meta(io, strm, cell_count, sinfo, seq_id, source);
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
@@ -3060,6 +3088,9 @@ const slot_info_vec_t *   sinfos_in) {
             throw std::runtime_error("failed to restore kv cache");
         }
 
+        if (source == &layout) {
+            v_heads[strm] = saved_head;
+        }
         if (sinfos_out) {
             (*sinfos_out)[s] = sinfo;
         }

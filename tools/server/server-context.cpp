@@ -3734,6 +3734,59 @@ private:
         return true;
     }
 
+    static constexpr llama_state_seq_flags muse_prefix_flags =
+        LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_SWA_LAYOUT;
+
+    // Save one host-side SWA snapshot. Leave space for edits that shorten the final question.
+    void save_muse_prefix(server_slot & slot, int32_t n_batch) {
+        const int32_t n = slot.prompt.n_tokens();
+        const int32_t remaining = slot.task->n_tokens() - n;
+        const int64_t reserve = int64_t(mkvs_tail) + 256;
+        if (remaining < reserve || remaining - reserve >= n_batch || n < mkvs_tail ||
+                slot.muse_prefill.swa_start != n || !slot.task->params.cache_prompt ||
+                params_base.swa_full || params_base.n_ctx_checkpoints <= 0 || slot.task->params.n_cache_reuse > 0 ||
+                (ctx_dft && !slot.muse_prefill.discard_features)) {
+            return;
+        }
+
+        auto prefix = std::make_shared<server_muse_prefix>();
+        prefix->cut = slot.muse_prefill.cut;
+        prefix->state.update_pos(n, llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id), n - 1);
+        prefix->state.update_tgt(ctx_tgt, slot.id, muse_prefix_flags);
+        if (prefix->state.data_tgt.empty()) {
+            return;
+        }
+        SLT_INF(slot, "saved Muse prefix at %d tokens (%.2f MiB)\n", n, prefix->state.size() / 1048576.0);
+        slot.prompt.muse_prefix = std::move(prefix);
+    }
+
+    void reuse_muse_prefix(server_slot & slot, int32_t matched, server_prompt_reuse & reuse) {
+        const auto & prefix = slot.prompt.muse_prefix;
+        if (!prefix || slot.task->type != SERVER_TASK_TYPE_COMPLETION || slot.task->n_tokens_shared ||
+                slot.task->tokens.has_mtmd || slot.need_embd() || slot.task->params.n_cache_reuse > 0) {
+            return;
+        }
+        const int32_t n = (int32_t) prefix->state.n_tokens;
+        const int32_t draft_tail = ctx_dft ? llama_model_n_swa(llama_get_model(ctx_dft)) - 1 + (int32_t) llama_n_rs_seq(ctx_tgt) : 0;
+        if (n <= reuse.n_past || n > matched || slot.task->n_tokens() - n < std::max(mkvs_tail, draft_tail)) {
+            return;
+        }
+
+        // Dense KV is still live. The entire draft window will be rebuilt from the tail.
+        if (!prefix->state.load_tgt(ctx_tgt, slot.id, muse_prefix_flags)) {
+            SLT_WRN(slot, "%s", "Muse prefix restore failed, recomputing prompt\n");
+            reuse = {};
+            return;
+        }
+        if (ctx_dft) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+        }
+        slot.muse_prefill.cut = prefix->cut;
+        slot.muse_prefill.swa_start = n;
+        reuse = { n, n, nullptr };
+        SLT_INF(slot, "restored Muse prefix at %d tokens\n", n);
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
@@ -5512,6 +5565,7 @@ private:
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
 
+                                reuse_muse_prefix(slot, n_past, reuse);
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
 
@@ -5579,6 +5633,10 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+                        if (slot.prompt.muse_prefix && (slot.prompt.muse_prefix->state.n_tokens > n_past ||
+                                slot.task->params.n_cache_reuse > 0)) {
+                            slot.prompt.muse_prefix.reset();
+                        }
                         if (n_past == 0 || restored_ckpt) {
                             slot.prompt.mkvs_reuse_min = 0;
                         }
@@ -6112,6 +6170,9 @@ private:
                 ret = llama_decode_muse_prefill(ctx_tgt, batch.view.get(), prefill);
                 if (ret == 0 && prefill.cut > 0) {
                     slots.front().prompt.mkvs_reuse_min = prefill.swa_start + llama_model_n_swa(model_tgt) - 1;
+                    if (prefill.prefix && off == 0 && batch.view.size() == batch.size()) {
+                        save_muse_prefix(slots.front(), n_batch);
+                    }
                 }
             } else if (params_base.loop_prefill_tail > 0) {
                 ret = llama_decode_loop_prefill(ctx_tgt, batch.view.get(), batch.loop_prefill_prefix);

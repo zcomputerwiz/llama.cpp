@@ -335,3 +335,38 @@ A final run with the old predictor variable set logged MKVS loading and skipped 
 For the isolation regression, disable prompt caching and DFlash, request one greedy token with n_probs=3, and interleave the same 4096-token prompt A with unrelated 2048-token prompts B and C (A B A C A).
 Compare the complete top-three records for A within each -ub setting. Both 512 and 2048 passed.
 At -ub 2048 the one-token cached replay also matched across all three A requests. Comparing fresh to cached replay changed the selected token log probability slightly in both full-depth and MKVS runs.
+
+### Muse L40 repeated document prompts on Vulkan
+
+Use the L40 adapter with `-np 1 --cache-prompt -b 2048 -ub 2048` and keep context checkpoints enabled.
+The client must allow prompt caching. Disable with `--ctx-checkpoints 0` or `--no-cache-prompt`.
+The optimization applies to text completions with no shared tokens, shift-based reuse or full-size SWA cache.
+Use either no draft model or a windowed DFlash2 model that can discard all features preceding the snapshot.
+
+Keep one host snapshot per eligible prompt at an existing batch boundary with at least the full tail plus 256 tokens left.
+Dense KV stays in place. Restore the SWA rows at their original indices and restore the write cursor.
+Compacting those rows changed greedy reasoning in the first prototype. Ordinary state files retain their original format.
+Use the snapshot only if it beats ordinary reuse, every saved token matches and the remaining prompt covers both windows.
+Clear the drafter and rebuild the tail. The snapshot costs 31.72 MiB of host RAM with K8/V4 in these runs.
+
+Run `python scripts/server-test-muse-prefix.py` on a fresh dedicated server, or use `--blocks 1520` with `-c 131072`.
+The script changes the question order, edits an early value and compares the cached question with a cache-disabled run.
+Check the log for `saved Muse prefix` and `restored Muse prefix`.
+
+Vulkan RTX 3090, IQ3_XXS, ft600 Q2 hybrid, 15 draft tokens, greedy, 2048 batch and microbatch.
+These are single observations, not RX 6800 measurements. The shorter controls used the pre-change build with prompt caching enabled.
+The long control used the same build with request caching disabled.
+
+| Input tokens | Reused | Prefill s, control / reuse | Wall s, control / reuse | Accepted / proposed in both |
+| ---: | ---: | ---: | ---: | ---: |
+| 25681 | 22674 | 18.69 / 2.97 | 26.72 / 10.99 | 450 / 1245 |
+| 25679 | 22674 | 18.70 / 2.97 | 31.57 / 15.71 | 609 / 1995 |
+| 102061 | 98450 | 82.59 / 4.34 | 106.10 / 27.88 | 744 / 2895 |
+
+Each pair matched the entire assistant message and recovered all three values. System CPU was saturated for the shorter tests and averaged 16% control vs 38% reuse for the long pair.
+The initial 25681-token request took 19.02 s of prefill on both builds. This change targets follow-ups only.
+
+With -ub 512 the script reused 22674 tokens and reduced follow-up prefill from 25.39 to 3.02 s.
+Both messages matched with 531 / 1500 draft tokens accepted. Editing an early value reused zero tokens and returned the replacement.
+The 102061-token seed hit the original 1024-token output cap on a fresh server. A cache-disabled retry stopped naturally after 1258 tokens and retrieved all three values.
+The script allows 2048 generated tokens for that reason. Timings do not establish Radeon memory fit or optimal batch size.
