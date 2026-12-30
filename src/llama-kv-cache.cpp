@@ -3816,7 +3816,7 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 }
 
 void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_mask, ggml_tensor * hist_valid, ggml_tensor * curr_mask,
-        const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t n_kv) const {
+        const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t n_kv, bool causal_attn) const {
     GGML_ASSERT(sinfo.n_stream() == 1);
     GGML_ASSERT(ggml_backend_buffer_is_host(kv_pos->buffer));
     GGML_ASSERT(!hist_mask->buffer || ggml_backend_buffer_is_host(hist_mask->buffer));
@@ -3870,17 +3870,18 @@ void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_m
 
     for (uint32_t q = 0; q < n_tokens; ++q) {
         for (uint32_t k = 0; k < n_tokens; ++k) {
-            const bool visible = tree_cells_valid && tree_n == (int32_t) n_tokens
-                ? ((tree_mask[q] >> k) & 1) != 0
-                : ubatch->pos[k] <= ubatch->pos[q];
+            const bool visible = !causal_attn ? true :
+                (tree_cells_valid && tree_n == (int32_t) n_tokens
+                    ? ((tree_mask[q] >> k) & 1) != 0
+                    : ubatch->pos[k] <= ubatch->pos[q]);
             cmask[(size_t) q * n_tokens + k] = visible ? 0.0f : -INFINITY;
         }
     }
 }
 
 void llama_kv_cache_context::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_mask, ggml_tensor * hist_valid, ggml_tensor * curr_mask,
-        const llama_ubatch * ubatch) const {
-    kv->set_input_solokv(kv_pos, hist_mask, hist_valid, curr_mask, ubatch, sinfos[i_cur], n_kv);
+        const llama_ubatch * ubatch, bool causal_attn) const {
+    kv->set_input_solokv(kv_pos, hist_mask, hist_valid, curr_mask, ubatch, sinfos[i_cur], n_kv, causal_attn);
 }
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {

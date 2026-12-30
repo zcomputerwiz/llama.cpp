@@ -1440,12 +1440,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
 
 class llama_model_qwen4exp::llm_graph_input_solokv : public llm_graph_input_i {
 public:
-    llm_graph_input_solokv(const llama_kv_cache_context * mctx_attn, uint32_t n_pos_per_embd)
-        : mctx_attn(mctx_attn), n_pos_per_embd(n_pos_per_embd) {}
+    llm_graph_input_solokv(const llama_kv_cache_context * mctx_attn, uint32_t n_pos_per_embd, bool causal_attn)
+        : mctx_attn(mctx_attn), n_pos_per_embd(n_pos_per_embd), causal_attn(causal_attn) {}
     virtual ~llm_graph_input_solokv() = default;
 
     void set_input(const llama_ubatch * ubatch) override {
-        mctx_attn->set_input_solokv(kv_pos, hist_mask, hist_valid, curr_mask, ubatch);
+        mctx_attn->set_input_solokv(kv_pos, hist_mask, hist_valid, curr_mask, ubatch, causal_attn);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -1458,7 +1458,8 @@ public:
             return false;
         }
         const uint32_t n_kv = mctx_attn->get_n_kv();
-        return kv_pos->ne[0] == (int64_t) n_pos_per_embd * n_kv &&
+        return causal_attn == params.cparams.causal_attn &&
+               kv_pos->ne[0] == (int64_t) n_pos_per_embd * n_kv &&
                hist_mask->ne[0] == (int64_t) n_kv &&
                hist_valid->ne[1] == (int64_t) n_kv + 1 &&
                curr_mask->ne[0] == (int64_t) params.ubatch.n_tokens;
@@ -1466,6 +1467,7 @@ public:
 
     const llama_kv_cache_context * mctx_attn = nullptr;
     const uint32_t n_pos_per_embd = 1;
+    const bool causal_attn = true;
 
     ggml_tensor * kv_pos     = nullptr; // I32 [n_pos_per_embd * n_kv]
     ggml_tensor * hist_mask  = nullptr; // F32 [n_kv, 1, 1]
@@ -1717,7 +1719,7 @@ llama_model_qwen4exp::llm_graph_input_solokv * llama_model_qwen4exp::graph::buil
     const uint32_t n_kv           = inp_attn->mctx->get_n_kv();
     const uint32_t n_pos_per_embd = hparams.n_pos_per_embd();
 
-    auto inp = std::make_unique<llm_graph_input_solokv>(inp_attn->mctx, n_pos_per_embd);
+    auto inp = std::make_unique<llm_graph_input_solokv>(inp_attn->mctx, n_pos_per_embd, cparams.causal_attn);
 
     inp->kv_pos     = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) n_pos_per_embd * n_kv);
     inp->hist_mask  = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_kv, 1, 1);
@@ -1863,8 +1865,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
-    const bool use_solokv = hparams.is_solokv() && inp != nullptr && inp_solokv != nullptr;
-    if (use_solokv) {
+    const bool use_solokv   = hparams.is_solokv() && inp != nullptr && inp_solokv != nullptr;
+    const bool solokv_write = use_solokv && cparams.causal_attn;
+    if (solokv_write) {
         const auto & sl     = static_cast<const llama_model_qwen4exp &>(model).solokv_layers[il];
         const int64_t d_rot = hparams.solokv_d_rot;
         const int64_t d_nope = n_embd_head - d_rot;
@@ -1906,7 +1909,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
     } else if (use_solokv) {
         cur = build_attn_solokv(inp, Qcur, Kcur, Vcur, sel_rows, kq_scale, il);
-        if (il == hparams.solokv_last_fa) {
+        if (solokv_write && il == hparams.solokv_last_fa) {
             ggml_tensor * kv_full = inp->mctx->get_k_storage(il);
             ggml_build_forward_expand(gf, ggml_solokv_pack(ctx0,
                     kv_full, solokv_stage_r, solokv_stage_a, inp->get_k_idxs(),

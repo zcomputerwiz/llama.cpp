@@ -59,26 +59,43 @@ void main() {
         return;
     }
 
-    uint rt  = gl_WorkGroupID.y;
+    uint tok = gl_WorkGroupID.y;
     uint g   = gl_WorkGroupID.z;
-    uint tok = rt / n_rep;
     uint rt_total = n_rep * n_tokens;
 
-    uint p_base = (g * rt_total + rt) * n_sel;
-    uint out_idx = (g * rt_total + rt) * d_abs + d;
+    for (uint r0 = 0u; r0 < n_rep; r0 += 8u) {
+        uint r_cnt = min(8u, n_rep - r0);
+        float acc[8];
+        for (uint k = 0u; k < 8u; ++k) {
+            acc[k] = 0.0;
+        }
 
-    float acc = 0.0;
-    for (uint s = 0u; s < n_sel; ++s) {
-        float p = p_hist[p_base + s];
-        if (p == 0.0) {
-            continue;
+        for (uint s = 0u; s < n_sel; ++s) {
+            float p_vec[8];
+            bool any_nz = false;
+            for (uint k = 0u; k < r_cnt; ++k) {
+                uint rt = tok * n_rep + r0 + k;
+                float p = p_hist[(g * rt_total + rt) * n_sel + s];
+                p_vec[k] = p;
+                any_nz = any_nz || (p != 0.0);
+            }
+            if (!any_nz) {
+                continue;
+            }
+            int cell = (has_sel != 0u) ? sel_cells[tok * n_sel + s] : int(s);
+            if (cell < 0 || uint(cell) >= n_kv) {
+                continue;
+            }
+            uint row_w = uint(cell) * kv_nb1_w;
+            float cv = solokv_load_elem(row_w + off_ca_w, row_w + off_cas_w, d, qid_abs);
+            for (uint k = 0u; k < r_cnt; ++k) {
+                acc[k] += p_vec[k] * cv;
+            }
         }
-        int cell = (has_sel != 0u) ? sel_cells[tok * n_sel + s] : int(s);
-        if (cell < 0 || uint(cell) >= n_kv) {
-            continue;
+
+        for (uint k = 0u; k < r_cnt; ++k) {
+            uint rt = tok * n_rep + r0 + k;
+            dst[(g * rt_total + rt) * d_abs + d] = acc[k];
         }
-        uint row_w = uint(cell) * kv_nb1_w;
-        acc += p * solokv_load_elem(row_w + off_ca_w, row_w + off_cas_w, d, qid_abs);
     }
-    dst[out_idx] = acc;
 }

@@ -82,24 +82,29 @@ float solokv_load_dk(uint elem, bool dk_f16) {
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint s   = gl_WorkGroupID.x;
-    uint tok = gl_WorkGroupID.y;
-    uint g   = gl_WorkGroupID.z;
+    uint s        = gl_WorkGroupID.x;
+    uint g        = gl_WorkGroupID.z;
 
     uint qid_rope = flags & 0xFu;
     uint qid_abs  = (flags >> 4u) & 0xFu;
     bool dk_f16   = ((flags >> 8u) & 1u) != 0u;
     bool has_sel  = ((flags >> 9u) & 1u) != 0u;
 
+    uint tok_tile = has_sel ? 1u : 8u;
+    uint tok0     = gl_WorkGroupID.y * tok_tile;
+    uint tok1     = min(n_tokens, tok0 + tok_tile);
+    uint rt_beg   = tok0 * n_rep;
+    uint rt_end   = tok1 * n_rep;
+
     uint rt_total = n_rep * n_tokens;
     uint dst_nb1 = n_out;
     uint dst_nb2 = n_out * rt_total;
 
-    int cell = has_sel ? sel_cells[tok * n_out + s] : int(s);
+    int cell = has_sel ? sel_cells[tok0 * n_out + s] : int(s);
     if (cell < 0 || uint(cell) >= n_kv) {
         float ninf = uintBitsToFloat(0xFF800000u);
-        for (uint r = tid; r < n_rep; r += 128u) {
-            dst[g * dst_nb2 + (tok * n_rep + r) * dst_nb1 + s] = ninf;
+        for (uint rt = rt_beg + tid; rt < rt_end; rt += 128u) {
+            dst[g * dst_nb2 + rt * dst_nb1 + s] = ninf;
         }
         return;
     }
@@ -173,30 +178,30 @@ void main() {
     uint qt_g = g * qt_nb2;
     uint dst_g = g * dst_nb2;
 
-    for (uint r0 = 0u; r0 < n_rep; r0 += 8u) {
-        uint r_cnt = min(8u, n_rep - r0);
-        float acc_r[8];
-        float acc_a[8];
-        for (uint k = 0u; k < 8u; ++k) {
+    for (uint rt0 = rt_beg; rt0 < rt_end; rt0 += 16u) {
+        uint rt_cnt = min(16u, rt_end - rt0);
+        float acc_r[16];
+        float acc_a[16];
+        for (uint k = 0u; k < 16u; ++k) {
             acc_r[k] = 0.0;
             acc_a[k] = 0.0;
         }
 
         for (uint d = tid; d < d_rot; d += 128u) {
             float kv = k_rot[d];
-            for (uint k = 0u; k < r_cnt; ++k) {
-                acc_r[k] += q_rot[qr_g + (tok * n_rep + r0 + k) * qr_nb1 + d] * kv;
+            for (uint k = 0u; k < rt_cnt; ++k) {
+                acc_r[k] += q_rot[qr_g + (rt0 + k) * qr_nb1 + d] * kv;
             }
         }
 
         for (uint d = tid; d < d_abs; d += 128u) {
             float cv = solokv_load_elem(row_w + off_ca_w, row_w + off_cas_w, d, qid_abs);
-            for (uint k = 0u; k < r_cnt; ++k) {
-                acc_a[k] += q_tilde[qt_g + (tok * n_rep + r0 + k) * qt_nb1 + d] * cv;
+            for (uint k = 0u; k < rt_cnt; ++k) {
+                acc_a[k] += q_tilde[qt_g + (rt0 + k) * qt_nb1 + d] * cv;
             }
         }
 
-        for (uint k = 0u; k < r_cnt; ++k) {
+        for (uint k = 0u; k < rt_cnt; ++k) {
             s_red[tid] = acc_r[k] * kq_scale + acc_a[k];
             barrier();
             for (uint offset = 64u; offset > 0u; offset >>= 1u) {
@@ -206,7 +211,7 @@ void main() {
                 barrier();
             }
             if (tid == 0u) {
-                dst[dst_g + (tok * n_rep + r0 + k) * dst_nb1 + s] = s_red[0];
+                dst[dst_g + (rt0 + k) * dst_nb1 + s] = s_red[0];
             }
             barrier();
         }

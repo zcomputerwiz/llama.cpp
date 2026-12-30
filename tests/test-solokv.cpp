@@ -1373,8 +1373,14 @@ int main() {
             ok &= run_fused_case(64,  64, 1, 2, nt, sparse);
         }
     }
+    // Multi-tile block decode cases (n_tokens > tok_tile = 8)
+    ok &= run_fused_case(64, 128, 0, 0, 12, false);
+    ok &= run_fused_case(64, 128, 1, 2, 12, false);
+    ok &= run_fused_case(64, 128, 1, 2, 12, true);
     ok &= run_fused_backend_case(0, 0, 1, false);
     ok &= run_fused_backend_case(1, 2, 4, true);
+    ok &= run_fused_backend_case(1, 2, 12, false);
+    ok &= run_fused_backend_case(1, 2, 12, true);
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         ggml_backend_dev_t device = ggml_backend_dev_get(i);
         const char * name = ggml_backend_dev_name(device);

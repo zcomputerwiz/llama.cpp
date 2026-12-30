@@ -1093,6 +1093,12 @@ void llama_context::sched_reserve() {
 
     sched_need_reserve = false;
 
+    loras_reserved.clear();
+    loras_reserved_max = loras->size();
+    for (const auto & it : *loras) {
+        loras_reserved.insert(it.first);
+    }
+
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
@@ -2399,7 +2405,18 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
         }
     }
 
-    sched_need_reserve = true;
+    bool need_reserve = loras->size() > loras_reserved_max;
+    if (!need_reserve) {
+        for (const auto & it : *loras) {
+            if (loras_reserved.find(it.first) == loras_reserved.end()) {
+                need_reserve = true;
+                break;
+            }
+        }
+    }
+    if (need_reserve) {
+        sched_need_reserve = true;
+    }
 }
 
 bool llama_context::adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
@@ -2457,8 +2474,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const bool solokv = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
                         model.hparams.is_solokv() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+    const bool solokv_lora = solokv && (!loras_reserved.empty() || !loras->empty());
     // Keep prompt batches on the primary scheduler.
-    const bool cache_shape = solokv ? ubatch.n_tokens <= 8 && n_outputs == ubatch.n_tokens :
+    const bool cache_shape = solokv ? ubatch.n_tokens <= (solokv_lora ? 32u : 8u) && n_outputs == ubatch.n_tokens :
                              gf_cache_muse ? (ubatch.n_tokens == 8 || ubatch.n_tokens == 16) && n_outputs == ubatch.n_tokens :
                              !gf_cache_meta_mtp || ubatch.n_tokens <= 16;
     if (gf_cache_enabled && !graph_reuse_disable && cache_shape) {
@@ -2478,7 +2496,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             n_reused++;
         } else {
             // DFlash injects any number of accepted rows, and each count is a graph of its own
-            size_t max_cache_slots = solokv ? 1 : gf_cache_muse ? 2 : gf_cache_meta_mtp ? 12 : model.arch == LLM_ARCH_DFLASH ? 20 : 6;
+            size_t max_cache_slots = solokv ? (solokv_lora ? 2 : 1) : gf_cache_muse ? 2 : gf_cache_meta_mtp ? 12 : model.arch == LLM_ARCH_DFLASH ? 20 : 6;
             if (gf_cache_meta_mtp && !gf_cache.empty() && gf_cache.size() < max_cache_slots) {
                 static const size_t budget = []() -> size_t {
                     const char * mib = std::getenv("LLAMA_META_MTP_CACHE_MIB");

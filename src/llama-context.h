@@ -15,6 +15,7 @@
 
 #include <array>
 #include <map>
+#include <unordered_set>
 #include <vector>
 
 struct llama_model;
@@ -495,6 +496,9 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+
+    std::unordered_set<const llama_adapter_lora *> loras_reserved;
+    size_t loras_reserved_max = 0;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

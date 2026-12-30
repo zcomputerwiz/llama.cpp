@@ -15330,7 +15330,7 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
          ggml_vk_tensor_subbuffer(ctx, kv_pos),
          sel_sb,
          ggml_vk_tensor_subbuffer(ctx, dst)},
-        pc, {n_out, n_tokens, g_cnt});
+        pc, {n_out, has_sel ? n_tokens : CEIL_DIV(n_tokens, 8u), g_cnt});
 }
 
 void ggml_vk_solokv_pv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -15345,9 +15345,8 @@ void ggml_vk_solokv_pv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
     const uint32_t n_rep    = (uint32_t) ggml_get_op_params_i32(dst, 4);
     const uint32_t n_tokens = (uint32_t) ggml_get_op_params_i32(dst, 5);
 
-    const uint32_t rt_cnt = (uint32_t) p_hist->ne[1];
     const uint32_t g_cnt  = (uint32_t) p_hist->ne[2];
-    if (d_abs == 0 || rt_cnt == 0 || g_cnt == 0) {
+    if (d_abs == 0 || n_tokens == 0 || g_cnt == 0) {
         return;
     }
 
@@ -15373,7 +15372,7 @@ void ggml_vk_solokv_pv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
          ggml_vk_tensor_subbuffer(ctx, p_hist),
          sel_sb,
          ggml_vk_tensor_subbuffer(ctx, dst)},
-        pc, {CEIL_DIV(d_abs, 128u), rt_cnt, g_cnt});
+        pc, {CEIL_DIV(d_abs, 128u), n_tokens, g_cnt});
 }
 
 void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
