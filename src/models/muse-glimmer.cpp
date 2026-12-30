@@ -50,6 +50,11 @@ struct mkvs_adapter {
     std::mutex mtx;
 
     void load_host_once() {
+        std::lock_guard<std::mutex> lock(mtx);
+        load_host_locked();
+    }
+
+    void load_host_locked() {
         if (attempted) {
             return;
         }
@@ -131,6 +136,14 @@ struct mkvs_adapter {
                 LLAMA_LOG_WARN("%s: truncated MKVS v2 adapter %s\n", __func__, path);
                 return;
             }
+            for (int32_t il : full_layers) {
+                if (il < cut_layer || il >= n_layers) {
+                    std::fclose(f);
+                    full_layers.clear();
+                    LLAMA_LOG_WARN("%s: out-of-range layer %d in MKVS v2 adapter %s\n", __func__, il, path);
+                    return;
+                }
+            }
         }
         std::fclose(f);
         loaded = true;
@@ -143,7 +156,7 @@ struct mkvs_adapter {
             return nullptr;
         }
         std::lock_guard<std::mutex> lock(mtx);
-        load_host_once();
+        load_host_locked();
         if (!loaded) {
             return nullptr;
         }
@@ -257,6 +270,11 @@ struct dfpf_adapter {
     std::mutex mtx;
 
     void load_host_once() {
+        std::lock_guard<std::mutex> lock(mtx);
+        load_host_locked();
+    }
+
+    void load_host_locked() {
         if (attempted) {
             return;
         }
@@ -340,7 +358,7 @@ struct dfpf_adapter {
             return nullptr;
         }
         std::lock_guard<std::mutex> lock(mtx);
-        load_host_once();
+        load_host_locked();
         if (!loaded) {
             return nullptr;
         }
@@ -509,11 +527,49 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             }
         }
     }
+    bool needs_upper_layer_inp = false;
+    for (int il = 0; il < n_layer; ++il) {
+        if (il < (int) cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+            // checked below against skip_cut
+            needs_upper_layer_inp = true;
+            break;
+        }
+    }
     mkvs_adapter::dev_cache * mkvs_dev = nullptr;
+    dfpf_adapter::dev_cache * dfpf_dev = nullptr;
     if (n_tokens >= 64 && !has_outputs && model.devices.size() == 1) {
         g_mkvs.load_host_once();
-        if (g_mkvs.loaded && g_mkvs.cut_layer < n_layer && g_mkvs.n_embd == n_embd && g_mkvs.n_kv == n_embd_head * n_head_kv) {
-            mkvs_dev = g_mkvs.get_for_device(model.devices[0].dev);
+        if (g_mkvs.loaded && g_mkvs.n_layers == n_layer && g_mkvs.cut_layer > 0 && g_mkvs.cut_layer < n_layer &&
+                g_mkvs.n_embd == n_embd && g_mkvs.n_kv == n_embd_head * n_head_kv) {
+            bool dfpf_ok = true;
+            if (needs_upper_layer_inp) {
+                bool any_missing = false;
+                for (int il = g_mkvs.cut_layer; il < n_layer && il < (int) cparams.embeddings_layer_inp.size(); ++il) {
+                    if (cparams.embeddings_layer_inp[il]) {
+                        any_missing = true;
+                        break;
+                    }
+                }
+                if (any_missing) {
+                    g_dfpf.load_host_once();
+                    if (g_dfpf.loaded && g_dfpf.cut_layer == g_mkvs.cut_layer && g_dfpf.n_embd == n_embd) {
+                        dfpf_dev = g_dfpf.get_for_device(model.devices[0].dev, n_layer);
+                    }
+                    if (!dfpf_dev) {
+                        dfpf_ok = false;
+                    } else {
+                        for (int il = g_mkvs.cut_layer; il < n_layer && il < (int) cparams.embeddings_layer_inp.size(); ++il) {
+                            if (cparams.embeddings_layer_inp[il] && !dfpf_dev->w[il]) {
+                                dfpf_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (dfpf_ok) {
+                mkvs_dev = g_mkvs.get_for_device(model.devices[0].dev);
+            }
         }
     }
     const int skip_cut = mkvs_dev ? g_mkvs.cut_layer : n_layer;
@@ -562,19 +618,16 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
                 ggml_build_forward_expand(gf, kv->cpy_k(ctx0, Kcur, k_idxs, jl));
                 ggml_build_forward_expand(gf, kv->cpy_v(ctx0, Vcur, v_idxs, jl));
             }
-            // predict missing DFlash2 target layer inputs from inpL if DFPF adapter is loaded
-            g_dfpf.load_host_once();
-            if (g_dfpf.loaded && g_dfpf.cut_layer == skip_cut && g_dfpf.n_embd == n_embd) {
-                if (auto * dfpf_dev = g_dfpf.get_for_device(model.devices[0].dev, n_layer)) {
-                    for (int32_t tl : g_dfpf.target_layers) {
-                        if (tl >= 0 && tl < n_layer && dfpf_dev->w[tl]) {
-                            ggml_tensor * pred = ggml_mul_mat(ctx0, dfpf_dev->w[tl], inpL);
-                            if (dfpf_dev->fc1_w) {
-                                ggml_tensor * h = ggml_silu(ctx0, ggml_add(ctx0, ggml_mul_mat(ctx0, dfpf_dev->fc1_w, inpL), dfpf_dev->fc1_b));
-                                pred = ggml_add(ctx0, pred, ggml_add(ctx0, ggml_mul_mat(ctx0, dfpf_dev->fc2_w, h), dfpf_dev->fc2_b));
-                            }
-                            res->t_layer_inp[tl] = pred;
+            // predict missing DFlash2 target layer inputs from inpL if DFPF adapter was validated above
+            if (dfpf_dev) {
+                for (int32_t tl : g_dfpf.target_layers) {
+                    if (tl >= 0 && tl < n_layer && dfpf_dev->w[tl]) {
+                        ggml_tensor * pred = ggml_mul_mat(ctx0, dfpf_dev->w[tl], inpL);
+                        if (dfpf_dev->fc1_w) {
+                            ggml_tensor * h = ggml_silu(ctx0, ggml_add(ctx0, ggml_mul_mat(ctx0, dfpf_dev->fc1_w, inpL), dfpf_dev->fc1_b));
+                            pred = ggml_add(ctx0, pred, ggml_add(ctx0, ggml_mul_mat(ctx0, dfpf_dev->fc2_w, h), dfpf_dev->fc2_b));
                         }
+                        res->t_layer_inp[tl] = pred;
                     }
                 }
             }

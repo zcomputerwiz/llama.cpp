@@ -5771,6 +5771,20 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                        // keep an explicit full-depth tail for MKVS prefill skip so SWA caches are populated
+                        static const int32_t mkvs_skip_tail = [] {
+                            const char * adapter = std::getenv("LLAMA_MUSE_KV_SKIP_ADAPTER");
+                            if (!adapter || !adapter[0]) {
+                                return 0;
+                            }
+                            const char * tail = std::getenv("LLAMA_MUSE_KV_SKIP_TAIL");
+                            const int32_t v = tail ? std::atoi(tail) : 2048;
+                            return v > 0 ? v : 0;
+                        }();
+                        if (mkvs_skip_tail > 0 && slot.task->n_tokens() == slot.prompt.n_tokens() + mkvs_skip_tail) {
+                            break;
+                        }
+
                         if (do_checkpoint) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
@@ -5795,6 +5809,22 @@ private:
                     }
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+
+                    // force full-depth evaluation for chunks inside the MKVS tail window
+                    static const int32_t mkvs_skip_tail_force = [] {
+                        const char * adapter = std::getenv("LLAMA_MUSE_KV_SKIP_ADAPTER");
+                        if (!adapter || !adapter[0]) {
+                            return 0;
+                        }
+                        const char * tail = std::getenv("LLAMA_MUSE_KV_SKIP_TAIL");
+                        const int32_t v = tail ? std::atoi(tail) : 2048;
+                        return v > 0 ? v : 0;
+                    }();
+                    if (mkvs_skip_tail_force > 0 && n_tokens_cur > 0 &&
+                            slot.task->n_tokens() - slot.prompt.n_tokens() < mkvs_skip_tail_force &&
+                            slot.prompt.n_tokens() < slot.task->n_tokens()) {
+                        batch.set_output(batch.size() - 1, true);
+                    }
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 

@@ -3873,7 +3873,8 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         }
         ggml_tensor * t = res->get_layer_inp((int) il);
         if (!t) {
-            GGML_ABORT("layer input tensor not found");
+            LLAMA_LOG_WARN("%s: layer input tensor %u not found, skipping extraction\n", __func__, il);
+            return false;
         }
 
         const size_t nbytes = ggml_nbytes(t);
