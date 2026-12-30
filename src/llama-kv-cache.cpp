@@ -1532,7 +1532,7 @@ bool llama_kv_cache::get_can_shift() const {
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
     }
-    if (hparams.n_pos_per_embd() > 1) {
+    if (hparams.is_solokv() || hparams.n_pos_per_embd() > 1) {
         return false;
     }
     return true;
@@ -3819,8 +3819,8 @@ void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_m
         const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t n_kv) const {
     GGML_ASSERT(sinfo.n_stream() == 1);
     GGML_ASSERT(ggml_backend_buffer_is_host(kv_pos->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(hist_mask->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(hist_valid->buffer));
+    GGML_ASSERT(!hist_mask->buffer || ggml_backend_buffer_is_host(hist_mask->buffer));
+    GGML_ASSERT(!hist_valid->buffer || ggml_backend_buffer_is_host(hist_valid->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(curr_mask->buffer));
 
     const uint32_t n_tokens       = ubatch->n_tokens;
@@ -3831,8 +3831,8 @@ void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_m
     GGML_ASSERT(curr_mask->ne[0] == (int64_t) n_tokens && curr_mask->ne[2] == (int64_t) n_tokens);
 
     int32_t * pos_data = (int32_t *) kv_pos->data;
-    float   * hmask    = (float   *) hist_mask->data;
-    float   * hvalid   = (float   *) hist_valid->data;
+    float   * hmask    = hist_mask->buffer ? (float *) hist_mask->data : nullptr;
+    float   * hvalid   = hist_valid->buffer ? (float *) hist_valid->data : nullptr;
     float   * cmask    = (float   *) curr_mask->data;
 
     const auto & cells = v_cells[sinfo.strm[0]];
@@ -3840,8 +3840,8 @@ void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_m
     std::fill(pos_data, pos_data + (size_t) n_pos_per_embd * n_kv, 0);
     for (uint32_t c = 0; c < n_kv; ++c) {
         if (c >= cells.size() || cells.is_empty(c)) {
-            hmask[c]  = -INFINITY;
-            hvalid[c] = 0.0f;
+            if (hmask)  { hmask[c] = -INFINITY; }
+            if (hvalid) { hvalid[c] = 0.0f; }
             continue;
         }
         const llama_pos p = cells.pos_get(c);
@@ -3854,23 +3854,26 @@ void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_m
         } else {
             pos_data[c] = p;
         }
-        hmask[c]  = 0.0f;
-        hvalid[c] = 1.0f;
+        if (hmask)  { hmask[c] = 0.0f; }
+        if (hvalid) { hvalid[c] = 1.0f; }
     }
-    hvalid[n_kv] = 0.0f;
+    if (hvalid) { hvalid[n_kv] = 0.0f; }
 
     // Current ubatch cells are not yet committed to the shared slot; exclude them from hist_mask and hist_valid.
     for (uint32_t i = 0; i < sinfo.size(); ++i) {
         const uint32_t c = sinfo.idxs[0][i];
         if (c < n_kv) {
-            hmask[c]  = -INFINITY;
-            hvalid[c] = 0.0f;
+            if (hmask)  { hmask[c] = -INFINITY; }
+            if (hvalid) { hvalid[c] = 0.0f; }
         }
     }
 
     for (uint32_t q = 0; q < n_tokens; ++q) {
         for (uint32_t k = 0; k < n_tokens; ++k) {
-            cmask[(size_t) q * n_tokens + k] = (k <= q) ? 0.0f : -INFINITY;
+            const bool visible = tree_cells_valid && tree_n == (int32_t) n_tokens
+                ? ((tree_mask[q] >> k) & 1) != 0
+                : ubatch->pos[k] <= ubatch->pos[q];
+            cmask[(size_t) q * n_tokens + k] = visible ? 0.0f : -INFINITY;
         }
     }
 }

@@ -93,8 +93,8 @@ void solokv_pack_slice_r(uint src_base, uint data_w, uint scale_w, uint dim, uin
     uint j = tid & 63u;
     for (uint g0 = 0u; g0 < n_grp; g0 += 4u) {
         uint g = g0 + grp_local;
-        bool active = (g < n_grp);
-        smem[tid] = active ? abs(sr[src_base + g * 64u + j]) : 0.0;
+        bool row_active = (g < n_grp);
+        smem[tid] = row_active ? abs(sr[src_base + g * 64u + j]) : 0.0;
         barrier();
         for (uint offset = 32u; offset > 0u; offset >>= 1u) {
             if (j < offset) {
@@ -102,12 +102,12 @@ void solokv_pack_slice_r(uint src_base, uint data_w, uint scale_w, uint dim, uin
             }
             barrier();
         }
-        if (active && j == 0u) {
+        if (row_active && j == 0u) {
             float amax = max(smem[grp_local * 64u], 1e-8);
             s_sc16[g] = packHalf2x16(vec2(amax / 7.0, 0.0)) & 0xFFFFu;
         }
         barrier();
-        if (active && j < 8u) {
+        if (row_active && j < 8u) {
             float inv_s = 1.0 / max(unpackHalf2x16(s_sc16[g]).x, 1e-12);
             uint word = 0u;
             for (uint k = 0u; k < 4u; ++k) {
@@ -179,8 +179,8 @@ void solokv_pack_slice_a(uint src_base, uint data_w, uint scale_w, uint dim, uin
     uint j = tid & 63u;
     for (uint g0 = 0u; g0 < n_grp; g0 += 4u) {
         uint g = g0 + grp_local;
-        bool active = (g < n_grp);
-        smem[tid] = active ? abs(sa[src_base + g * 64u + j]) : 0.0;
+        bool row_active = (g < n_grp);
+        smem[tid] = row_active ? abs(sa[src_base + g * 64u + j]) : 0.0;
         barrier();
         for (uint offset = 32u; offset > 0u; offset >>= 1u) {
             if (j < offset) {
@@ -188,12 +188,12 @@ void solokv_pack_slice_a(uint src_base, uint data_w, uint scale_w, uint dim, uin
             }
             barrier();
         }
-        if (active && j == 0u) {
+        if (row_active && j == 0u) {
             float amax = max(smem[grp_local * 64u], 1e-8);
             s_sc16[g] = packHalf2x16(vec2(amax / 7.0, 0.0)) & 0xFFFFu;
         }
         barrier();
-        if (active && j < 8u) {
+        if (row_active && j < 8u) {
             float inv_s = 1.0 / max(unpackHalf2x16(s_sc16[g]).x, 1e-12);
             uint word = 0u;
             for (uint k = 0u; k < 4u; ++k) {

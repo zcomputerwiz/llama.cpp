@@ -4,6 +4,8 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include <stdexcept>
+
 //
 // llama_memory_hybrid
 //
@@ -34,9 +36,10 @@ llama_memory_hybrid::llama_memory_hybrid(
                const char * attn_mmap_dir,
     const layer_filter_cb & filter_attn_mmap) :
     hparams(model.hparams),
-    hparams_attn(!model.hparams.is_solokv() ? nullptr : [&] {
+    hparams_attn(!model.hparams.is_solokv() ||
+            (filter_attn && !filter_attn(model.hparams.solokv_last_fa)) ? nullptr : [&] {
         if (n_seq_max > 1) {
-            throw std::runtime_error("SoloKV MVP currently supports n_seq_max = 1 only");
+            throw std::runtime_error("SoloKV supports n_seq_max = 1 only");
         }
         auto hp = std::make_unique<llama_hparams>(model.hparams);
         const int32_t last_fa = hp->solokv_last_fa;

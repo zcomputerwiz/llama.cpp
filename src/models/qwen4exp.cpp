@@ -230,6 +230,12 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
         ml.files.at(w->idx)->read_raw(info, sizeof(info));
 
+        for (float value : info) {
+            if (!(value >= 0.0f && value <= 8704.0f) || value != (float) (uint32_t) value) {
+                throw std::runtime_error("qwen4exp solokv: invalid integer in solokv.info.weight");
+            }
+        }
+
         hparams.solokv_d_slot   = (uint32_t) info[0];
         hparams.solokv_r_dim    = (uint32_t) info[1];
         hparams.solokv_d_abs    = (uint32_t) info[2];
@@ -239,7 +245,11 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         hparams.solokv_qid_rope = (uint32_t) info[6];
         hparams.solokv_qid_abs  = (uint32_t) info[7];
 
-        if (hparams.solokv_d_slot == 0 || hparams.solokv_r_dim == 0 || hparams.solokv_d_abs == 0 ||
+        const auto valid_dim = [](uint32_t dim, uint32_t qid, uint32_t limit) {
+            return dim > 0 && dim <= limit && qid <= 2 && dim % (qid == 2 ? 64 : qid == 1 ? 4 : 2) == 0;
+        };
+        if (!valid_dim(hparams.solokv_r_dim, hparams.solokv_qid_rope, 512) ||
+                !valid_dim(hparams.solokv_d_abs, hparams.solokv_qid_abs, 8192) ||
                 hparams.solokv_d_slot != hparams.solokv_r_dim + hparams.solokv_d_abs) {
             throw std::runtime_error(format("qwen4exp solokv: invalid slot dims d_slot=%u r_dim=%u d_abs=%u",
                     hparams.solokv_d_slot, hparams.solokv_r_dim, hparams.solokv_d_abs));
@@ -255,7 +265,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
             throw std::runtime_error("qwen4exp solokv: model has no full-attention layers");
         }
         if (g_file != hparams.n_head_kv(last_fa) || hd_file != hparams.n_embd_head_k(last_fa) ||
-                hparams.solokv_d_rot == 0 || hparams.solokv_d_rot >= hd_file ||
+                hparams.solokv_d_rot == 0 || hparams.solokv_d_rot > 256 || hparams.solokv_d_rot % 2 != 0 || hparams.solokv_d_rot >= hd_file ||
                 hparams.solokv_d_rot != hparams.n_rot(last_fa)) {
             throw std::runtime_error(format(
                     "qwen4exp solokv: shape mismatch (file G=%u hd=%u d_rot=%u, model G=%u hd=%u d_rot=%u)",
@@ -1239,7 +1249,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->solokv = hparams.is_solokv() && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP;
+    inp->n_group = inp->solokv ? 0 : llm_graph_input_kpool::sel_group(cparams, ubatch);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);

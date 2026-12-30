@@ -111,6 +111,13 @@ def convert(input_path: Path, outfile: Path, n_layer: int, full_attn_interval: i
     qid_rope = _require_quant_id(meta, "quant_rope", quant_mode)
     qid_abs = _require_quant_id(meta, "quant_abs", quant_mode)
 
+    for name, dim, quant, limit in (("block_rope_dims", r_dim, qid_rope, 512), ("d_abs", d_abs, qid_abs, 8192)):
+        alignment = (2, 4, 64)[quant]
+        if not 0 < dim <= limit or dim % alignment != 0:
+            raise ValueError(f"{name} must be a positive multiple of {alignment} up to {limit}")
+    if not 0 < d_rot <= 256 or d_rot % 2 != 0:
+        raise ValueError("d_rot must be a positive even dimension up to 256")
+
     if d_slot != r_dim + d_abs:
         raise ValueError(f"d_slot ({d_slot}) != block_rope_dims ({r_dim}) + d_abs ({d_abs})")
 

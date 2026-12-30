@@ -337,6 +337,11 @@ llama_context::llama_context(
     }
     cparams.yarn_attn_factor *= hparams.rope_attn_factor;
 
+    if (hparams.is_solokv() && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP &&
+            (cparams.rope_freq_scale != 1.0f || cparams.yarn_ext_factor != 0.0f || cparams.yarn_attn_factor != 1.0f)) {
+        throw std::runtime_error("SoloKV requires unscaled RoPE");
+    }
+
     if (cparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
         if (hparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
             cparams.pooling_type = LLAMA_POOLING_TYPE_NONE;

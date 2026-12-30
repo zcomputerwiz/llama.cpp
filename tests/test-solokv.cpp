@@ -1025,14 +1025,14 @@ static bool run_fused_case(int r_dim, int d_abs, int qid_rope, int qid_abs, int 
     return ok;
 }
 
-static bool run_fused_meta_case(int qid_rope, int qid_abs, int n_tokens, bool sparse) {
+static bool run_fused_backend_case(int qid_rope, int qid_abs, int n_tokens, bool sparse, ggml_backend_dev_t device = nullptr) {
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
         return false;
     }
     ggml_backend_dev_t devs[2] = { cpu_dev, cpu_dev };
     solokv_meta_ud ud{ 2 };
-    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(devs, 2, solokv_meta_split_cb, &ud);
+    ggml_backend_dev_t meta_dev = device ? device : ggml_backend_meta_device(devs, 2, solokv_meta_split_cb, &ud);
     ggml_backend_t meta_be = ggml_backend_dev_init(meta_dev, nullptr);
     ggml_backend_buffer_type_t meta_buft = ggml_backend_dev_buffer_type(meta_dev);
 
@@ -1182,16 +1182,23 @@ static bool run_fused_meta_case(int qid_rope, int qid_abs, int n_tokens, bool sp
 
     double max_diff = 0.0;
     for (size_t i = 0; i < ref_out.size(); ++i) {
-        max_diff = std::max(max_diff, std::abs((double) ref_out[i] - meta_out[i]));
+        const double diff = std::abs((double) ref_out[i] - meta_out[i]);
+        max_diff = std::isfinite(diff) ? std::max(max_diff, diff) : INFINITY;
     }
     const bool kv_exact = (ref_kv == meta_kv);
-    const bool ok = (max_diff == 0.0) && kv_exact;
-    printf("test-solokv-fused-meta (q=%d/%d, n_tok=%d, sparse=%d, 2 devs): max_abs_diff = %.6e, kv_exact = %d [%s]\n",
-            qid_rope, qid_abs, n_tokens, (int) sparse, max_diff, (int) kv_exact, ok ? "PASS" : "FAIL");
+    // Vulkan matmuls may round activations and outputs to F16.
+    float peak = 0.0f;
+    for (float v : ref_out) {
+        peak = std::max(peak, std::abs(v));
+    }
+    const bool ok = (max_diff <= (device ? 0.005 * peak : 0.0)) && kv_exact;
+    printf("test-solokv-fused-%s (q=%d/%d, n_tok=%d, sparse=%d): max_abs_diff = %.6e, kv_exact = %d [%s]\n",
+            ggml_backend_dev_name(meta_dev), qid_rope, qid_abs, n_tokens, (int) sparse, max_diff, (int) kv_exact, ok ? "PASS" : "FAIL");
     return ok;
 }
 
 int main() {
+    ggml_backend_load_all();
     bool ok = true;
     ok &= run_case(1, false);
     ok &= run_case(1, true);
@@ -1209,7 +1216,15 @@ int main() {
             ok &= run_fused_case(64,  64, 1, 2, nt, sparse);
         }
     }
-    ok &= run_fused_meta_case(0, 0, 1, false);
-    ok &= run_fused_meta_case(1, 2, 4, true);
+    ok &= run_fused_backend_case(0, 0, 1, false);
+    ok &= run_fused_backend_case(1, 2, 4, true);
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t device = ggml_backend_dev_get(i);
+        const char * name = ggml_backend_dev_name(device);
+        if (std::strncmp(name, "CUDA", 4) == 0 || std::strncmp(name, "Vulkan", 6) == 0) {
+            ok &= run_fused_backend_case(0, 0, 1, false, device);
+            ok &= run_fused_backend_case(1, 2, 4, true, device);
+        }
+    }
     return ok ? 0 : 1;
 }
