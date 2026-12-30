@@ -901,6 +901,64 @@ struct vk_op_lightning_indexer_push_constants {
 
 static_assert(sizeof(vk_op_lightning_indexer_push_constants) <= 128);
 
+struct vk_op_solokv_pack_push_constants {
+    uint32_t kv_size;
+    uint32_t sr_nb1;
+    uint32_t sa_nb1;
+    uint32_t kv_nb1_w;
+    uint32_t r_dim;
+    uint32_t d_abs;
+    uint32_t qid_rope;
+    uint32_t qid_abs;
+    uint32_t off_cr_w;
+    uint32_t off_ca_w;
+    uint32_t off_crs_w;
+    uint32_t off_cas_w;
+    uint32_t slot_i64;
+};
+
+static_assert(sizeof(vk_op_solokv_pack_push_constants) <= 128);
+
+struct vk_op_solokv_score_push_constants {
+    uint32_t d_rot;
+    uint32_t n_kv;
+    uint32_t n_out;
+    uint32_t n_pos_per_embd;
+    uint32_t kv_nb1_w;
+    uint32_t r_dim;
+    uint32_t d_abs;
+    uint32_t flags;
+    uint32_t off_cr_w;
+    uint32_t off_ca_w;
+    uint32_t off_crs_w;
+    uint32_t off_cas_w;
+    uint32_t n_rep;
+    uint32_t n_tokens;
+    float    kq_scale;
+    float    freq_base;
+    uint32_t sec0;
+    uint32_t sec1;
+    uint32_t sec2;
+    uint32_t rope_mode;
+};
+
+static_assert(sizeof(vk_op_solokv_score_push_constants) <= 128);
+
+struct vk_op_solokv_pv_push_constants {
+    uint32_t n_kv;
+    uint32_t n_sel;
+    uint32_t kv_nb1_w;
+    uint32_t d_abs;
+    uint32_t qid_abs;
+    uint32_t off_ca_w;
+    uint32_t off_cas_w;
+    uint32_t n_rep;
+    uint32_t n_tokens;
+    uint32_t has_sel;
+};
+
+static_assert(sizeof(vk_op_solokv_pv_push_constants) <= 128);
+
 struct vk_op_gated_delta_net_push_constants {
     uint32_t H;
     uint32_t n_tokens;

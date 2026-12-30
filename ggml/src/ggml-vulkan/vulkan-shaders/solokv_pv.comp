@@ -1,0 +1,84 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer KvBuf  { uint kv_u32[]; };
+layout(binding = 1) readonly buffer PBuf   { float p_hist[]; };
+layout(binding = 2) readonly buffer SelBuf { int sel_cells[]; };
+layout(binding = 3) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_sel;
+    uint kv_nb1_w;
+    uint d_abs;
+    uint qid_abs;
+    uint off_ca_w;
+    uint off_cas_w;
+    uint n_rep;
+    uint n_tokens;
+    uint has_sel;
+};
+
+float solokv_fp8e4m3_to_f32(uint u) {
+    uint sign = (u & 0x80u) << 24u;
+    uint exp  = (u >> 3u) & 0x0Fu;
+    uint mant = u & 0x07u;
+    if (exp == 0u) {
+        float sub = float(mant) * (1.0 / 512.0);
+        return ((u & 0x80u) != 0u) ? -sub : sub;
+    }
+    return uintBitsToFloat(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
+float solokv_load_elem(uint data_w, uint scale_w, uint d, uint qid) {
+    if (qid == 0u) {
+        uint word = kv_u32[data_w + (d >> 1u)];
+        uint h = ((d & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+        return unpackHalf2x16(h).x;
+    }
+    if (qid == 1u) {
+        float s = unpackHalf2x16(kv_u32[scale_w] & 0xFFFFu).x;
+        uint b = (kv_u32[data_w + (d >> 2u)] >> ((d & 3u) * 8u)) & 0xFFu;
+        return solokv_fp8e4m3_to_f32(b) * s;
+    }
+    uint grp = d >> 6u;
+    uint off = d & 63u;
+    uint sc_word = kv_u32[scale_w + (grp >> 1u)];
+    uint sc16 = ((grp & 1u) != 0u) ? (sc_word >> 16u) : (sc_word & 0xFFFFu);
+    float s = unpackHalf2x16(sc16).x;
+    uint byte_idx = grp * 32u + (off & 31u);
+    uint b = (kv_u32[data_w + (byte_idx >> 2u)] >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+    uint nib = (off < 32u) ? (b & 0x0Fu) : (b >> 4u);
+    return float(int(nib) - 8) * s;
+}
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= d_abs) {
+        return;
+    }
+
+    uint rt  = gl_WorkGroupID.y;
+    uint g   = gl_WorkGroupID.z;
+    uint tok = rt / n_rep;
+    uint rt_total = n_rep * n_tokens;
+
+    uint p_base = (g * rt_total + rt) * n_sel;
+    uint out_idx = (g * rt_total + rt) * d_abs + d;
+
+    float acc = 0.0;
+    for (uint s = 0u; s < n_sel; ++s) {
+        float p = p_hist[p_base + s];
+        if (p == 0.0) {
+            continue;
+        }
+        int cell = (has_sel != 0u) ? sel_cells[tok * n_sel + s] : int(s);
+        if (cell < 0 || uint(cell) >= n_kv) {
+            continue;
+        }
+        uint row_w = uint(cell) * kv_nb1_w;
+        acc += p * solokv_load_elem(row_w + off_ca_w, row_w + off_cas_w, d, qid_abs);
+    }
+    dst[out_idx] = acc;
+}

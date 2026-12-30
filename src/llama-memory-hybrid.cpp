@@ -40,20 +40,27 @@ llama_memory_hybrid::llama_memory_hybrid(
         }
         auto hp = std::make_unique<llama_hparams>(model.hparams);
         const int32_t last_fa = hp->solokv_last_fa;
+        const ggml_solokv_layout lay = ggml_solokv_get_layout(
+                (int32_t) hp->solokv_r_dim,
+                (int32_t) hp->solokv_d_abs,
+                (int32_t) hp->solokv_qid_rope,
+                (int32_t) hp->solokv_qid_abs);
         hp->n_head_kv_arr[last_fa] = 1;
-        hp->n_embd_head_k_full     = hp->solokv_r_dim;
-        hp->n_embd_head_v_full     = hp->solokv_d_abs;
+        hp->n_embd_head_k_full     = (uint32_t) lay.row_bytes;
+        hp->n_embd_head_v_full     = (uint32_t) lay.row_bytes;
+        hp->n_embd_head_k_mla_impl = (uint32_t) lay.row_bytes;
+        hp->n_embd_head_v_mla_impl = (uint32_t) lay.row_bytes;
         hp->rope_type              = LLAMA_ROPE_TYPE_NONE;
-        LLAMA_LOG_INFO("%s: creating SoloKV shared KV cache on layer %d (r_dim=%u, d_abs=%u, size=%u cells)\n",
-                __func__, last_fa, hp->solokv_r_dim, hp->solokv_d_abs, kv_size);
+        LLAMA_LOG_INFO("%s: creating SoloKV packed I8 shared KV cache on layer %d (row_bytes=%d, r_dim=%u, d_abs=%u, qid_rope=%u, qid_abs=%u, size=%u cells)\n",
+                __func__, last_fa, lay.row_bytes, hp->solokv_r_dim, hp->solokv_d_abs, hp->solokv_qid_rope, hp->solokv_qid_abs, kv_size);
         return hp;
     }()),
     mem_attn(new llama_kv_cache(
         model,
         no_alloc,
         hparams_attn ? *hparams_attn : model.hparams,
-        type_k,
-        type_v,
+        hparams_attn ? GGML_TYPE_I8 : type_k,
+        hparams_attn ? GGML_TYPE_I8 : type_v,
         hparams_attn ? false : v_trans,
         offload,
         unified,

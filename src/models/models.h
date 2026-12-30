@@ -3318,13 +3318,13 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         llm_graph_input_solokv * build_inp_solokv(llm_graph_input_attn_kv * inp_attn);
 
-        // SoloKV graph-op dual-path attention: absorbed historical shared slot + exact causal current ubatch
+        // SoloKV fused dual-path attention: packed shared slot + exact causal current ubatch
         ggml_tensor * build_attn_solokv(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
-                    ggml_tensor * sel,
+                    ggml_tensor * sel_cells,
                           float   kq_scale,
                             int   il);
 

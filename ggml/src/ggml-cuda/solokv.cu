@@ -1,0 +1,566 @@
+#include "solokv.cuh"
+
+#include <cmath>
+#include <cstdint>
+
+static __device__ __forceinline__ float solokv_fp16_to_f32(uint16_t bits) {
+    half h;
+    *reinterpret_cast<uint16_t *>(&h) = bits;
+    return __half2float(h);
+}
+
+static __device__ __forceinline__ uint16_t solokv_f32_to_fp16(float x) {
+    const half h = __float2half_rn(x);
+    return *reinterpret_cast<const uint16_t *>(&h);
+}
+
+static __device__ __forceinline__ uint16_t solokv_load_u16(const uint8_t * ptr) {
+    return (uint16_t) ptr[0] | ((uint16_t) ptr[1] << 8);
+}
+
+static __device__ __forceinline__ void solokv_store_u16(uint8_t * ptr, uint16_t v) {
+    ptr[0] = (uint8_t) (v & 0xFFu);
+    ptr[1] = (uint8_t) ((v >> 8) & 0xFFu);
+}
+
+// IEEE-754 RNE software FP8 e4m3fn so sm_86/sm_89/sm_90/sm_120 match CPU identically
+static __device__ __forceinline__ uint8_t solokv_f32_to_fp8e4m3(float x) {
+    const float xc = fminf(fmaxf(x, -448.0f), 448.0f);
+    const uint32_t bits = __float_as_uint(xc);
+    const uint32_t sign = ((bits >> 31) & 1u) << 7;
+    const float ax = fabsf(xc);
+    const uint32_t abits = __float_as_uint(ax);
+    const int32_t f_exp = (int32_t) ((abits >> 23) & 0xFFu);
+    const uint32_t f_mant = abits & 0x7FFFFFu;
+    const int32_t sub_q = (int32_t) rintf(ax * 512.0f);
+    const uint32_t odd = (f_mant >> 20) & 1u;
+    const uint32_t m_rounded = f_mant + 0x7FFFFu + odd;
+    const int32_t carry = (int32_t) (m_rounded >> 23);
+    const int32_t e_fp8 = (f_exp - 120) + carry;
+    const int32_t m_fp8 = (int32_t) ((m_rounded >> 20) & 0x7u);
+    int32_t norm_byte = (e_fp8 << 3) | m_fp8;
+    norm_byte = max(0, min(0x7E, norm_byte));
+    const int32_t mag = (ax < 0.015625f) ? sub_q : norm_byte;
+    return (uint8_t) (sign | (uint32_t) mag);
+}
+
+static __device__ __forceinline__ float solokv_fp8e4m3_to_f32(uint8_t u) {
+    const uint32_t sign = ((uint32_t) u & 0x80u) << 24;
+    const uint32_t exp  = ((uint32_t) u >> 3) & 0x0Fu;
+    const uint32_t mant = (uint32_t) u & 0x07u;
+    if (exp == 0) {
+        const float sub = (float) mant * (1.0f / 512.0f);
+        return (u & 0x80u) ? -sub : sub;
+    }
+    const uint32_t bits = sign | ((exp + 120u) << 23) | (mant << 20);
+    return __uint_as_float(bits);
+}
+
+static __device__ __forceinline__ float solokv_load_elem_dev(
+        const uint8_t * data, const uint8_t * scale, int32_t d, int32_t qid) {
+    if (qid == 0) {
+        return solokv_fp16_to_f32(solokv_load_u16(data + (size_t) d * 2));
+    }
+    if (qid == 1) {
+        const float s = solokv_fp16_to_f32(solokv_load_u16(scale));
+        return solokv_fp8e4m3_to_f32(data[d]) * s;
+    }
+    const int32_t grp = d / 64;
+    const int32_t off = d % 64;
+    const float s = solokv_fp16_to_f32(solokv_load_u16(scale + (size_t) grp * 2));
+    const uint8_t b = data[(size_t) grp * 32 + (off & 31)];
+    const int32_t nib = (off < 32) ? (int32_t) (b & 0x0Fu) : (int32_t) (b >> 4);
+    return (float) (nib - 8) * s;
+}
+
+static __device__ void solokv_pack_slice_dev(
+        const float * src, uint8_t * dst_data, uint8_t * dst_scale,
+        int32_t dim, int32_t qid, float * smem) {
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+
+    if (qid == 0) {
+        for (int32_t d = tid; d < dim; d += nthreads) {
+            const float v = fminf(fmaxf(src[d], -65504.0f), 65504.0f);
+            solokv_store_u16(dst_data + (size_t) d * 2, solokv_f32_to_fp16(v));
+        }
+        return;
+    }
+
+    if (qid == 1) {
+        float local_max = 1e-8f;
+        for (int32_t d = tid; d < dim; d += nthreads) {
+            local_max = fmaxf(local_max, fabsf(src[d]));
+        }
+        smem[tid] = local_max;
+        __syncthreads();
+        for (int offset = nthreads / 2; offset > 0; offset >>= 1) {
+            if (tid < offset) {
+                smem[tid] = fmaxf(smem[tid], smem[tid + offset]);
+            }
+            __syncthreads();
+        }
+        const uint16_t sc16 = solokv_f32_to_fp16(smem[0] / 448.0f);
+        if (tid == 0) {
+            solokv_store_u16(dst_scale, sc16);
+        }
+        const float inv_s = 1.0f / fmaxf(solokv_fp16_to_f32(sc16), 1e-12f);
+        for (int32_t d = tid; d < dim; d += nthreads) {
+            dst_data[d] = solokv_f32_to_fp8e4m3(src[d] * inv_s);
+        }
+        __syncthreads();
+        return;
+    }
+
+    // int4_g64: process 4 groups of 64 per iteration (blockDim.x == 256)
+    const int32_t n_grp = dim / 64;
+    const int grp_local = tid >> 6;
+    const int j = tid & 63;
+    const int n_grp_iter = nthreads >> 6;
+
+    for (int32_t g0 = 0; g0 < n_grp; g0 += n_grp_iter) {
+        const int32_t g = g0 + grp_local;
+        const bool active = (g < n_grp);
+        float v = 0.0f;
+        if (active) {
+            v = src[(size_t) g * 64 + j];
+            smem[tid] = fabsf(v);
+        } else {
+            smem[tid] = 0.0f;
+        }
+        __syncthreads();
+
+        for (int offset = 32; offset > 0; offset >>= 1) {
+            if (j < offset) {
+                smem[tid] = fmaxf(smem[tid], smem[tid + offset]);
+            }
+            __syncthreads();
+        }
+
+        if (active && j < 32) {
+            const float amax = fmaxf(smem[grp_local * 64], 1e-8f);
+            const uint16_t sc16 = solokv_f32_to_fp16(amax / 7.0f);
+            if (j == 0) {
+                solokv_store_u16(dst_scale + (size_t) g * 2, sc16);
+            }
+            const float inv_s = 1.0f / fmaxf(solokv_fp16_to_f32(sc16), 1e-12f);
+            const float v_lo = src[(size_t) g * 64 + j];
+            const float v_hi = src[(size_t) g * 64 + j + 32];
+            int32_t q_lo = (int32_t) rintf(v_lo * inv_s);
+            int32_t q_hi = (int32_t) rintf(v_hi * inv_s);
+            q_lo = max(-7, min(7, q_lo)) + 8;
+            q_hi = max(-7, min(7, q_hi)) + 8;
+            dst_data[(size_t) g * 32 + j] = (uint8_t) (q_lo | (q_hi << 4));
+        }
+        __syncthreads();
+    }
+}
+
+static __global__ void solokv_pack_f32_kernel(
+        const float * __restrict__ stage_r,
+        const float * __restrict__ stage_a,
+        const void  * __restrict__ slot_idxs,
+        uint8_t     * __restrict__ kv_buf,
+        int64_t kv_size,
+        size_t  sr_nb1,
+        size_t  sa_nb1,
+        size_t  kv_nb1,
+        int32_t r_dim,
+        int32_t d_abs,
+        int32_t qid_rope,
+        int32_t qid_abs,
+        int32_t off_cr,
+        int32_t off_ca,
+        int32_t off_crs,
+        int32_t off_cas,
+        bool    slot_i64) {
+    __shared__ float smem[256];
+
+    const int64_t t = blockIdx.x;
+    const int64_t slot = slot_i64
+            ? static_cast<const int64_t *>(slot_idxs)[t]
+            : (int64_t) static_cast<const int32_t *>(slot_idxs)[t];
+    if (slot < 0 || slot >= kv_size) {
+        return;
+    }
+
+    uint8_t * row = kv_buf + (size_t) slot * kv_nb1;
+    const float * sr = reinterpret_cast<const float *>(reinterpret_cast<const uint8_t *>(stage_r) + (size_t) t * sr_nb1);
+    const float * sa = reinterpret_cast<const float *>(reinterpret_cast<const uint8_t *>(stage_a) + (size_t) t * sa_nb1);
+
+    solokv_pack_slice_dev(sr, row + off_cr, row + off_crs, r_dim, qid_rope, smem);
+    solokv_pack_slice_dev(sa, row + off_ca, row + off_cas, d_abs, qid_abs, smem);
+}
+
+static __global__ void solokv_score_f32_kernel(
+        const uint8_t * __restrict__ kv_buf,
+        const float   * __restrict__ q_rot,
+        const float   * __restrict__ q_tilde,
+        const void    * __restrict__ dk_rope,
+        const int32_t * __restrict__ kv_pos,
+        const int32_t * __restrict__ sel_cells,
+        float         * __restrict__ dst,
+        int64_t d_rot,
+        int64_t n_kv,
+        int64_t n_out,
+        int64_t n_pos_per_embd,
+        size_t  kv_nb1,
+        size_t  qr_nb1, size_t qr_nb2,
+        size_t  qt_nb1, size_t qt_nb2,
+        size_t  dk_nb1, size_t dk_nb2,
+        size_t  dst_nb1, size_t dst_nb2,
+        int32_t r_dim,
+        int32_t d_abs,
+        int32_t qid_rope,
+        int32_t qid_abs,
+        int32_t off_cr,
+        int32_t off_ca,
+        int32_t off_crs,
+        int32_t off_cas,
+        int32_t n_rep,
+        int32_t n_tokens,
+        float   kq_scale,
+        float   freq_base,
+        int32_t sec0,
+        int32_t sec1,
+        int32_t sec2,
+        int32_t rope_mode,
+        bool    dk_f16) {
+    extern __shared__ float smem[];
+    float * c_rope = smem;
+    float * k_pre  = c_rope + r_dim;
+    float * k_rot  = k_pre  + d_rot;
+    float * s_red  = k_rot  + d_rot;
+
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+    const int64_t s   = blockIdx.x;
+    const int64_t tok = blockIdx.y;
+    const int64_t g   = blockIdx.z;
+
+    const int32_t cell = sel_cells ? sel_cells[tok * n_out + s] : (int32_t) s;
+    if (cell < 0 || cell >= n_kv) {
+        for (int32_t r = tid; r < n_rep; r += nthreads) {
+            float * out_ptr = reinterpret_cast<float *>(
+                reinterpret_cast<uint8_t *>(dst) + (size_t) g * dst_nb2 + (size_t) (tok * n_rep + r) * dst_nb1);
+            out_ptr[s] = -INFINITY;
+        }
+        return;
+    }
+
+    const uint8_t * row = kv_buf + (size_t) cell * kv_nb1;
+    for (int32_t i = tid; i < r_dim; i += nthreads) {
+        c_rope[i] = solokv_load_elem_dev(row + off_cr, row + off_crs, i, qid_rope);
+    }
+    __syncthreads();
+
+    const uint8_t * dk_g = static_cast<const uint8_t *>(dk_rope) + (size_t) g * dk_nb2;
+    for (int64_t d = tid; d < d_rot; d += nthreads) {
+        float acc = 0.0f;
+        if (dk_f16) {
+            const uint8_t * dk_row = dk_g + (size_t) d * dk_nb1;
+            for (int32_t i = 0; i < r_dim; ++i) {
+                acc += solokv_fp16_to_f32(solokv_load_u16(dk_row + (size_t) i * 2)) * c_rope[i];
+            }
+        } else {
+            const float * dk_row = reinterpret_cast<const float *>(dk_g + (size_t) d * dk_nb1);
+            for (int32_t i = 0; i < r_dim; ++i) {
+                acc += dk_row[i] * c_rope[i];
+            }
+        }
+        k_pre[d] = acc;
+    }
+    __syncthreads();
+
+    const int32_t half = (int32_t) (d_rot / 2);
+    const int32_t pt = kv_pos[cell];
+    const int32_t py = (n_pos_per_embd >= 4) ? kv_pos[n_kv + cell] : pt;
+    const int32_t px = (n_pos_per_embd >= 4) ? kv_pos[2 * n_kv + cell] : pt;
+    const bool is_imrope = (rope_mode == GGML_ROPE_TYPE_IMROPE);
+    const bool is_mrope  = (rope_mode == GGML_ROPE_TYPE_MROPE);
+    const bool is_neox   = (rope_mode & GGML_ROPE_TYPE_NEOX) != 0;
+    const int32_t sect_dims = sec0 + sec1 + sec2;
+
+    for (int32_t i = tid; i < half; i += nthreads) {
+        const int32_t sector = (sect_dims > 0) ? (i % sect_dims) : i;
+        int32_t p = pt;
+        if (is_imrope) {
+            if ((sector % 3) == 1 && sector < 3 * sec1) {
+                p = py;
+            } else if ((sector % 3) == 2 && sector < 3 * sec2) {
+                p = px;
+            }
+        } else if (is_mrope) {
+            if (sector < sec0) {
+                p = pt;
+            } else if (sector < sec0 + sec1) {
+                p = py;
+            } else if (sector < sec0 + sec1 + sec2) {
+                p = px;
+            }
+        }
+        const float theta = (float) p * powf(freq_base, -2.0f * (float) i / (float) d_rot);
+        const float c = cosf(theta);
+        const float sn = sinf(theta);
+        if (is_neox || is_imrope || is_mrope) {
+            const float x0 = k_pre[i];
+            const float x1 = k_pre[i + half];
+            k_rot[i]        = x0 * c - x1 * sn;
+            k_rot[i + half] = x0 * sn + x1 * c;
+        } else {
+            const float x0 = k_pre[2 * i];
+            const float x1 = k_pre[2 * i + 1];
+            k_rot[2 * i]     = x0 * c - x1 * sn;
+            k_rot[2 * i + 1] = x0 * sn + x1 * c;
+        }
+    }
+    __syncthreads();
+
+    // process up to 8 rep heads per pass so C_abs[cell] is decoded only once for typical GQA
+    constexpr int MAX_CHUNK = 8;
+    const uint8_t * qr_g = reinterpret_cast<const uint8_t *>(q_rot)   + (size_t) g * qr_nb2;
+    const uint8_t * qt_g = reinterpret_cast<const uint8_t *>(q_tilde) + (size_t) g * qt_nb2;
+    uint8_t * dst_g = reinterpret_cast<uint8_t *>(dst) + (size_t) g * dst_nb2;
+
+    for (int32_t r0 = 0; r0 < n_rep; r0 += MAX_CHUNK) {
+        const int32_t r_cnt = min(MAX_CHUNK, n_rep - r0);
+        float acc_r[MAX_CHUNK];
+        float acc_a[MAX_CHUNK];
+#pragma unroll
+        for (int k = 0; k < MAX_CHUNK; ++k) {
+            acc_r[k] = 0.0f;
+            acc_a[k] = 0.0f;
+        }
+
+        for (int64_t d = tid; d < d_rot; d += nthreads) {
+            const float kv = k_rot[d];
+            for (int k = 0; k < r_cnt; ++k) {
+                const float * qr = reinterpret_cast<const float *>(qr_g + (size_t) (tok * n_rep + r0 + k) * qr_nb1);
+                acc_r[k] += qr[d] * kv;
+            }
+        }
+
+        for (int32_t d = tid; d < d_abs; d += nthreads) {
+            const float cv = solokv_load_elem_dev(row + off_ca, row + off_cas, d, qid_abs);
+            for (int k = 0; k < r_cnt; ++k) {
+                const float * qt = reinterpret_cast<const float *>(qt_g + (size_t) (tok * n_rep + r0 + k) * qt_nb1);
+                acc_a[k] += qt[d] * cv;
+            }
+        }
+
+        for (int k = 0; k < r_cnt; ++k) {
+            s_red[tid] = acc_r[k] * kq_scale + acc_a[k];
+            __syncthreads();
+            for (int offset = nthreads / 2; offset > 0; offset >>= 1) {
+                if (tid < offset) {
+                    s_red[tid] += s_red[tid + offset];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                float * out_ptr = reinterpret_cast<float *>(dst_g + (size_t) (tok * n_rep + r0 + k) * dst_nb1);
+                out_ptr[s] = s_red[0];
+            }
+            __syncthreads();
+        }
+    }
+}
+
+static __global__ void solokv_pv_f32_kernel(
+        const uint8_t * __restrict__ kv_buf,
+        const float   * __restrict__ p_hist,
+        const int32_t * __restrict__ sel_cells,
+        float         * __restrict__ dst,
+        int64_t n_kv,
+        int64_t n_sel,
+        size_t  kv_nb1,
+        size_t  p_nb1, size_t p_nb2,
+        size_t  dst_nb1, size_t dst_nb2,
+        int32_t d_abs,
+        int32_t qid_abs,
+        int32_t off_ca,
+        int32_t off_cas,
+        int32_t n_rep) {
+    const int32_t d = (int32_t) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (d >= d_abs) {
+        return;
+    }
+
+    const int64_t rt  = blockIdx.y;
+    const int64_t g   = blockIdx.z;
+    const int64_t tok = rt / n_rep;
+
+    const float * p_row = reinterpret_cast<const float *>(
+        reinterpret_cast<const uint8_t *>(p_hist) + (size_t) g * p_nb2 + (size_t) rt * p_nb1);
+    float * out_row = reinterpret_cast<float *>(
+        reinterpret_cast<uint8_t *>(dst) + (size_t) g * dst_nb2 + (size_t) rt * dst_nb1);
+
+    float acc = 0.0f;
+    for (int64_t s = 0; s < n_sel; ++s) {
+        const float p = p_row[s];
+        if (p == 0.0f) {
+            continue;
+        }
+        const int32_t cell = sel_cells ? sel_cells[tok * n_sel + s] : (int32_t) s;
+        if (cell < 0 || cell >= n_kv) {
+            continue;
+        }
+        const uint8_t * row = kv_buf + (size_t) cell * kv_nb1;
+        acc += p * solokv_load_elem_dev(row + off_ca, row + off_cas, d, qid_abs);
+    }
+    out_row[d] = acc;
+}
+
+void ggml_cuda_solokv_pack(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * stage_r   = dst->src[0];
+    const ggml_tensor * stage_a   = dst->src[1];
+    const ggml_tensor * slot_idxs = dst->src[2];
+    ggml_tensor * kv_buf          = dst->src[3];
+
+    const int32_t r_dim    = ggml_get_op_params_i32(dst, 0);
+    const int32_t d_abs    = ggml_get_op_params_i32(dst, 1);
+    const int32_t qid_rope = ggml_get_op_params_i32(dst, 2);
+    const int32_t qid_abs  = ggml_get_op_params_i32(dst, 3);
+    const int32_t off_cr   = ggml_get_op_params_i32(dst, 4);
+    const int32_t off_ca   = ggml_get_op_params_i32(dst, 5);
+    const int32_t off_crs  = ggml_get_op_params_i32(dst, 6);
+    const int32_t off_cas  = ggml_get_op_params_i32(dst, 7);
+
+    const int64_t n_tokens = stage_r->ne[1];
+    if (n_tokens <= 0) {
+        return;
+    }
+
+    solokv_pack_f32_kernel<<<(uint32_t) n_tokens, 256, 0, ctx.stream()>>>(
+        static_cast<const float *>(stage_r->data),
+        static_cast<const float *>(stage_a->data),
+        slot_idxs->data,
+        static_cast<uint8_t *>(kv_buf->data),
+        kv_buf->ne[1],
+        stage_r->nb[1],
+        stage_a->nb[1],
+        kv_buf->nb[1],
+        r_dim, d_abs, qid_rope, qid_abs,
+        off_cr, off_ca, off_crs, off_cas,
+        slot_idxs->type == GGML_TYPE_I64);
+}
+
+void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * kv_buf    = dst->src[0];
+    const ggml_tensor * q_rot     = dst->src[1];
+    const ggml_tensor * q_tilde   = dst->src[2];
+    const ggml_tensor * dk_rope   = dst->src[3];
+    const ggml_tensor * kv_pos    = dst->src[4];
+    const ggml_tensor * sel_cells = dst->src[5];
+
+    const int32_t r_dim     = ggml_get_op_params_i32(dst, 0);
+    const int32_t d_abs     = ggml_get_op_params_i32(dst, 1);
+    const int32_t qid_rope  = ggml_get_op_params_i32(dst, 2);
+    const int32_t qid_abs   = ggml_get_op_params_i32(dst, 3);
+    const int32_t off_cr    = ggml_get_op_params_i32(dst, 4);
+    const int32_t off_ca    = ggml_get_op_params_i32(dst, 5);
+    const int32_t off_crs   = ggml_get_op_params_i32(dst, 6);
+    const int32_t off_cas   = ggml_get_op_params_i32(dst, 7);
+    const int32_t n_rep     = ggml_get_op_params_i32(dst, 8);
+    const int32_t n_tokens  = ggml_get_op_params_i32(dst, 9);
+    const float   kq_scale  = ggml_get_op_params_f32(dst, 10);
+    const float   freq_base = ggml_get_op_params_f32(dst, 11);
+    const int32_t sec0      = ggml_get_op_params_i32(dst, 12);
+    const int32_t sec1      = ggml_get_op_params_i32(dst, 13);
+    const int32_t sec2      = ggml_get_op_params_i32(dst, 14);
+    const int32_t rope_mode = ggml_get_op_params_i32(dst, 15);
+
+    const int64_t d_rot = q_rot->ne[0];
+    const int64_t g_cnt = q_rot->ne[2];
+    const int64_t n_kv  = kv_buf->ne[1];
+    const int64_t n_out = dst->ne[0];
+    if (n_out <= 0 || n_tokens <= 0 || g_cnt <= 0) {
+        return;
+    }
+
+    const int block_size = 128;
+    const size_t smem_bytes = (size_t) (r_dim + 2 * d_rot + block_size) * sizeof(float);
+    const dim3 grid((uint32_t) n_out, (uint32_t) n_tokens, (uint32_t) g_cnt);
+
+    solokv_score_f32_kernel<<<grid, block_size, smem_bytes, ctx.stream()>>>(
+        static_cast<const uint8_t *>(kv_buf->data),
+        static_cast<const float *>(q_rot->data),
+        static_cast<const float *>(q_tilde->data),
+        dk_rope->data,
+        static_cast<const int32_t *>(kv_pos->data),
+        sel_cells ? static_cast<const int32_t *>(sel_cells->data) : nullptr,
+        static_cast<float *>(dst->data),
+        d_rot, n_kv, n_out, kv_pos->ne[0] / n_kv,
+        kv_buf->nb[1],
+        q_rot->nb[1], q_rot->nb[2],
+        q_tilde->nb[1], q_tilde->nb[2],
+        dk_rope->nb[1], dk_rope->nb[2],
+        dst->nb[1], dst->nb[2],
+        r_dim, d_abs, qid_rope, qid_abs,
+        off_cr, off_ca, off_crs, off_cas,
+        n_rep, n_tokens, kq_scale, freq_base,
+        sec0, sec1, sec2, rope_mode,
+        dk_rope->type == GGML_TYPE_F16);
+}
+
+void ggml_cuda_solokv_pv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * kv_buf    = dst->src[0];
+    const ggml_tensor * p_hist    = dst->src[1];
+    const ggml_tensor * sel_cells = dst->src[2];
+
+    const int32_t d_abs   = ggml_get_op_params_i32(dst, 0);
+    const int32_t qid_abs = ggml_get_op_params_i32(dst, 1);
+    const int32_t off_ca  = ggml_get_op_params_i32(dst, 2);
+    const int32_t off_cas = ggml_get_op_params_i32(dst, 3);
+    const int32_t n_rep   = ggml_get_op_params_i32(dst, 4);
+
+    const int64_t rt_cnt = p_hist->ne[1];
+    const int64_t g_cnt  = p_hist->ne[2];
+    const int64_t n_kv   = kv_buf->ne[1];
+    const int64_t n_sel  = p_hist->ne[0];
+    if (d_abs <= 0 || rt_cnt <= 0 || g_cnt <= 0) {
+        return;
+    }
+
+    const int block_size = 128;
+    const dim3 grid((uint32_t) ((d_abs + block_size - 1) / block_size), (uint32_t) rt_cnt, (uint32_t) g_cnt);
+
+    solokv_pv_f32_kernel<<<grid, block_size, 0, ctx.stream()>>>(
+        static_cast<const uint8_t *>(kv_buf->data),
+        static_cast<const float *>(p_hist->data),
+        sel_cells ? static_cast<const int32_t *>(sel_cells->data) : nullptr,
+        static_cast<float *>(dst->data),
+        n_kv, n_sel,
+        kv_buf->nb[1],
+        p_hist->nb[1], p_hist->nb[2],
+        dst->nb[1], dst->nb[2],
+        d_abs, qid_abs, off_ca, off_cas, n_rep);
+}
+
+bool ggml_cuda_solokv_supported(const ggml_tensor * op) {
+    switch (op->op) {
+        case GGML_OP_SOLOKV_PACK:
+            return op->src[0] && op->src[1] && op->src[2] && op->src[3] &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   (op->src[2]->type == GGML_TYPE_I64 || op->src[2]->type == GGML_TYPE_I32) &&
+                   op->src[3]->type == GGML_TYPE_I8;
+        case GGML_OP_SOLOKV_SCORE:
+            return op->src[0] && op->src[1] && op->src[2] && op->src[3] && op->src[4] &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_I8 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_F32 &&
+                   (op->src[3]->type == GGML_TYPE_F16 || op->src[3]->type == GGML_TYPE_F32) &&
+                   op->src[4]->type == GGML_TYPE_I32 &&
+                   (!op->src[5] || op->src[5]->type == GGML_TYPE_I32);
+        case GGML_OP_SOLOKV_PV:
+            return op->src[0] && op->src[1] &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_I8 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   (!op->src[2] || op->src[2]->type == GGML_TYPE_I32);
+        default:
+            return false;
+    }
+}

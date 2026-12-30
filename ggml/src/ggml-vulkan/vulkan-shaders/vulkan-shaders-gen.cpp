@@ -1030,6 +1030,10 @@ void process_shaders() {
         string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict, fp16);
     }
 
+    string_to_spv("solokv_pack_f32",  "solokv_pack.comp",  base_dict);
+    string_to_spv("solokv_score_f32", "solokv_score.comp", base_dict);
+    string_to_spv("solokv_pv_f32",    "solokv_pv.comp",    base_dict);
+
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 
     string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));

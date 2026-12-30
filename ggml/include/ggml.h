@@ -417,6 +417,9 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_SOLOKV_PACK,
+        GGML_OP_SOLOKV_SCORE,
+        GGML_OP_SOLOKV_PV,
 
         GGML_OP_UNARY,
 
@@ -2549,6 +2552,68 @@ extern "C" {
             struct ggml_tensor  * k,
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
+
+    // SoloKV (DELOS) 16-byte-aligned packed shared-KV row layout (quant ids: 0=fp16, 1=fp8_e4m3fn, 2=int4_g64)
+    struct ggml_solokv_layout {
+        int32_t r_dim;
+        int32_t d_abs;
+        int32_t qid_rope;
+        int32_t qid_abs;
+        int32_t off_cr;
+        int32_t off_ca;
+        int32_t off_crs;
+        int32_t off_cas;
+        int32_t row_bytes;
+    };
+
+    GGML_API struct ggml_solokv_layout ggml_solokv_get_layout(
+            int32_t r_dim,
+            int32_t d_abs,
+            int32_t qid_rope,
+            int32_t qid_abs);
+
+    // Pack and scatter stage_r [r_dim, n_tokens] + stage_a [d_abs, n_tokens] into kv_buf [row_bytes, kv_size] at slot_idxs [n_tokens].
+    GGML_API struct ggml_tensor * ggml_solokv_pack(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * kv_buf,
+            struct ggml_tensor  * stage_r,
+            struct ggml_tensor  * stage_a,
+            struct ggml_tensor  * slot_idxs,
+            int32_t               qid_rope,
+            int32_t               qid_abs);
+
+    // Fused historical SoloKV score: rotary C_rope @ D_k_rope + RoPE + absorbed C_abs @ q_tilde.
+    // sel_cells [n_sel, n_tokens] (I32) may be NULL to score all [0..n_kv) rows.
+    GGML_API struct ggml_tensor * ggml_solokv_score(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * kv_buf,
+            struct ggml_tensor  * q_rot,
+            struct ggml_tensor  * q_tilde,
+            struct ggml_tensor  * dk_rope,
+            struct ggml_tensor  * kv_pos,
+            struct ggml_tensor  * sel_cells,
+            int32_t               r_dim,
+            int32_t               d_abs,
+            int32_t               qid_rope,
+            int32_t               qid_abs,
+            int32_t               n_rep,
+            float                 kq_scale,
+            float                 rope_freq_base,
+            const int32_t         rope_sections[3],
+            int32_t               rope_mode);
+
+    // Fused historical SoloKV value accumulation: p_hist @ C_abs -> [d_abs, n_rep * n_tokens, g].
+    GGML_API struct ggml_tensor * ggml_solokv_pv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * kv_buf,
+            struct ggml_tensor  * p_hist,
+            struct ggml_tensor  * sel_cells,
+            int32_t               d_abs,
+            int32_t               qid_abs,
+            int32_t               off_ca,
+            int32_t               off_cas,
+            int32_t               n_rep,
+            int32_t               n_tokens);
 
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)

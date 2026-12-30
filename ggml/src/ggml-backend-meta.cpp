@@ -1308,6 +1308,8 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
             } else if (tensor->op == GGML_OP_SET_ROWS) {
                 GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
+            } else if (tensor->op == GGML_OP_SOLOKV_PACK) {
+                GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
             } else if (tensor->op == GGML_OP_SET || tensor->op == GGML_OP_ACC) {
                 GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_NONE);
             }
@@ -1512,6 +1514,34 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             } break;
             case GGML_OP_LIGHTNING_INDEXER: {
                 split_state = handle_lightning_indexer(src_ss);
+            } break;
+            case GGML_OP_SOLOKV_PACK: {
+                for (size_t i = 0; i < 4; i++) {
+                    GGML_ASSERT(src_ss[i].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                }
+                split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+            } break;
+            case GGML_OP_SOLOKV_SCORE: {
+                GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                GGML_ASSERT(tensor->src[5] == nullptr || src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                if (src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                        src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                        src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+                } else {
+                    GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_2 &&
+                                split_states_equal(src_ss[1], src_ss[2]) &&
+                                split_states_equal(src_ss[1], src_ss[3]));
+                    split_state = src_ss[1];
+                }
+            } break;
+            case GGML_OP_SOLOKV_PV: {
+                GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                GGML_ASSERT(tensor->src[2] == nullptr || src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                GGML_ASSERT(src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED ||
+                            src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_2);
+                split_state = src_ss[1];
             } break;
             case GGML_OP_DSV4_HC_COMB:
             case GGML_OP_DSV4_HC_PRE:

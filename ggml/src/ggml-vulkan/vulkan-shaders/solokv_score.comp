@@ -1,0 +1,214 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer KvBuf     { uint kv_u32[]; };
+layout(binding = 1) readonly buffer QRotBuf   { float q_rot[]; };
+layout(binding = 2) readonly buffer QTildeBuf { float q_tilde[]; };
+layout(binding = 3) readonly buffer DkBuf     { uint dk_u32[]; };
+layout(binding = 4) readonly buffer PosBuf    { int kv_pos[]; };
+layout(binding = 5) readonly buffer SelBuf    { int sel_cells[]; };
+layout(binding = 6) writeonly buffer DstBuf   { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint d_rot;
+    uint n_kv;
+    uint n_out;
+    uint n_pos_per_embd;
+    uint kv_nb1_w;
+    uint r_dim;
+    uint d_abs;
+    uint flags;
+    uint off_cr_w;
+    uint off_ca_w;
+    uint off_crs_w;
+    uint off_cas_w;
+    uint n_rep;
+    uint n_tokens;
+    float kq_scale;
+    float freq_base;
+    uint sec0;
+    uint sec1;
+    uint sec2;
+    uint rope_mode;
+};
+
+shared float c_rope[512];
+shared float k_pre[256];
+shared float k_rot[256];
+shared float s_red[128];
+
+float solokv_fp8e4m3_to_f32(uint u) {
+    uint sign = (u & 0x80u) << 24u;
+    uint exp  = (u >> 3u) & 0x0Fu;
+    uint mant = u & 0x07u;
+    if (exp == 0u) {
+        float sub = float(mant) * (1.0 / 512.0);
+        return ((u & 0x80u) != 0u) ? -sub : sub;
+    }
+    return uintBitsToFloat(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
+float solokv_load_elem(uint data_w, uint scale_w, uint d, uint qid) {
+    if (qid == 0u) {
+        uint word = kv_u32[data_w + (d >> 1u)];
+        uint h = ((d & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+        return unpackHalf2x16(h).x;
+    }
+    if (qid == 1u) {
+        float s = unpackHalf2x16(kv_u32[scale_w] & 0xFFFFu).x;
+        uint b = (kv_u32[data_w + (d >> 2u)] >> ((d & 3u) * 8u)) & 0xFFu;
+        return solokv_fp8e4m3_to_f32(b) * s;
+    }
+    uint grp = d >> 6u;
+    uint off = d & 63u;
+    uint sc_word = kv_u32[scale_w + (grp >> 1u)];
+    uint sc16 = ((grp & 1u) != 0u) ? (sc_word >> 16u) : (sc_word & 0xFFFFu);
+    float s = unpackHalf2x16(sc16).x;
+    uint byte_idx = grp * 32u + (off & 31u);
+    uint b = (kv_u32[data_w + (byte_idx >> 2u)] >> ((byte_idx & 3u) * 8u)) & 0xFFu;
+    uint nib = (off < 32u) ? (b & 0x0Fu) : (b >> 4u);
+    return float(int(nib) - 8) * s;
+}
+
+float solokv_load_dk(uint elem, bool dk_f16) {
+    if (dk_f16) {
+        uint word = dk_u32[elem >> 1u];
+        uint h = ((elem & 1u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+        return unpackHalf2x16(h).x;
+    }
+    return uintBitsToFloat(dk_u32[elem]);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint s   = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint g   = gl_WorkGroupID.z;
+
+    uint qid_rope = flags & 0xFu;
+    uint qid_abs  = (flags >> 4u) & 0xFu;
+    bool dk_f16   = ((flags >> 8u) & 1u) != 0u;
+    bool has_sel  = ((flags >> 9u) & 1u) != 0u;
+
+    uint rt_total = n_rep * n_tokens;
+    uint dst_nb1 = n_out;
+    uint dst_nb2 = n_out * rt_total;
+
+    int cell = has_sel ? sel_cells[tok * n_out + s] : int(s);
+    if (cell < 0 || uint(cell) >= n_kv) {
+        float ninf = uintBitsToFloat(0xFF800000u);
+        for (uint r = tid; r < n_rep; r += 128u) {
+            dst[g * dst_nb2 + (tok * n_rep + r) * dst_nb1 + s] = ninf;
+        }
+        return;
+    }
+
+    uint row_w = uint(cell) * kv_nb1_w;
+    for (uint i = tid; i < r_dim; i += 128u) {
+        c_rope[i] = solokv_load_elem(row_w + off_cr_w, row_w + off_crs_w, i, qid_rope);
+    }
+    barrier();
+
+    uint dk_g = g * r_dim * d_rot;
+    for (uint d = tid; d < d_rot; d += 128u) {
+        float acc = 0.0;
+        uint dk_row = dk_g + d * r_dim;
+        for (uint i = 0u; i < r_dim; ++i) {
+            acc += solokv_load_dk(dk_row + i, dk_f16) * c_rope[i];
+        }
+        k_pre[d] = acc;
+    }
+    barrier();
+
+    uint half_d = d_rot >> 1u;
+    int pt = kv_pos[uint(cell)];
+    int py = (n_pos_per_embd >= 4u) ? kv_pos[n_kv + uint(cell)] : pt;
+    int px = (n_pos_per_embd >= 4u) ? kv_pos[2u * n_kv + uint(cell)] : pt;
+    bool is_imrope = (rope_mode == 40u); // GGML_ROPE_TYPE_IMROPE
+    bool is_mrope  = (rope_mode == 8u);  // GGML_ROPE_TYPE_MROPE
+    bool is_neox   = (rope_mode & 2u) != 0u; // GGML_ROPE_TYPE_NEOX
+    uint sect_dims = sec0 + sec1 + sec2;
+
+    for (uint i = tid; i < half_d; i += 128u) {
+        uint sector = (sect_dims > 0u) ? (i % sect_dims) : i;
+        int p = pt;
+        if (is_imrope) {
+            if ((sector % 3u) == 1u && sector < 3u * sec1) {
+                p = py;
+            } else if ((sector % 3u) == 2u && sector < 3u * sec2) {
+                p = px;
+            }
+        } else if (is_mrope) {
+            if (sector < sec0) {
+                p = pt;
+            } else if (sector < sec0 + sec1) {
+                p = py;
+            } else if (sector < sec0 + sec1 + sec2) {
+                p = px;
+            }
+        }
+        float theta = float(p) * pow(freq_base, -2.0 * float(i) / float(d_rot));
+        float c = cos(theta);
+        float sn = sin(theta);
+        if (is_neox || is_imrope || is_mrope) {
+            float x0 = k_pre[i];
+            float x1 = k_pre[i + half_d];
+            k_rot[i]          = x0 * c - x1 * sn;
+            k_rot[i + half_d] = x0 * sn + x1 * c;
+        } else {
+            float x0 = k_pre[2u * i];
+            float x1 = k_pre[2u * i + 1u];
+            k_rot[2u * i]      = x0 * c - x1 * sn;
+            k_rot[2u * i + 1u] = x0 * sn + x1 * c;
+        }
+    }
+    barrier();
+
+    uint qr_nb1 = d_rot;
+    uint qr_nb2 = d_rot * rt_total;
+    uint qt_nb1 = d_abs;
+    uint qt_nb2 = d_abs * rt_total;
+    uint qr_g = g * qr_nb2;
+    uint qt_g = g * qt_nb2;
+    uint dst_g = g * dst_nb2;
+
+    for (uint r0 = 0u; r0 < n_rep; r0 += 8u) {
+        uint r_cnt = min(8u, n_rep - r0);
+        float acc_r[8];
+        float acc_a[8];
+        for (uint k = 0u; k < 8u; ++k) {
+            acc_r[k] = 0.0;
+            acc_a[k] = 0.0;
+        }
+
+        for (uint d = tid; d < d_rot; d += 128u) {
+            float kv = k_rot[d];
+            for (uint k = 0u; k < r_cnt; ++k) {
+                acc_r[k] += q_rot[qr_g + (tok * n_rep + r0 + k) * qr_nb1 + d] * kv;
+            }
+        }
+
+        for (uint d = tid; d < d_abs; d += 128u) {
+            float cv = solokv_load_elem(row_w + off_ca_w, row_w + off_cas_w, d, qid_abs);
+            for (uint k = 0u; k < r_cnt; ++k) {
+                acc_a[k] += q_tilde[qt_g + (tok * n_rep + r0 + k) * qt_nb1 + d] * cv;
+            }
+        }
+
+        for (uint k = 0u; k < r_cnt; ++k) {
+            s_red[tid] = acc_r[k] * kq_scale + acc_a[k];
+            barrier();
+            for (uint offset = 64u; offset > 0u; offset >>= 1u) {
+                if (tid < offset) {
+                    s_red[tid] += s_red[tid + offset];
+                }
+                barrier();
+            }
+            if (tid == 0u) {
+                dst[dst_g + (tok * n_rep + r0 + k) * dst_nb1 + s] = s_red[0];
+            }
+            barrier();
+        }
+    }
+}

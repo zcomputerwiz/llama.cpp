@@ -5299,6 +5299,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), li_len, li_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
 
+    ggml_vk_create_pipeline(device, device->pipeline_solokv_pack_f32,  "solokv_pack_f32",  solokv_pack_f32_len,  solokv_pack_f32_data,  "main", 4, sizeof(vk_op_solokv_pack_push_constants),  {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_solokv_score_f32, "solokv_score_f32", solokv_score_f32_len, solokv_score_f32_data, "main", 7, sizeof(vk_op_solokv_score_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_solokv_pv_f32,    "solokv_pv_f32",    solokv_pv_f32_len,    solokv_pv_f32_data,    "main", 4, sizeof(vk_op_solokv_pv_push_constants),    {1, 1, 1}, {}, 1);
+
     {
         const uint32_t gdn_sizes[] = {16, 32, 64, 128};
         const char * gdn_names[][2] = {
@@ -13977,6 +13981,12 @@ vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const ggml_te
             return ctx->device->pipeline_lightning_indexer_f32[src1->type];
         }
         return nullptr;
+    case GGML_OP_SOLOKV_PACK:
+        return ctx->device->pipeline_solokv_pack_f32;
+    case GGML_OP_SOLOKV_SCORE:
+        return ctx->device->pipeline_solokv_score_f32;
+    case GGML_OP_SOLOKV_PV:
+        return ctx->device->pipeline_solokv_pv_f32;
     case GGML_OP_GATED_DELTA_NET:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
             const uint32_t S_v = dst->src[2]->ne[0];
@@ -15213,6 +15223,157 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
         {ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m), ggml_vk_tensor_subbuffer(ctx, dst)},
         pc, {n_tiles_kv, n_tiles_t, n_streams});
+}
+
+void ggml_vk_solokv_pack(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * stage_r   = dst->src[0];
+    const ggml_tensor * stage_a   = dst->src[1];
+    const ggml_tensor * slot_idxs = dst->src[2];
+    ggml_tensor * kv_buf          = dst->src[3];
+
+    const uint32_t r_dim    = (uint32_t) ggml_get_op_params_i32(dst, 0);
+    const uint32_t d_abs    = (uint32_t) ggml_get_op_params_i32(dst, 1);
+    const uint32_t qid_rope = (uint32_t) ggml_get_op_params_i32(dst, 2);
+    const uint32_t qid_abs  = (uint32_t) ggml_get_op_params_i32(dst, 3);
+    const uint32_t off_cr   = (uint32_t) ggml_get_op_params_i32(dst, 4);
+    const uint32_t off_ca   = (uint32_t) ggml_get_op_params_i32(dst, 5);
+    const uint32_t off_crs  = (uint32_t) ggml_get_op_params_i32(dst, 6);
+    const uint32_t off_cas  = (uint32_t) ggml_get_op_params_i32(dst, 7);
+
+    const uint32_t n_tokens = (uint32_t) stage_r->ne[1];
+    if (n_tokens == 0) {
+        return;
+    }
+
+    vk_pipeline pipeline = ctx->device->pipeline_solokv_pack_f32;
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_op_solokv_pack_push_constants pc = {
+        (uint32_t) kv_buf->ne[1],
+        (uint32_t) (stage_r->nb[1] / sizeof(float)),
+        (uint32_t) (stage_a->nb[1] / sizeof(float)),
+        (uint32_t) (kv_buf->nb[1] / sizeof(uint32_t)),
+        r_dim, d_abs, qid_rope, qid_abs,
+        off_cr / 4u, off_ca / 4u, off_crs / 4u, off_cas / 4u,
+        slot_idxs->type == GGML_TYPE_I64 ? 1u : 0u,
+    };
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {ggml_vk_tensor_subbuffer(ctx, stage_r),
+         ggml_vk_tensor_subbuffer(ctx, stage_a),
+         ggml_vk_tensor_subbuffer(ctx, slot_idxs),
+         ggml_vk_tensor_subbuffer(ctx, kv_buf)},
+        pc, {n_tokens, 1, 1});
+}
+
+void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * kv_buf    = dst->src[0];
+    const ggml_tensor * q_rot     = dst->src[1];
+    const ggml_tensor * q_tilde   = dst->src[2];
+    const ggml_tensor * dk_rope   = dst->src[3];
+    const ggml_tensor * kv_pos    = dst->src[4];
+    const ggml_tensor * sel_cells = dst->src[5];
+
+    const uint32_t r_dim     = (uint32_t) ggml_get_op_params_i32(dst, 0);
+    const uint32_t d_abs     = (uint32_t) ggml_get_op_params_i32(dst, 1);
+    const uint32_t qid_rope  = (uint32_t) ggml_get_op_params_i32(dst, 2);
+    const uint32_t qid_abs   = (uint32_t) ggml_get_op_params_i32(dst, 3);
+    const uint32_t off_cr    = (uint32_t) ggml_get_op_params_i32(dst, 4);
+    const uint32_t off_ca    = (uint32_t) ggml_get_op_params_i32(dst, 5);
+    const uint32_t off_crs   = (uint32_t) ggml_get_op_params_i32(dst, 6);
+    const uint32_t off_cas   = (uint32_t) ggml_get_op_params_i32(dst, 7);
+    const uint32_t n_rep     = (uint32_t) ggml_get_op_params_i32(dst, 8);
+    const uint32_t n_tokens  = (uint32_t) ggml_get_op_params_i32(dst, 9);
+    const float    kq_scale  = ggml_get_op_params_f32(dst, 10);
+    const float    freq_base = ggml_get_op_params_f32(dst, 11);
+    const uint32_t sec0      = (uint32_t) ggml_get_op_params_i32(dst, 12);
+    const uint32_t sec1      = (uint32_t) ggml_get_op_params_i32(dst, 13);
+    const uint32_t sec2      = (uint32_t) ggml_get_op_params_i32(dst, 14);
+    const uint32_t rope_mode = (uint32_t) ggml_get_op_params_i32(dst, 15);
+
+    const uint32_t n_out = (uint32_t) dst->ne[0];
+    const uint32_t g_cnt = (uint32_t) q_rot->ne[2];
+    if (n_out == 0 || n_tokens == 0 || g_cnt == 0) {
+        return;
+    }
+
+    vk_pipeline pipeline = ctx->device->pipeline_solokv_score_f32;
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const uint32_t dk_f16  = (dk_rope->type == GGML_TYPE_F16) ? 1u : 0u;
+    const uint32_t has_sel = sel_cells ? 1u : 0u;
+    const uint32_t flags   = qid_rope | (qid_abs << 4u) | (dk_f16 << 8u) | (has_sel << 9u);
+
+    const vk_op_solokv_score_push_constants pc = {
+        (uint32_t) q_rot->ne[0],
+        (uint32_t) kv_buf->ne[1],
+        n_out,
+        (uint32_t) (kv_pos->ne[0] / kv_buf->ne[1]),
+        (uint32_t) (kv_buf->nb[1] / sizeof(uint32_t)),
+        r_dim, d_abs, flags,
+        off_cr / 4u, off_ca / 4u, off_crs / 4u, off_cas / 4u,
+        n_rep, n_tokens,
+        kq_scale, freq_base,
+        sec0, sec1, sec2, rope_mode,
+    };
+
+    const vk_subbuffer kv_sb  = ggml_vk_tensor_subbuffer(ctx, kv_buf);
+    const vk_subbuffer sel_sb = sel_cells ? ggml_vk_tensor_subbuffer(ctx, sel_cells) : kv_sb;
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {kv_sb,
+         ggml_vk_tensor_subbuffer(ctx, q_rot),
+         ggml_vk_tensor_subbuffer(ctx, q_tilde),
+         ggml_vk_tensor_subbuffer(ctx, dk_rope),
+         ggml_vk_tensor_subbuffer(ctx, kv_pos),
+         sel_sb,
+         ggml_vk_tensor_subbuffer(ctx, dst)},
+        pc, {n_out, n_tokens, g_cnt});
+}
+
+void ggml_vk_solokv_pv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * kv_buf    = dst->src[0];
+    const ggml_tensor * p_hist    = dst->src[1];
+    const ggml_tensor * sel_cells = dst->src[2];
+
+    const uint32_t d_abs    = (uint32_t) ggml_get_op_params_i32(dst, 0);
+    const uint32_t qid_abs  = (uint32_t) ggml_get_op_params_i32(dst, 1);
+    const uint32_t off_ca   = (uint32_t) ggml_get_op_params_i32(dst, 2);
+    const uint32_t off_cas  = (uint32_t) ggml_get_op_params_i32(dst, 3);
+    const uint32_t n_rep    = (uint32_t) ggml_get_op_params_i32(dst, 4);
+    const uint32_t n_tokens = (uint32_t) ggml_get_op_params_i32(dst, 5);
+
+    const uint32_t rt_cnt = (uint32_t) p_hist->ne[1];
+    const uint32_t g_cnt  = (uint32_t) p_hist->ne[2];
+    if (d_abs == 0 || rt_cnt == 0 || g_cnt == 0) {
+        return;
+    }
+
+    vk_pipeline pipeline = ctx->device->pipeline_solokv_pv_f32;
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_op_solokv_pv_push_constants pc = {
+        (uint32_t) kv_buf->ne[1],
+        (uint32_t) p_hist->ne[0],
+        (uint32_t) (kv_buf->nb[1] / sizeof(uint32_t)),
+        d_abs, qid_abs,
+        off_ca / 4u, off_cas / 4u,
+        n_rep, n_tokens,
+        sel_cells ? 1u : 0u,
+    };
+
+    const vk_subbuffer kv_sb  = ggml_vk_tensor_subbuffer(ctx, kv_buf);
+    const vk_subbuffer sel_sb = sel_cells ? ggml_vk_tensor_subbuffer(ctx, sel_cells) : kv_sb;
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {kv_sb,
+         ggml_vk_tensor_subbuffer(ctx, p_hist),
+         sel_sb,
+         ggml_vk_tensor_subbuffer(ctx, dst)},
+        pc, {CEIL_DIV(d_abs, 128u), rt_cnt, g_cnt});
 }
 
 void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -18018,6 +18179,21 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
     case GGML_OP_LIGHTNING_INDEXER:
         ggml_vk_lightning_indexer(ctx, compute_ctx, node);
+
+        break;
+
+    case GGML_OP_SOLOKV_PACK:
+        ggml_vk_solokv_pack(ctx, compute_ctx, node);
+
+        break;
+
+    case GGML_OP_SOLOKV_SCORE:
+        ggml_vk_solokv_score(ctx, compute_ctx, node);
+
+        break;
+
+    case GGML_OP_SOLOKV_PV:
+        ggml_vk_solokv_pv(ctx, compute_ctx, node);
 
         break;
 
@@ -22365,6 +22541,122 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
                 return true;
+            }
+        case GGML_OP_SOLOKV_PACK:
+            {
+                const ggml_tensor * stage_r   = op->src[0];
+                const ggml_tensor * stage_a   = op->src[1];
+                const ggml_tensor * slot_idxs = op->src[2];
+                const ggml_tensor * kv_buf    = op->src[3];
+                if (!stage_r || !stage_a || !slot_idxs || !kv_buf) {
+                    return false;
+                }
+                if (stage_r->type != GGML_TYPE_F32 || stage_a->type != GGML_TYPE_F32 ||
+                        (slot_idxs->type != GGML_TYPE_I64 && slot_idxs->type != GGML_TYPE_I32) ||
+                        kv_buf->type != GGML_TYPE_I8) {
+                    return false;
+                }
+                if (!ggml_is_contiguous(stage_r) || !ggml_is_contiguous(stage_a) ||
+                        !ggml_is_contiguous(slot_idxs) || !ggml_is_contiguous_rows(kv_buf) ||
+                        (kv_buf->nb[1] % 4) != 0) {
+                    return false;
+                }
+                const int32_t r_dim    = ggml_get_op_params_i32(op, 0);
+                const int32_t d_abs    = ggml_get_op_params_i32(op, 1);
+                const int32_t qid_rope = ggml_get_op_params_i32(op, 2);
+                const int32_t qid_abs  = ggml_get_op_params_i32(op, 3);
+                if (r_dim <= 0 || r_dim > 512 || d_abs <= 0 || d_abs > 8192 ||
+                        qid_rope < 0 || qid_rope > 2 || qid_abs < 0 || qid_abs > 2) {
+                    return false;
+                }
+                auto dim_ok = [](int32_t dim, int32_t qid) {
+                    return qid == 0 ? (dim % 2 == 0) : (qid == 1 ? (dim % 4 == 0) : (dim % 64 == 0));
+                };
+                if (!dim_ok(r_dim, qid_rope) || !dim_ok(d_abs, qid_abs)) {
+                    return false;
+                }
+                const auto align = device->properties.limits.minStorageBufferOffsetAlignment;
+                for (const ggml_tensor * t : {stage_r, stage_a, slot_idxs, kv_buf}) {
+                    if ((vk_tensor_offset(t) + t->view_offs) % align != 0) {
+                        return false;
+                    }
+                }
+                return stage_r->ne[1] <= device->properties.limits.maxComputeWorkGroupCount[0];
+            }
+        case GGML_OP_SOLOKV_SCORE:
+            {
+                const ggml_tensor * kv_buf    = op->src[0];
+                const ggml_tensor * q_rot     = op->src[1];
+                const ggml_tensor * q_tilde   = op->src[2];
+                const ggml_tensor * dk_rope   = op->src[3];
+                const ggml_tensor * kv_pos    = op->src[4];
+                const ggml_tensor * sel_cells = op->src[5];
+                if (!kv_buf || !q_rot || !q_tilde || !dk_rope || !kv_pos) {
+                    return false;
+                }
+                if (op->type != GGML_TYPE_F32 || kv_buf->type != GGML_TYPE_I8 ||
+                        q_rot->type != GGML_TYPE_F32 || q_tilde->type != GGML_TYPE_F32 ||
+                        (dk_rope->type != GGML_TYPE_F16 && dk_rope->type != GGML_TYPE_F32) ||
+                        kv_pos->type != GGML_TYPE_I32 ||
+                        (sel_cells && sel_cells->type != GGML_TYPE_I32)) {
+                    return false;
+                }
+                if (!ggml_is_contiguous_rows(kv_buf) || (kv_buf->nb[1] % 4) != 0 ||
+                        !ggml_is_contiguous(q_rot) || !ggml_is_contiguous(q_tilde) ||
+                        !ggml_is_contiguous(dk_rope) || !ggml_is_contiguous(kv_pos) ||
+                        (sel_cells && !ggml_is_contiguous(sel_cells))) {
+                    return false;
+                }
+                const int32_t r_dim    = ggml_get_op_params_i32(op, 0);
+                const int32_t d_abs    = ggml_get_op_params_i32(op, 1);
+                const int32_t qid_rope = ggml_get_op_params_i32(op, 2);
+                const int32_t qid_abs  = ggml_get_op_params_i32(op, 3);
+                const int32_t n_tokens = ggml_get_op_params_i32(op, 9);
+                const int64_t d_rot    = q_rot->ne[0];
+                if (r_dim <= 0 || r_dim > 512 || d_abs <= 0 || d_abs > 8192 ||
+                        d_rot <= 0 || d_rot > 256 || (d_rot % 2) != 0 ||
+                        qid_rope < 0 || qid_rope > 2 || qid_abs < 0 || qid_abs > 2) {
+                    return false;
+                }
+                const auto align = device->properties.limits.minStorageBufferOffsetAlignment;
+                for (const ggml_tensor * t : {kv_buf, q_rot, q_tilde, dk_rope, kv_pos, sel_cells, op}) {
+                    if (t && (vk_tensor_offset(t) + t->view_offs) % align != 0) {
+                        return false;
+                    }
+                }
+                const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;
+                return op->ne[0] <= max_wg[0] && n_tokens <= max_wg[1] && q_rot->ne[2] <= max_wg[2];
+            }
+        case GGML_OP_SOLOKV_PV:
+            {
+                const ggml_tensor * kv_buf    = op->src[0];
+                const ggml_tensor * p_hist    = op->src[1];
+                const ggml_tensor * sel_cells = op->src[2];
+                if (!kv_buf || !p_hist) {
+                    return false;
+                }
+                if (op->type != GGML_TYPE_F32 || kv_buf->type != GGML_TYPE_I8 ||
+                        p_hist->type != GGML_TYPE_F32 ||
+                        (sel_cells && sel_cells->type != GGML_TYPE_I32)) {
+                    return false;
+                }
+                if (!ggml_is_contiguous_rows(kv_buf) || (kv_buf->nb[1] % 4) != 0 ||
+                        !ggml_is_contiguous(p_hist) || (sel_cells && !ggml_is_contiguous(sel_cells))) {
+                    return false;
+                }
+                const int32_t d_abs   = ggml_get_op_params_i32(op, 0);
+                const int32_t qid_abs = ggml_get_op_params_i32(op, 1);
+                if (d_abs <= 0 || d_abs > 8192 || qid_abs < 0 || qid_abs > 2) {
+                    return false;
+                }
+                const auto align = device->properties.limits.minStorageBufferOffsetAlignment;
+                for (const ggml_tensor * t : {kv_buf, p_hist, sel_cells, op}) {
+                    if (t && (vk_tensor_offset(t) + t->view_offs) % align != 0) {
+                        return false;
+                    }
+                }
+                const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;
+                return CEIL_DIV(d_abs, 128) <= max_wg[0] && p_hist->ne[1] <= max_wg[1] && p_hist->ne[2] <= max_wg[2];
             }
         case GGML_OP_CUSTOM:
             {

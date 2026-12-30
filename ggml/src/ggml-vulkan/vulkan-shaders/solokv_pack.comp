@@ -1,0 +1,238 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer StageRBuf { float sr[]; };
+layout(binding = 1) readonly buffer StageABuf { float sa[]; };
+layout(binding = 2) readonly buffer SlotBuf   { int slot_i32[]; };
+layout(binding = 3) buffer KvBuf              { uint kv_u32[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint kv_size;
+    uint sr_nb1;
+    uint sa_nb1;
+    uint kv_nb1_w;
+    uint r_dim;
+    uint d_abs;
+    uint qid_rope;
+    uint qid_abs;
+    uint off_cr_w;
+    uint off_ca_w;
+    uint off_crs_w;
+    uint off_cas_w;
+    uint slot_i64;
+};
+
+shared float smem[256];
+shared uint  s_sc16[128];
+
+uint solokv_f32_to_fp8e4m3(float x) {
+    float xc = clamp(x, -448.0, 448.0);
+    uint bits = floatBitsToUint(xc);
+    uint sign = ((bits >> 31u) & 1u) << 7u;
+    float ax = abs(xc);
+    uint abits = floatBitsToUint(ax);
+    int f_exp = int((abits >> 23u) & 0xFFu);
+    uint f_mant = abits & 0x7FFFFFu;
+    int sub_q = int(roundEven(ax * 512.0));
+    uint odd = (f_mant >> 20u) & 1u;
+    uint m_rounded = f_mant + 0x7FFFFu + odd;
+    int carry = int(m_rounded >> 23u);
+    int e_fp8 = (f_exp - 120) + carry;
+    int m_fp8 = int((m_rounded >> 20u) & 0x7u);
+    int norm_byte = clamp((e_fp8 << 3) | m_fp8, 0, 0x7E);
+    int mag = (ax < 0.015625) ? sub_q : norm_byte;
+    return sign | uint(mag);
+}
+
+void solokv_pack_slice_r(uint src_base, uint data_w, uint scale_w, uint dim, uint qid) {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (qid == 0u) {
+        uint n_words = dim >> 1u;
+        for (uint w = tid; w < n_words; w += 256u) {
+            float v0 = clamp(sr[src_base + 2u * w], -65504.0, 65504.0);
+            float v1 = clamp(sr[src_base + 2u * w + 1u], -65504.0, 65504.0);
+            kv_u32[data_w + w] = packHalf2x16(vec2(v0, v1));
+        }
+        return;
+    }
+
+    if (qid == 1u) {
+        float local_max = 1e-8;
+        for (uint d = tid; d < dim; d += 256u) {
+            local_max = max(local_max, abs(sr[src_base + d]));
+        }
+        smem[tid] = local_max;
+        barrier();
+        for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+            if (tid < offset) {
+                smem[tid] = max(smem[tid], smem[tid + offset]);
+            }
+            barrier();
+        }
+        uint sc16 = packHalf2x16(vec2(smem[0] / 448.0, 0.0)) & 0xFFFFu;
+        if (tid == 0u) {
+            kv_u32[scale_w] = sc16;
+        }
+        float inv_s = 1.0 / max(unpackHalf2x16(sc16).x, 1e-12);
+        uint n_words = dim >> 2u;
+        for (uint w = tid; w < n_words; w += 256u) {
+            uint b0 = solokv_f32_to_fp8e4m3(sr[src_base + 4u * w] * inv_s);
+            uint b1 = solokv_f32_to_fp8e4m3(sr[src_base + 4u * w + 1u] * inv_s);
+            uint b2 = solokv_f32_to_fp8e4m3(sr[src_base + 4u * w + 2u] * inv_s);
+            uint b3 = solokv_f32_to_fp8e4m3(sr[src_base + 4u * w + 3u] * inv_s);
+            kv_u32[data_w + w] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        barrier();
+        return;
+    }
+
+    uint n_grp = dim >> 6u;
+    uint grp_local = tid >> 6u;
+    uint j = tid & 63u;
+    for (uint g0 = 0u; g0 < n_grp; g0 += 4u) {
+        uint g = g0 + grp_local;
+        bool active = (g < n_grp);
+        smem[tid] = active ? abs(sr[src_base + g * 64u + j]) : 0.0;
+        barrier();
+        for (uint offset = 32u; offset > 0u; offset >>= 1u) {
+            if (j < offset) {
+                smem[tid] = max(smem[tid], smem[tid + offset]);
+            }
+            barrier();
+        }
+        if (active && j == 0u) {
+            float amax = max(smem[grp_local * 64u], 1e-8);
+            s_sc16[g] = packHalf2x16(vec2(amax / 7.0, 0.0)) & 0xFFFFu;
+        }
+        barrier();
+        if (active && j < 8u) {
+            float inv_s = 1.0 / max(unpackHalf2x16(s_sc16[g]).x, 1e-12);
+            uint word = 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                uint idx_lo = g * 64u + j * 4u + k;
+                uint idx_hi = idx_lo + 32u;
+                int q_lo = clamp(int(roundEven(sr[src_base + idx_lo] * inv_s)), -7, 7) + 8;
+                int q_hi = clamp(int(roundEven(sr[src_base + idx_hi] * inv_s)), -7, 7) + 8;
+                uint b = uint(q_lo | (q_hi << 4));
+                word |= (b << (k * 8u));
+            }
+            kv_u32[data_w + g * 8u + j] = word;
+        }
+        barrier();
+    }
+    uint n_sc_words = (n_grp + 1u) >> 1u;
+    for (uint w = tid; w < n_sc_words; w += 256u) {
+        uint lo = s_sc16[2u * w];
+        uint hi = (2u * w + 1u < n_grp) ? s_sc16[2u * w + 1u] : 0u;
+        kv_u32[scale_w + w] = lo | (hi << 16u);
+    }
+    barrier();
+}
+
+void solokv_pack_slice_a(uint src_base, uint data_w, uint scale_w, uint dim, uint qid) {
+    uint tid = gl_LocalInvocationID.x;
+
+    if (qid == 0u) {
+        uint n_words = dim >> 1u;
+        for (uint w = tid; w < n_words; w += 256u) {
+            float v0 = clamp(sa[src_base + 2u * w], -65504.0, 65504.0);
+            float v1 = clamp(sa[src_base + 2u * w + 1u], -65504.0, 65504.0);
+            kv_u32[data_w + w] = packHalf2x16(vec2(v0, v1));
+        }
+        return;
+    }
+
+    if (qid == 1u) {
+        float local_max = 1e-8;
+        for (uint d = tid; d < dim; d += 256u) {
+            local_max = max(local_max, abs(sa[src_base + d]));
+        }
+        smem[tid] = local_max;
+        barrier();
+        for (uint offset = 128u; offset > 0u; offset >>= 1u) {
+            if (tid < offset) {
+                smem[tid] = max(smem[tid], smem[tid + offset]);
+            }
+            barrier();
+        }
+        uint sc16 = packHalf2x16(vec2(smem[0] / 448.0, 0.0)) & 0xFFFFu;
+        if (tid == 0u) {
+            kv_u32[scale_w] = sc16;
+        }
+        float inv_s = 1.0 / max(unpackHalf2x16(sc16).x, 1e-12);
+        uint n_words = dim >> 2u;
+        for (uint w = tid; w < n_words; w += 256u) {
+            uint b0 = solokv_f32_to_fp8e4m3(sa[src_base + 4u * w] * inv_s);
+            uint b1 = solokv_f32_to_fp8e4m3(sa[src_base + 4u * w + 1u] * inv_s);
+            uint b2 = solokv_f32_to_fp8e4m3(sa[src_base + 4u * w + 2u] * inv_s);
+            uint b3 = solokv_f32_to_fp8e4m3(sa[src_base + 4u * w + 3u] * inv_s);
+            kv_u32[data_w + w] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+        barrier();
+        return;
+    }
+
+    uint n_grp = dim >> 6u;
+    uint grp_local = tid >> 6u;
+    uint j = tid & 63u;
+    for (uint g0 = 0u; g0 < n_grp; g0 += 4u) {
+        uint g = g0 + grp_local;
+        bool active = (g < n_grp);
+        smem[tid] = active ? abs(sa[src_base + g * 64u + j]) : 0.0;
+        barrier();
+        for (uint offset = 32u; offset > 0u; offset >>= 1u) {
+            if (j < offset) {
+                smem[tid] = max(smem[tid], smem[tid + offset]);
+            }
+            barrier();
+        }
+        if (active && j == 0u) {
+            float amax = max(smem[grp_local * 64u], 1e-8);
+            s_sc16[g] = packHalf2x16(vec2(amax / 7.0, 0.0)) & 0xFFFFu;
+        }
+        barrier();
+        if (active && j < 8u) {
+            float inv_s = 1.0 / max(unpackHalf2x16(s_sc16[g]).x, 1e-12);
+            uint word = 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                uint idx_lo = g * 64u + j * 4u + k;
+                uint idx_hi = idx_lo + 32u;
+                int q_lo = clamp(int(roundEven(sa[src_base + idx_lo] * inv_s)), -7, 7) + 8;
+                int q_hi = clamp(int(roundEven(sa[src_base + idx_hi] * inv_s)), -7, 7) + 8;
+                uint b = uint(q_lo | (q_hi << 4));
+                word |= (b << (k * 8u));
+            }
+            kv_u32[data_w + g * 8u + j] = word;
+        }
+        barrier();
+    }
+    uint n_sc_words = (n_grp + 1u) >> 1u;
+    for (uint w = tid; w < n_sc_words; w += 256u) {
+        uint lo = s_sc16[2u * w];
+        uint hi = (2u * w + 1u < n_grp) ? s_sc16[2u * w + 1u] : 0u;
+        kv_u32[scale_w + w] = lo | (hi << 16u);
+    }
+    barrier();
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    int slot;
+    if (slot_i64 != 0u) {
+        if (slot_i32[t * 2u + 1u] != 0) {
+            return;
+        }
+        slot = slot_i32[t * 2u];
+    } else {
+        slot = slot_i32[t];
+    }
+    if (slot < 0 || uint(slot) >= kv_size) {
+        return;
+    }
+
+    uint row_w = uint(slot) * kv_nb1_w;
+    solokv_pack_slice_r(t * sr_nb1, row_w + off_cr_w, row_w + off_crs_w, r_dim, qid_rope);
+    solokv_pack_slice_a(t * sa_nb1, row_w + off_ca_w, row_w + off_cas_w, d_abs, qid_abs);
+}

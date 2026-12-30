@@ -1567,7 +1567,7 @@ ggml_type llama_kv_cache::type_k() const {
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return layers[0].v ? layers[0].v->type : type_k();
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
@@ -3754,6 +3754,10 @@ ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) cons
     return kv->get_v(ctx, il, n_kv, sinfos[i_cur]);
 }
 
+ggml_tensor * llama_kv_cache_context::get_k_storage(int32_t il) const {
+    return kv->get_k_storage(il);
+}
+
 ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
     return kv->get_k_scale(il);
 }
@@ -3811,29 +3815,33 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
     kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
 }
 
-void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_mask, ggml_tensor * curr_mask,
+void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_mask, ggml_tensor * hist_valid, ggml_tensor * curr_mask,
         const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t n_kv) const {
     GGML_ASSERT(sinfo.n_stream() == 1);
     GGML_ASSERT(ggml_backend_buffer_is_host(kv_pos->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(hist_mask->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(hist_valid->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(curr_mask->buffer));
 
     const uint32_t n_tokens       = ubatch->n_tokens;
     const uint32_t n_pos_per_embd = model.hparams.n_pos_per_embd();
     GGML_ASSERT(kv_pos->ne[0] == (int64_t) n_pos_per_embd * n_kv);
     GGML_ASSERT(hist_mask->ne[0] == (int64_t) n_kv);
+    GGML_ASSERT(hist_valid->ne[1] == (int64_t) n_kv + 1);
     GGML_ASSERT(curr_mask->ne[0] == (int64_t) n_tokens && curr_mask->ne[2] == (int64_t) n_tokens);
 
-    int32_t * pos_data  = (int32_t *) kv_pos->data;
-    float   * hmask     = (float   *) hist_mask->data;
-    float   * cmask     = (float   *) curr_mask->data;
+    int32_t * pos_data = (int32_t *) kv_pos->data;
+    float   * hmask    = (float   *) hist_mask->data;
+    float   * hvalid   = (float   *) hist_valid->data;
+    float   * cmask    = (float   *) curr_mask->data;
 
     const auto & cells = v_cells[sinfo.strm[0]];
 
     std::fill(pos_data, pos_data + (size_t) n_pos_per_embd * n_kv, 0);
     for (uint32_t c = 0; c < n_kv; ++c) {
         if (c >= cells.size() || cells.is_empty(c)) {
-            hmask[c] = -INFINITY;
+            hmask[c]  = -INFINITY;
+            hvalid[c] = 0.0f;
             continue;
         }
         const llama_pos p = cells.pos_get(c);
@@ -3846,14 +3854,17 @@ void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_m
         } else {
             pos_data[c] = p;
         }
-        hmask[c] = 0.0f;
+        hmask[c]  = 0.0f;
+        hvalid[c] = 1.0f;
     }
+    hvalid[n_kv] = 0.0f;
 
-    // Current ubatch cells are not yet committed to the shared slot; exclude them from hist_mask.
+    // Current ubatch cells are not yet committed to the shared slot; exclude them from hist_mask and hist_valid.
     for (uint32_t i = 0; i < sinfo.size(); ++i) {
         const uint32_t c = sinfo.idxs[0][i];
         if (c < n_kv) {
-            hmask[c] = -INFINITY;
+            hmask[c]  = -INFINITY;
+            hvalid[c] = 0.0f;
         }
     }
 
@@ -3864,9 +3875,9 @@ void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_m
     }
 }
 
-void llama_kv_cache_context::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_mask, ggml_tensor * curr_mask,
+void llama_kv_cache_context::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_mask, ggml_tensor * hist_valid, ggml_tensor * curr_mask,
         const llama_ubatch * ubatch) const {
-    kv->set_input_solokv(kv_pos, hist_mask, curr_mask, ubatch, sinfos[i_cur], n_kv);
+    kv->set_input_solokv(kv_pos, hist_mask, hist_valid, curr_mask, ubatch, sinfos[i_cur], n_kv);
 }
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {

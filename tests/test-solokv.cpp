@@ -745,6 +745,452 @@ static bool run_meta_case(int n_tokens) {
     return ok;
 }
 
+// Independent reference quant/dequant matching Alexios-M/SoloKV (0=fp16, 1=fp8_e4m3fn, 2=int4_g64)
+static uint8_t ref_f32_to_fp8e4m3(float x) {
+    const float xc = std::min(std::max(x, -448.0f), 448.0f);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &xc, sizeof(bits));
+    const uint32_t sign = ((bits >> 31) & 1u) << 7;
+    const float ax = std::fabs(xc);
+    uint32_t abits = 0;
+    std::memcpy(&abits, &ax, sizeof(abits));
+    const int32_t f_exp = (int32_t) ((abits >> 23) & 0xFFu);
+    const uint32_t f_mant = abits & 0x7FFFFFu;
+    const int32_t sub_q = (int32_t) std::nearbyintf(ax * 512.0f);
+    const uint32_t odd = (f_mant >> 20) & 1u;
+    const uint32_t m_rounded = f_mant + 0x7FFFFu + odd;
+    const int32_t carry = (int32_t) (m_rounded >> 23);
+    const int32_t e_fp8 = (f_exp - 120) + carry;
+    const int32_t m_fp8 = (int32_t) ((m_rounded >> 20) & 0x7u);
+    int32_t norm_byte = std::max(0, std::min(0x7E, (e_fp8 << 3) | m_fp8));
+    const int32_t mag = (ax < 0.015625f) ? sub_q : norm_byte;
+    return (uint8_t) (sign | (uint32_t) mag);
+}
+
+static float ref_fp8e4m3_to_f32(uint8_t u) {
+    const uint32_t sign = ((uint32_t) u & 0x80u) << 24;
+    const uint32_t exp  = ((uint32_t) u >> 3) & 0x0Fu;
+    const uint32_t mant = (uint32_t) u & 0x07u;
+    if (exp == 0) {
+        const float sub = (float) mant * (1.0f / 512.0f);
+        return (u & 0x80u) ? -sub : sub;
+    }
+    const uint32_t bits = sign | ((exp + 120u) << 23) | (mant << 20);
+    float res = 0.0f;
+    std::memcpy(&res, &bits, sizeof(res));
+    return res;
+}
+
+static std::vector<double> ref_quant_dequant(const std::vector<float> & src, int rows, int dim, int qid) {
+    std::vector<double> out((size_t) rows * dim, 0.0);
+    for (int r = 0; r < rows; ++r) {
+        const float * row = src.data() + (size_t) r * dim;
+        if (qid == 0) {
+            for (int d = 0; d < dim; ++d) {
+                const float v = std::min(std::max(row[d], -65504.0f), 65504.0f);
+                out[(size_t) r * dim + d] = (double) ggml_fp16_to_fp32(ggml_fp32_to_fp16(v));
+            }
+        } else if (qid == 1) {
+            float amax = 1e-8f;
+            for (int d = 0; d < dim; ++d) {
+                amax = std::max(amax, std::fabs(row[d]));
+            }
+            const float sc = ggml_fp16_to_fp32(ggml_fp32_to_fp16(amax / 448.0f));
+            const float inv_s = 1.0f / std::max(sc, 1e-12f);
+            for (int d = 0; d < dim; ++d) {
+                out[(size_t) r * dim + d] = (double) (ref_fp8e4m3_to_f32(ref_f32_to_fp8e4m3(row[d] * inv_s)) * sc);
+            }
+        } else {
+            for (int g = 0; g < dim / 64; ++g) {
+                float amax = 1e-8f;
+                for (int j = 0; j < 64; ++j) {
+                    amax = std::max(amax, std::fabs(row[g * 64 + j]));
+                }
+                const float sc = ggml_fp16_to_fp32(ggml_fp32_to_fp16(amax / 7.0f));
+                const float inv_s = 1.0f / std::max(sc, 1e-12f);
+                for (int j = 0; j < 64; ++j) {
+                    int32_t q = (int32_t) std::nearbyintf(row[g * 64 + j] * inv_s);
+                    q = std::max(-7, std::min(7, q));
+                    out[(size_t) r * dim + g * 64 + j] = (double) ((float) q * sc);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+static bool run_fused_case(int r_dim, int d_abs, int qid_rope, int qid_abs, int n_tokens, bool sparse) {
+    constexpr int d_rot  = 32; // half=16 > sect_dims=8 to exercise IMRoPE sector wrap
+    constexpr int g      = 2;
+    constexpr int n_rep  = 3;
+    constexpr int n_past = 5;
+    constexpr int n_kv   = 8;
+    constexpr int n_sel  = 4;
+    constexpr int sections[4] = { 4, 2, 2, 0 };
+    constexpr float freq_base = 10000.0f;
+    const float kq_scale = 1.0f / std::sqrt(64.0f);
+    const int n_hist = sparse ? n_sel : n_kv;
+    const int32_t sec_arr[3] = { sections[0], sections[1], sections[2] };
+
+    std::mt19937 rng(1234 + r_dim * 3 + d_abs * 5 + qid_rope * 17 + qid_abs * 29 + n_tokens * 41 + (sparse ? 7 : 0));
+    auto to_f32 = [](const std::vector<double> & src) {
+        std::vector<float> dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) {
+            dst[i] = (float) src[i];
+        }
+        return dst;
+    };
+
+    auto stage_r = to_f32(rand_vec(rng, (size_t) n_past * r_dim, 0.8));
+    auto stage_a = to_f32(rand_vec(rng, (size_t) n_past * d_abs, 0.8));
+    auto q_rot   = to_f32(rand_vec(rng, (size_t) g * n_rep * n_tokens * d_rot, 0.5));
+    auto q_tilde = to_f32(rand_vec(rng, (size_t) g * n_rep * n_tokens * d_abs, 0.3));
+    auto dk_rope = to_f32(rand_vec(rng, (size_t) g * d_rot * r_dim, 0.2));
+
+    std::vector<int64_t> slots(n_past);
+    for (int i = 0; i < n_past; ++i) {
+        slots[i] = i;
+    }
+
+    std::vector<int32_t> kv_pos(4 * n_kv, 0);
+    for (int c = 0; c < n_past; ++c) {
+        kv_pos[0 * n_kv + c] = c + 1;
+        kv_pos[1 * n_kv + c] = c * 2 + 3;
+        kv_pos[2 * n_kv + c] = c * 3 + 5;
+        kv_pos[3 * n_kv + c] = c + 1;
+    }
+
+    std::vector<int32_t> sel_cells((size_t) n_tokens * n_sel, -1);
+    for (int t = 0; t < n_tokens; ++t) {
+        sel_cells[(size_t) t * n_sel + 0] = 0;
+        sel_cells[(size_t) t * n_sel + 1] = (t % 2 == 0) ? 2 : 3;
+        sel_cells[(size_t) t * n_sel + 2] = -1; // dead/sentinel slot
+        sel_cells[(size_t) t * n_sel + 3] = 4;
+    }
+
+    const ggml_solokv_layout lay = ggml_solokv_get_layout(r_dim, d_abs, qid_rope, qid_abs);
+    if (lay.row_bytes % 16 != 0) {
+        fprintf(stderr, "row_bytes not 16-byte aligned: %d\n", lay.row_bytes);
+        return false;
+    }
+
+    // Reference dequantized KV rows
+    auto cr_dq = ref_quant_dequant(stage_r, n_past, r_dim, qid_rope);
+    auto ca_dq = ref_quant_dequant(stage_a, n_past, d_abs, qid_abs);
+
+    // Reference score, softmax, pv
+    std::vector<double> sc_ref((size_t) g * n_rep * n_tokens * n_hist, -std::numeric_limits<double>::infinity());
+    std::vector<double> p_ref((size_t) g * n_rep * n_tokens * n_hist, 0.0);
+    std::vector<double> pv_ref((size_t) g * n_rep * n_tokens * d_abs, 0.0);
+
+    const int half = d_rot / 2;
+    const int sect_dims = sec_arr[0] + sec_arr[1] + sec_arr[2];
+    for (int gi = 0; gi < g; ++gi) {
+        for (int tok = 0; tok < n_tokens; ++tok) {
+            for (int s = 0; s < n_hist; ++s) {
+                const int cell = sparse ? sel_cells[(size_t) tok * n_sel + s] : s;
+                if (cell < 0 || cell >= n_past) {
+                    continue;
+                }
+                std::vector<double> k_pre(d_rot, 0.0);
+                for (int d = 0; d < d_rot; ++d) {
+                    double acc = 0.0;
+                    for (int i = 0; i < r_dim; ++i) {
+                        acc += (double) dk_rope[((size_t) gi * d_rot + d) * r_dim + i] * cr_dq[(size_t) cell * r_dim + i];
+                    }
+                    k_pre[d] = acc;
+                }
+                std::vector<double> k_rot(d_rot, 0.0);
+                const int32_t pt = kv_pos[0 * n_kv + cell];
+                const int32_t py = kv_pos[1 * n_kv + cell];
+                const int32_t px = kv_pos[2 * n_kv + cell];
+                for (int i = 0; i < half; ++i) {
+                    const int sector = i % sect_dims;
+                    int32_t p = pt;
+                    if ((sector % 3) == 1 && sector < 3 * sec_arr[1]) {
+                        p = py;
+                    } else if ((sector % 3) == 2 && sector < 3 * sec_arr[2]) {
+                        p = px;
+                    }
+                    const double theta = (double) p * std::pow((double) freq_base, -2.0 * i / (double) d_rot);
+                    const double c = std::cos(theta);
+                    const double sn = std::sin(theta);
+                    k_rot[i]        = k_pre[i] * c - k_pre[i + half] * sn;
+                    k_rot[i + half] = k_pre[i] * sn + k_pre[i + half] * c;
+                }
+                for (int r = 0; r < n_rep; ++r) {
+                    const int rt = tok * n_rep + r;
+                    double dot_r = 0.0;
+                    for (int d = 0; d < d_rot; ++d) {
+                        dot_r += (double) q_rot[((size_t) gi * n_rep * n_tokens + rt) * d_rot + d] * k_rot[d];
+                    }
+                    double dot_a = 0.0;
+                    for (int d = 0; d < d_abs; ++d) {
+                        dot_a += (double) q_tilde[((size_t) gi * n_rep * n_tokens + rt) * d_abs + d] * ca_dq[(size_t) cell * d_abs + d];
+                    }
+                    sc_ref[((size_t) gi * n_rep * n_tokens + rt) * n_hist + s] = dot_r * kq_scale + dot_a;
+                }
+            }
+            for (int r = 0; r < n_rep; ++r) {
+                const int rt = tok * n_rep + r;
+                const size_t base = ((size_t) gi * n_rep * n_tokens + rt) * n_hist;
+                double max_v = -std::numeric_limits<double>::infinity();
+                for (int s = 0; s < n_hist; ++s) {
+                    max_v = std::max(max_v, sc_ref[base + s]);
+                }
+                double sum = 0.0;
+                for (int s = 0; s < n_hist; ++s) {
+                    if (std::isfinite(sc_ref[base + s])) {
+                        p_ref[base + s] = std::exp(sc_ref[base + s] - max_v);
+                        sum += p_ref[base + s];
+                    }
+                }
+                for (int s = 0; s < n_hist; ++s) {
+                    const double p = p_ref[base + s] / sum;
+                    const int cell = sparse ? sel_cells[(size_t) tok * n_sel + s] : s;
+                    if (p == 0.0 || cell < 0 || cell >= n_past) {
+                        continue;
+                    }
+                    for (int d = 0; d < d_abs; ++d) {
+                        pv_ref[((size_t) gi * n_rep * n_tokens + rt) * d_abs + d] += p * ca_dq[(size_t) cell * d_abs + d];
+                    }
+                }
+            }
+        }
+    }
+
+    struct ggml_init_params params = { 64 * 1024 * 1024, nullptr, false };
+    ggml_context * ctx = ggml_init(params);
+
+    ggml_tensor * t_kv   = ggml_new_tensor_2d(ctx, GGML_TYPE_I8,  lay.row_bytes, n_kv);
+    std::memset(t_kv->data, 0, ggml_nbytes(t_kv));
+    ggml_tensor * t_sr   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r_dim, n_past);
+    ggml_tensor * t_sa   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_abs, n_past);
+    ggml_tensor * t_slot = ggml_new_tensor_1d(ctx, sparse ? GGML_TYPE_I32 : GGML_TYPE_I64, n_past);
+    ggml_tensor * t_qr   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_rot, n_rep * n_tokens, g);
+    ggml_tensor * t_qt   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_abs, n_rep * n_tokens, g);
+    ggml_tensor * t_dk   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, r_dim, d_rot, g);
+    ggml_tensor * t_pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_kv);
+    ggml_tensor * t_sel  = sparse ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_sel, n_tokens) : nullptr;
+    ggml_tensor * t_hmask = sparse ? nullptr : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_kv, 1, 1);
+
+    std::memcpy(t_sr->data,  stage_r.data(), stage_r.size() * sizeof(float));
+    std::memcpy(t_sa->data,  stage_a.data(), stage_a.size() * sizeof(float));
+    if (sparse) {
+        std::vector<int32_t> slots32(n_past);
+        for (int i = 0; i < n_past; ++i) slots32[i] = (int32_t) slots[i];
+        std::memcpy(t_slot->data, slots32.data(), slots32.size() * sizeof(int32_t));
+    } else {
+        std::memcpy(t_slot->data, slots.data(), slots.size() * sizeof(int64_t));
+    }
+    std::memcpy(t_qr->data,  q_rot.data(),   q_rot.size() * sizeof(float));
+    std::memcpy(t_qt->data,  q_tilde.data(), q_tilde.size() * sizeof(float));
+    std::memcpy(t_dk->data,  dk_rope.data(), dk_rope.size() * sizeof(float));
+    std::memcpy(t_pos->data, kv_pos.data(),  kv_pos.size() * sizeof(int32_t));
+    if (t_sel) {
+        std::memcpy(t_sel->data, sel_cells.data(), sel_cells.size() * sizeof(int32_t));
+    }
+    if (t_hmask) {
+        auto * hm = (float *) t_hmask->data;
+        for (int c = 0; c < n_kv; ++c) hm[c] = (c < n_past) ? 0.0f : -INFINITY;
+    }
+
+    ggml_tensor * packed = ggml_solokv_pack(ctx, t_kv, t_sr, t_sa, t_slot, qid_rope, qid_abs);
+    ggml_tensor * sc     = ggml_solokv_score(ctx, packed, t_qr, t_qt, t_dk, t_pos, t_sel,
+            r_dim, d_abs, qid_rope, qid_abs, n_rep, kq_scale, freq_base, sec_arr, GGML_ROPE_TYPE_IMROPE);
+    if (t_hmask) {
+        sc = ggml_add(ctx, sc, t_hmask);
+    }
+    ggml_tensor * p      = ggml_soft_max(ctx, sc);
+    ggml_tensor * pv     = ggml_solokv_pv(ctx, packed, p, t_sel, d_abs, qid_abs, lay.off_ca, lay.off_cas, n_rep, n_tokens);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, pv);
+    ggml_cplan cplan = ggml_graph_plan(gf, 2, nullptr);
+    std::vector<uint8_t> work(cplan.work_size);
+    cplan.work_data = work.empty() ? nullptr : work.data();
+    ggml_status status = ggml_graph_compute(gf, &cplan);
+    GGML_ASSERT(status == GGML_STATUS_SUCCESS);
+
+    const float * pv_data = (const float *) pv->data;
+    double max_diff = 0.0;
+    for (size_t i = 0; i < pv_ref.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs((double) pv_data[i] - pv_ref[i]));
+    }
+    ggml_free(ctx);
+
+    const bool ok = max_diff < 1e-5;
+    printf("test-solokv-fused (r=%d, a=%d, q=%d/%d, n_tok=%d, sparse=%d): max_abs_diff = %.6e [%s]\n",
+            r_dim, d_abs, qid_rope, qid_abs, n_tokens, (int) sparse, max_diff, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static bool run_fused_meta_case(int qid_rope, int qid_abs, int n_tokens, bool sparse) {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu_dev) {
+        return false;
+    }
+    ggml_backend_dev_t devs[2] = { cpu_dev, cpu_dev };
+    solokv_meta_ud ud{ 2 };
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(devs, 2, solokv_meta_split_cb, &ud);
+    ggml_backend_t meta_be = ggml_backend_dev_init(meta_dev, nullptr);
+    ggml_backend_buffer_type_t meta_buft = ggml_backend_dev_buffer_type(meta_dev);
+
+    constexpr int hd     = 64;
+    constexpr int d_rot  = 32;
+    constexpr int d_nope = hd - d_rot;
+    constexpr int g      = 2;
+    constexpr int n_rep  = 2;
+    constexpr int n_head = g * n_rep;
+    constexpr int r_dim  = 64;
+    constexpr int d_abs  = 128;
+    constexpr int n_past = 4;
+    constexpr int n_kv   = 6;
+    constexpr int n_sel  = 4;
+    constexpr int32_t sec_arr[3] = { 4, 2, 2 };
+    constexpr float freq_base = 10000.0f;
+    const float kq_scale = 1.0f / std::sqrt((float) hd);
+    const ggml_solokv_layout lay = ggml_solokv_get_layout(r_dim, d_abs, qid_rope, qid_abs);
+
+    std::mt19937 rng(7777 + qid_rope * 11 + qid_abs * 19 + n_tokens * 23 + (sparse ? 5 : 0));
+    auto to_f16 = [](const std::vector<double> & src) {
+        std::vector<ggml_fp16_t> dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) dst[i] = ggml_fp32_to_fp16((float) src[i]);
+        return dst;
+    };
+    auto to_f32 = [](const std::vector<double> & src) {
+        std::vector<float> dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) dst[i] = (float) src[i];
+        return dst;
+    };
+
+    auto v_dk_rope = to_f16(rand_vec(rng, (size_t) (g * d_rot) * r_dim, 0.2));
+    auto v_dk_nope = to_f16(rand_vec(rng, (size_t) g * d_abs * d_nope, 0.2));
+    auto v_dv      = to_f16(rand_vec(rng, (size_t) g * hd * d_abs, 0.2));
+    auto v_q_pre   = to_f32(rand_vec(rng, (size_t) n_tokens * n_head * hd, 0.5));
+    auto v_sr      = to_f32(rand_vec(rng, (size_t) n_past * r_dim, 0.6));
+    auto v_sa      = to_f32(rand_vec(rng, (size_t) n_past * d_abs, 0.6));
+    std::vector<int64_t> slots(n_past);
+    for (int i = 0; i < n_past; ++i) slots[i] = i;
+    std::vector<int32_t> kv_pos(4 * n_kv, 0);
+    for (int c = 0; c < n_past; ++c) {
+        kv_pos[0 * n_kv + c] = c + 1;
+        kv_pos[1 * n_kv + c] = c + 2;
+        kv_pos[2 * n_kv + c] = c + 3;
+        kv_pos[3 * n_kv + c] = c + 1;
+    }
+    std::vector<int32_t> sel_cells((size_t) n_tokens * n_sel, -1);
+    for (int t = 0; t < n_tokens; ++t) {
+        sel_cells[(size_t) t * n_sel + 0] = 0;
+        sel_cells[(size_t) t * n_sel + 1] = 1;
+        sel_cells[(size_t) t * n_sel + 2] = -1;
+        sel_cells[(size_t) t * n_sel + 3] = 3;
+    }
+    std::vector<float> hmask(n_kv, -INFINITY);
+    for (int c = 0; c < n_past; ++c) hmask[c] = 0.0f;
+
+    auto run_on = [&](ggml_backend_t be, ggml_backend_buffer_type_t buft, std::vector<float> & out_vec, std::vector<int8_t> & kv_vec) {
+        ggml_init_params wp = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context * wctx = ggml_init(wp);
+
+        ggml_tensor * t_kv      = ggml_new_tensor_2d(wctx, GGML_TYPE_I8,  lay.row_bytes, n_kv);
+        ggml_tensor * t_sr      = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, r_dim, n_past);
+        ggml_tensor * t_sa      = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, d_abs, n_past);
+        ggml_tensor * t_slot    = ggml_new_tensor_1d(wctx, GGML_TYPE_I64, n_past);
+        ggml_tensor * t_dk_rope = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, r_dim, g * d_rot);
+        ggml_tensor * t_dk_nope = ggml_new_tensor_3d(wctx, GGML_TYPE_F16, d_nope, d_abs, g);
+        ggml_tensor * t_dv      = ggml_new_tensor_3d(wctx, GGML_TYPE_F16, d_abs, hd, g);
+        ggml_tensor * t_q_pre   = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, hd, n_head, n_tokens);
+        ggml_tensor * t_pos     = ggml_new_tensor_1d(wctx, GGML_TYPE_I32, 4 * n_kv);
+        ggml_tensor * t_sel     = sparse ? ggml_new_tensor_2d(wctx, GGML_TYPE_I32, n_sel, n_tokens) : nullptr;
+        ggml_tensor * t_hmask   = sparse ? nullptr : ggml_new_tensor_3d(wctx, GGML_TYPE_F32, n_kv, 1, 1);
+
+        ggml_set_name(t_dk_rope, "dk_rope");
+        ggml_set_name(t_dk_nope, "dk_nope");
+        ggml_set_name(t_dv,      "dv");
+        ggml_set_name(t_q_pre,   "q_pre");
+
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, buft);
+        std::vector<int8_t> zeros(ggml_nbytes(t_kv), 0);
+        ggml_backend_tensor_set(t_kv,      zeros.data(),     0, ggml_nbytes(t_kv));
+        ggml_backend_tensor_set(t_sr,      v_sr.data(),      0, ggml_nbytes(t_sr));
+        ggml_backend_tensor_set(t_sa,      v_sa.data(),      0, ggml_nbytes(t_sa));
+        ggml_backend_tensor_set(t_slot,    slots.data(),     0, ggml_nbytes(t_slot));
+        ggml_backend_tensor_set(t_dk_rope, v_dk_rope.data(), 0, ggml_nbytes(t_dk_rope));
+        ggml_backend_tensor_set(t_dk_nope, v_dk_nope.data(), 0, ggml_nbytes(t_dk_nope));
+        ggml_backend_tensor_set(t_dv,      v_dv.data(),      0, ggml_nbytes(t_dv));
+        ggml_backend_tensor_set(t_q_pre,   v_q_pre.data(),   0, ggml_nbytes(t_q_pre));
+        ggml_backend_tensor_set(t_pos,     kv_pos.data(),    0, ggml_nbytes(t_pos));
+        if (t_sel)   ggml_backend_tensor_set(t_sel,   sel_cells.data(), 0, ggml_nbytes(t_sel));
+        if (t_hmask) ggml_backend_tensor_set(t_hmask, hmask.data(),     0, ggml_nbytes(t_hmask));
+
+        ggml_init_params gp = { ggml_tensor_overhead() * 64 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * gctx = ggml_init(gp);
+
+        auto to_g3d = [&](ggml_tensor * x, int64_t dim) -> ggml_tensor * {
+            x = ggml_cont(gctx, x);
+            x = ggml_reshape_4d(gctx, x, dim, n_rep, g, n_tokens);
+            x = ggml_cont(gctx, ggml_permute(gctx, x, 0, 1, 3, 2));
+            return ggml_reshape_3d(gctx, x, dim, n_rep * n_tokens, g);
+        };
+
+        ggml_tensor * kv_tmp = ggml_dup(gctx, t_kv);
+        ggml_tensor * packed = ggml_solokv_pack(gctx, kv_tmp, t_sr, t_sa, t_slot, qid_rope, qid_abs);
+
+        ggml_tensor * q_rot   = ggml_cont(gctx, ggml_view_3d(gctx, t_q_pre, d_rot, n_head, n_tokens, t_q_pre->nb[1], t_q_pre->nb[2], 0));
+        ggml_tensor * q_nope  = ggml_cont(gctx, ggml_view_3d(gctx, t_q_pre, d_nope, n_head, n_tokens, t_q_pre->nb[1], t_q_pre->nb[2], d_rot * ggml_element_size(t_q_pre)));
+        ggml_tensor * q_tilde = ggml_mul_mat(gctx, t_dk_nope, to_g3d(q_nope, d_nope));
+        ggml_tensor * dk_3d   = ggml_reshape_3d(gctx, t_dk_rope, r_dim, d_rot, g);
+
+        ggml_tensor * sc = ggml_solokv_score(gctx, packed, to_g3d(q_rot, d_rot), q_tilde, dk_3d, t_pos, t_sel,
+                r_dim, d_abs, qid_rope, qid_abs, n_rep, kq_scale, freq_base, sec_arr, GGML_ROPE_TYPE_IMROPE);
+        if (t_hmask) {
+            sc = ggml_add(gctx, sc, t_hmask);
+        }
+        ggml_tensor * p       = ggml_soft_max(gctx, sc);
+        ggml_tensor * c_bar   = ggml_solokv_pv(gctx, packed, p, t_sel, d_abs, qid_abs, lay.off_ca, lay.off_cas, n_rep, n_tokens);
+        ggml_tensor * ao_hist = ggml_mul_mat(gctx, t_dv, c_bar);
+
+        ggml_cgraph * gf = ggml_new_graph_custom(gctx, 128, false);
+        ggml_set_output(kv_tmp);
+        ggml_set_output(ao_hist);
+        ggml_build_forward_expand(gf, ao_hist);
+
+        ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+        ggml_gallocr_alloc_graph(allocr, gf);
+        ggml_status status = ggml_backend_graph_compute(be, gf);
+        GGML_ASSERT(status == GGML_STATUS_SUCCESS);
+
+        out_vec.resize(ggml_nelements(ao_hist));
+        ggml_backend_tensor_get(ao_hist, out_vec.data(), 0, ggml_nbytes(ao_hist));
+        kv_vec.resize(ggml_nbytes(kv_tmp));
+        ggml_backend_tensor_get(kv_tmp, kv_vec.data(), 0, ggml_nbytes(kv_tmp));
+
+        ggml_gallocr_free(allocr);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+    };
+
+    ggml_backend_t cpu_be = ggml_backend_dev_init(cpu_dev, nullptr);
+    std::vector<float> ref_out, meta_out;
+    std::vector<int8_t> ref_kv, meta_kv;
+    run_on(cpu_be, ggml_backend_dev_buffer_type(cpu_dev), ref_out, ref_kv);
+    run_on(meta_be, meta_buft, meta_out, meta_kv);
+    ggml_backend_free(cpu_be);
+    ggml_backend_free(meta_be);
+
+    double max_diff = 0.0;
+    for (size_t i = 0; i < ref_out.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs((double) ref_out[i] - meta_out[i]));
+    }
+    const bool kv_exact = (ref_kv == meta_kv);
+    const bool ok = (max_diff == 0.0) && kv_exact;
+    printf("test-solokv-fused-meta (q=%d/%d, n_tok=%d, sparse=%d, 2 devs): max_abs_diff = %.6e, kv_exact = %d [%s]\n",
+            qid_rope, qid_abs, n_tokens, (int) sparse, max_diff, (int) kv_exact, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     bool ok = true;
     ok &= run_case(1, false);
@@ -753,5 +1199,17 @@ int main() {
     ok &= run_case(4, true);
     ok &= run_meta_case(1);
     ok &= run_meta_case(4);
+
+    // Phase 3 fused ops across all 4 tiers, dense/sparse, n_tokens 1/4
+    for (bool sparse : { false, true }) {
+        for (int nt : { 1, 4 }) {
+            ok &= run_fused_case(64, 128, 0, 0, nt, sparse);
+            ok &= run_fused_case(64, 128, 0, 1, nt, sparse);
+            ok &= run_fused_case(64, 128, 1, 2, nt, sparse);
+            ok &= run_fused_case(64,  64, 1, 2, nt, sparse);
+        }
+    }
+    ok &= run_fused_meta_case(0, 0, 1, false);
+    ok &= run_fused_meta_case(1, 2, 4, true);
     return ok ? 0 : 1;
 }

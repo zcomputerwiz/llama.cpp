@@ -13084,3 +13084,331 @@ void ggml_compute_forward_lightning_indexer(
         }
     }
 }
+
+// SoloKV (DELOS) CPU kernels (quant ids: 0=fp16, 1=fp8_e4m3fn, 2=int4_g64)
+
+static inline uint8_t solokv_f32_to_fp8e4m3(float x) {
+    const float xc = fminf(fmaxf(x, -448.0f), 448.0f);
+    uint32_t bits = 0;
+    memcpy(&bits, &xc, sizeof(bits));
+    const uint32_t sign = ((bits >> 31) & 1u) << 7;
+    const float ax = fabsf(xc);
+    uint32_t abits = 0;
+    memcpy(&abits, &ax, sizeof(abits));
+    const int32_t f_exp  = (int32_t) ((abits >> 23) & 0xFFu);
+    const uint32_t f_mant = abits & 0x7FFFFFu;
+    const int32_t sub_q = (int32_t) nearbyintf(ax * 512.0f);
+    const uint32_t odd = (f_mant >> 20) & 1u;
+    const uint32_t m_rounded = f_mant + 0x7FFFFu + odd;
+    const int32_t carry = (int32_t) (m_rounded >> 23);
+    const int32_t e_fp8 = (f_exp - 120) + carry;
+    const int32_t m_fp8 = (int32_t) ((m_rounded >> 20) & 0x7u);
+    int32_t norm_byte = (e_fp8 << 3) | m_fp8;
+    if (norm_byte < 0) {
+        norm_byte = 0;
+    }
+    if (norm_byte > 0x7E) {
+        norm_byte = 0x7E;
+    }
+    const int32_t mag = (ax < 0.015625f) ? sub_q : norm_byte;
+    return (uint8_t) (sign | (uint32_t) mag);
+}
+
+static inline float solokv_fp8e4m3_to_f32(uint8_t u) {
+    const uint32_t sign = ((uint32_t) u & 0x80u) << 24;
+    const uint32_t exp  = ((uint32_t) u >> 3) & 0x0Fu;
+    const uint32_t mant = (uint32_t) u & 0x07u;
+    if (exp == 0) {
+        const float sub = (float) mant * (1.0f / 512.0f);
+        return (u & 0x80u) ? -sub : sub;
+    }
+    const uint32_t bits = sign | ((exp + 120u) << 23) | (mant << 20);
+    float res = 0.0f;
+    memcpy(&res, &bits, sizeof(res));
+    return res;
+}
+
+static void solokv_pack_slice_cpu(const float * src, uint8_t * dst_data, uint8_t * dst_scale, int32_t dim, int32_t qid) {
+    if (qid == 0) {
+        ggml_fp16_t * dst16 = (ggml_fp16_t *) dst_data;
+        for (int32_t d = 0; d < dim; ++d) {
+            const float v = fminf(fmaxf(src[d], -65504.0f), 65504.0f);
+            dst16[d] = GGML_CPU_FP32_TO_FP16(v);
+        }
+    } else if (qid == 1) {
+        float amax = 1e-8f;
+        for (int32_t d = 0; d < dim; ++d) {
+            amax = fmaxf(amax, fabsf(src[d]));
+        }
+        const ggml_fp16_t sc16 = GGML_CPU_FP32_TO_FP16(amax / 448.0f);
+        memcpy(dst_scale, &sc16, sizeof(sc16));
+        const float inv_s = 1.0f / fmaxf(GGML_CPU_FP16_TO_FP32(sc16), 1e-12f);
+        for (int32_t d = 0; d < dim; ++d) {
+            dst_data[d] = solokv_f32_to_fp8e4m3(src[d] * inv_s);
+        }
+    } else {
+        ggml_fp16_t * sc16_arr = (ggml_fp16_t *) dst_scale;
+        const int32_t n_grp = dim / 64;
+        for (int32_t g = 0; g < n_grp; ++g) {
+            const float * sg = src + (size_t) g * 64;
+            float amax = 1e-8f;
+            for (int32_t j = 0; j < 64; ++j) {
+                amax = fmaxf(amax, fabsf(sg[j]));
+            }
+            const ggml_fp16_t sc16 = GGML_CPU_FP32_TO_FP16(amax / 7.0f);
+            sc16_arr[g] = sc16;
+            const float inv_s = 1.0f / fmaxf(GGML_CPU_FP16_TO_FP32(sc16), 1e-12f);
+            uint8_t * dg = dst_data + (size_t) g * 32;
+            for (int32_t j = 0; j < 32; ++j) {
+                int32_t q_lo = (int32_t) nearbyintf(sg[j]      * inv_s);
+                int32_t q_hi = (int32_t) nearbyintf(sg[j + 32] * inv_s);
+                q_lo = MAX(-7, MIN(7, q_lo)) + 8;
+                q_hi = MAX(-7, MIN(7, q_hi)) + 8;
+                dg[j] = (uint8_t) (q_lo | (q_hi << 4));
+            }
+        }
+    }
+}
+
+static inline float solokv_load_elem_cpu(const uint8_t * data, const uint8_t * scale, int32_t d, int32_t qid) {
+    if (qid == 0) {
+        ggml_fp16_t h;
+        memcpy(&h, data + (size_t) d * 2, sizeof(h));
+        return GGML_CPU_FP16_TO_FP32(h);
+    }
+    if (qid == 1) {
+        ggml_fp16_t h;
+        memcpy(&h, scale, sizeof(h));
+        return solokv_fp8e4m3_to_f32(data[d]) * GGML_CPU_FP16_TO_FP32(h);
+    }
+    const int32_t grp = d / 64;
+    const int32_t off = d % 64;
+    ggml_fp16_t h;
+    memcpy(&h, scale + (size_t) grp * 2, sizeof(h));
+    const uint8_t b = data[(size_t) grp * 32 + (off & 31)];
+    const int32_t nib = (off < 32) ? (int32_t) (b & 0x0Fu) : (int32_t) (b >> 4);
+    return (float) (nib - 8) * GGML_CPU_FP16_TO_FP32(h);
+}
+
+void ggml_compute_forward_solokv_pack(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * stage_r   = dst->src[0];
+    const ggml_tensor * stage_a   = dst->src[1];
+    const ggml_tensor * slot_idxs = dst->src[2];
+    ggml_tensor * kv_buf          = dst->src[3];
+
+    const int32_t r_dim    = ggml_get_op_params_i32(dst, 0);
+    const int32_t d_abs    = ggml_get_op_params_i32(dst, 1);
+    const int32_t qid_rope = ggml_get_op_params_i32(dst, 2);
+    const int32_t qid_abs  = ggml_get_op_params_i32(dst, 3);
+    const int32_t off_cr   = ggml_get_op_params_i32(dst, 4);
+    const int32_t off_ca   = ggml_get_op_params_i32(dst, 5);
+    const int32_t off_crs  = ggml_get_op_params_i32(dst, 6);
+    const int32_t off_cas  = ggml_get_op_params_i32(dst, 7);
+
+    const int64_t n_tokens = stage_r->ne[1];
+    const int64_t kv_size  = kv_buf->ne[1];
+    const size_t  row_nb   = kv_buf->nb[1];
+
+    for (int64_t t = params->ith; t < n_tokens; t += params->nth) {
+        const int64_t slot = slot_idxs->type == GGML_TYPE_I64
+                ? ((const int64_t *) slot_idxs->data)[t]
+                : (int64_t) ((const int32_t *) slot_idxs->data)[t];
+        if (slot < 0 || slot >= kv_size) {
+            continue;
+        }
+        uint8_t * row = (uint8_t *) kv_buf->data + (size_t) slot * row_nb;
+        const float * sr = (const float *) ((const uint8_t *) stage_r->data + (size_t) t * stage_r->nb[1]);
+        const float * sa = (const float *) ((const uint8_t *) stage_a->data + (size_t) t * stage_a->nb[1]);
+        solokv_pack_slice_cpu(sr, row + off_cr, row + off_crs, r_dim, qid_rope);
+        solokv_pack_slice_cpu(sa, row + off_ca, row + off_cas, d_abs, qid_abs);
+    }
+}
+
+void ggml_compute_forward_solokv_score(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * kv_buf    = dst->src[0];
+    const ggml_tensor * q_rot     = dst->src[1];
+    const ggml_tensor * q_tilde   = dst->src[2];
+    const ggml_tensor * dk_rope   = dst->src[3];
+    const ggml_tensor * kv_pos    = dst->src[4];
+    const ggml_tensor * sel_cells = dst->src[5];
+
+    const int32_t r_dim     = ggml_get_op_params_i32(dst, 0);
+    const int32_t d_abs     = ggml_get_op_params_i32(dst, 1);
+    const int32_t qid_rope  = ggml_get_op_params_i32(dst, 2);
+    const int32_t qid_abs   = ggml_get_op_params_i32(dst, 3);
+    const int32_t off_cr    = ggml_get_op_params_i32(dst, 4);
+    const int32_t off_ca    = ggml_get_op_params_i32(dst, 5);
+    const int32_t off_crs   = ggml_get_op_params_i32(dst, 6);
+    const int32_t off_cas   = ggml_get_op_params_i32(dst, 7);
+    const int32_t n_rep     = ggml_get_op_params_i32(dst, 8);
+    const int32_t n_tokens  = ggml_get_op_params_i32(dst, 9);
+    const float   kq_scale  = ggml_get_op_params_f32(dst, 10);
+    const float   freq_base = ggml_get_op_params_f32(dst, 11);
+    const int32_t sec0      = ggml_get_op_params_i32(dst, 12);
+    const int32_t sec1      = ggml_get_op_params_i32(dst, 13);
+    const int32_t sec2      = ggml_get_op_params_i32(dst, 14);
+    const int32_t rope_mode = ggml_get_op_params_i32(dst, 15);
+
+    const int64_t d_rot = q_rot->ne[0];
+    const int64_t g_cnt = q_rot->ne[2];
+    const int64_t n_kv  = kv_buf->ne[1];
+    const int64_t n_out = dst->ne[0];
+    const size_t  row_nb = kv_buf->nb[1];
+    const int64_t n_pos_per_embd = kv_pos->ne[0] / n_kv;
+    const int32_t * pos_data = (const int32_t *) kv_pos->data;
+    const int32_t * sel_data = sel_cells ? (const int32_t *) sel_cells->data : nullptr;
+
+    const bool dk_f16 = (dk_rope->type == GGML_TYPE_F16);
+    const int64_t total_work = g_cnt * n_tokens * n_out;
+    const int32_t half = (int32_t) (d_rot / 2);
+
+    std::vector<float> c_rope_tmp(r_dim);
+    std::vector<float> k_pre_tmp(d_rot);
+    std::vector<float> k_rot_tmp(d_rot);
+    std::vector<float> c_abs_tmp(d_abs);
+
+    for (int64_t w = params->ith; w < total_work; w += params->nth) {
+        const int64_t s   = w % n_out;
+        const int64_t tok = (w / n_out) % n_tokens;
+        const int64_t g   = w / (n_out * n_tokens);
+
+        const int32_t cell = sel_data ? sel_data[tok * n_out + s] : (int32_t) s;
+        if (cell < 0 || cell >= n_kv) {
+            for (int32_t r = 0; r < n_rep; ++r) {
+                float * out_ptr = (float *) ((uint8_t *) dst->data + (size_t) g * dst->nb[2] + (size_t) (tok * n_rep + r) * dst->nb[1]);
+                out_ptr[s] = -INFINITY;
+            }
+            continue;
+        }
+
+        const uint8_t * row = (const uint8_t *) kv_buf->data + (size_t) cell * row_nb;
+        for (int32_t i = 0; i < r_dim; ++i) {
+            c_rope_tmp[i] = solokv_load_elem_cpu(row + off_cr, row + off_crs, i, qid_rope);
+        }
+
+        const uint8_t * dk_g = (const uint8_t *) dk_rope->data + (size_t) g * dk_rope->nb[2];
+        for (int64_t d = 0; d < d_rot; ++d) {
+            float acc = 0.0f;
+            if (dk_f16) {
+                const ggml_fp16_t * dk_row = (const ggml_fp16_t *) (dk_g + (size_t) d * dk_rope->nb[1]);
+                for (int32_t i = 0; i < r_dim; ++i) {
+                    acc += GGML_CPU_FP16_TO_FP32(dk_row[i]) * c_rope_tmp[i];
+                }
+            } else {
+                const float * dk_row = (const float *) (dk_g + (size_t) d * dk_rope->nb[1]);
+                for (int32_t i = 0; i < r_dim; ++i) {
+                    acc += dk_row[i] * c_rope_tmp[i];
+                }
+            }
+            k_pre_tmp[d] = acc;
+        }
+
+        const int32_t pt = pos_data[cell];
+        const int32_t py = (n_pos_per_embd >= 4) ? pos_data[n_kv + cell] : pt;
+        const int32_t px = (n_pos_per_embd >= 4) ? pos_data[2 * n_kv + cell] : pt;
+        const bool is_imrope = (rope_mode == GGML_ROPE_TYPE_IMROPE);
+        const bool is_mrope  = (rope_mode == GGML_ROPE_TYPE_MROPE);
+        const bool is_neox   = (rope_mode & GGML_ROPE_TYPE_NEOX) != 0;
+        const int32_t sect_dims = sec0 + sec1 + sec2;
+
+        for (int32_t i = 0; i < half; ++i) {
+            const int32_t sector = (sect_dims > 0) ? (i % sect_dims) : i;
+            int32_t p = pt;
+            if (is_imrope) {
+                if ((sector % 3) == 1 && sector < 3 * sec1) {
+                    p = py;
+                } else if ((sector % 3) == 2 && sector < 3 * sec2) {
+                    p = px;
+                }
+            } else if (is_mrope) {
+                if (sector < sec0) {
+                    p = pt;
+                } else if (sector < sec0 + sec1) {
+                    p = py;
+                } else if (sector < sec0 + sec1 + sec2) {
+                    p = px;
+                }
+            }
+            const float theta = (float) p * powf(freq_base, -2.0f * (float) i / (float) d_rot);
+            const float c = cosf(theta);
+            const float sn = sinf(theta);
+            if (is_neox || is_imrope || is_mrope) {
+                const float x0 = k_pre_tmp[i];
+                const float x1 = k_pre_tmp[i + half];
+                k_rot_tmp[i]        = x0 * c - x1 * sn;
+                k_rot_tmp[i + half] = x0 * sn + x1 * c;
+            } else {
+                const float x0 = k_pre_tmp[2 * i];
+                const float x1 = k_pre_tmp[2 * i + 1];
+                k_rot_tmp[2 * i]     = x0 * c - x1 * sn;
+                k_rot_tmp[2 * i + 1] = x0 * sn + x1 * c;
+            }
+        }
+
+        for (int32_t d = 0; d < d_abs; ++d) {
+            c_abs_tmp[d] = solokv_load_elem_cpu(row + off_ca, row + off_cas, d, qid_abs);
+        }
+
+        for (int32_t r = 0; r < n_rep; ++r) {
+            const int64_t rt = tok * n_rep + r;
+            const float * qr = (const float *) ((const uint8_t *) q_rot->data   + (size_t) g * q_rot->nb[2]   + (size_t) rt * q_rot->nb[1]);
+            const float * qt = (const float *) ((const uint8_t *) q_tilde->data + (size_t) g * q_tilde->nb[2] + (size_t) rt * q_tilde->nb[1]);
+
+            float sc_r = 0.0f;
+            for (int64_t d = 0; d < d_rot; ++d) {
+                sc_r += qr[d] * k_rot_tmp[d];
+            }
+            float sc_a = 0.0f;
+            for (int32_t d = 0; d < d_abs; ++d) {
+                sc_a += qt[d] * c_abs_tmp[d];
+            }
+            float * out_ptr = (float *) ((uint8_t *) dst->data + (size_t) g * dst->nb[2] + (size_t) rt * dst->nb[1]);
+            out_ptr[s] = sc_r * kq_scale + sc_a;
+        }
+    }
+}
+
+void ggml_compute_forward_solokv_pv(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * kv_buf    = dst->src[0];
+    const ggml_tensor * p_hist    = dst->src[1];
+    const ggml_tensor * sel_cells = dst->src[2];
+
+    const int32_t d_abs    = ggml_get_op_params_i32(dst, 0);
+    const int32_t qid_abs  = ggml_get_op_params_i32(dst, 1);
+    const int32_t off_ca   = ggml_get_op_params_i32(dst, 2);
+    const int32_t off_cas  = ggml_get_op_params_i32(dst, 3);
+    const int32_t n_rep    = ggml_get_op_params_i32(dst, 4);
+    const int32_t n_tokens = ggml_get_op_params_i32(dst, 5);
+
+    const int64_t g_cnt  = p_hist->ne[2];
+    const int64_t n_kv   = kv_buf->ne[1];
+    const int64_t n_sel  = p_hist->ne[0];
+    const size_t  row_nb = kv_buf->nb[1];
+    const int32_t * sel_data = sel_cells ? (const int32_t *) sel_cells->data : nullptr;
+
+    const int64_t total_rows = g_cnt * (int64_t) n_rep * n_tokens;
+    for (int64_t w = params->ith; w < total_rows; w += params->nth) {
+        const int64_t rt  = w % ((int64_t) n_rep * n_tokens);
+        const int64_t g   = w / ((int64_t) n_rep * n_tokens);
+        const int64_t tok = rt / n_rep;
+
+        const float * p_row = (const float *) ((const uint8_t *) p_hist->data + (size_t) g * p_hist->nb[2] + (size_t) rt * p_hist->nb[1]);
+        float * out_row     = (float *) ((uint8_t *) dst->data + (size_t) g * dst->nb[2] + (size_t) rt * dst->nb[1]);
+        memset(out_row, 0, (size_t) d_abs * sizeof(float));
+
+        for (int64_t s = 0; s < n_sel; ++s) {
+            const float p = p_row[s];
+            if (p == 0.0f) {
+                continue;
+            }
+            const int32_t cell = sel_data ? sel_data[tok * n_sel + s] : (int32_t) s;
+            if (cell < 0 || cell >= n_kv) {
+                continue;
+            }
+            const uint8_t * row = (const uint8_t *) kv_buf->data + (size_t) cell * row_nb;
+            for (int32_t d = 0; d < d_abs; ++d) {
+                out_row[d] += p * solokv_load_elem_cpu(row + off_ca, row + off_cas, d, qid_abs);
+            }
+        }
+    }
+}

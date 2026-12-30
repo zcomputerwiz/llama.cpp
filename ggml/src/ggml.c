@@ -1110,6 +1110,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "TOP_K_MASK",
 
+    "SOLOKV_PACK",
+    "SOLOKV_SCORE",
+    "SOLOKV_PV",
+
     "UNARY",
 
     "MAP_CUSTOM1",
@@ -1130,7 +1134,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1227,6 +1231,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
 
+    "solokv_pack(kv,r,a,idx)",
+    "solokv_score(kv,qr,qt,dk,pos,sel)",
+    "solokv_pv(kv,p,sel)",
+
     "unary(x)",
 
     "map_custom(x)",
@@ -1247,7 +1255,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6713,6 +6721,189 @@ struct ggml_tensor * ggml_lightning_indexer(
     result->src[2] = weights;
     result->src[3] = mask;
 
+    return result;
+}
+
+static inline int32_t ggml_solokv_round_up(int32_t x, int32_t align) {
+    return ((x + align - 1) / align) * align;
+}
+
+struct ggml_solokv_layout ggml_solokv_get_layout(
+        int32_t r_dim,
+        int32_t d_abs,
+        int32_t qid_rope,
+        int32_t qid_abs) {
+    GGML_ASSERT(r_dim > 0 && d_abs > 0);
+    GGML_ASSERT(qid_rope >= 0 && qid_rope <= 2);
+    GGML_ASSERT(qid_abs  >= 0 && qid_abs  <= 2);
+    if (qid_rope == 2) { GGML_ASSERT(r_dim % 64 == 0); }
+    if (qid_abs  == 2) { GGML_ASSERT(d_abs % 64 == 0); }
+
+    const int32_t cr_bytes  = qid_rope == 0 ? r_dim * 2 : (qid_rope == 1 ? r_dim : r_dim / 2);
+    const int32_t ca_bytes  = qid_abs  == 0 ? d_abs * 2 : (qid_abs  == 1 ? d_abs : d_abs / 2);
+    const int32_t crs_bytes = qid_rope == 0 ? 0 : (qid_rope == 1 ? 2 : (r_dim / 64) * 2);
+    const int32_t cas_bytes = qid_abs  == 0 ? 0 : (qid_abs  == 1 ? 2 : (d_abs / 64) * 2);
+
+    struct ggml_solokv_layout layout;
+    layout.r_dim     = r_dim;
+    layout.d_abs     = d_abs;
+    layout.qid_rope  = qid_rope;
+    layout.qid_abs   = qid_abs;
+    layout.off_cr    = 0;
+    layout.off_ca    = ggml_solokv_round_up(layout.off_cr  + cr_bytes,  16);
+    layout.off_crs   = ggml_solokv_round_up(layout.off_ca  + ca_bytes,  16);
+    layout.off_cas   = ggml_solokv_round_up(layout.off_crs + crs_bytes, 16);
+    layout.row_bytes = ggml_solokv_round_up(layout.off_cas + cas_bytes, 16);
+    return layout;
+}
+
+struct ggml_tensor * ggml_solokv_pack(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * kv_buf,
+        struct ggml_tensor  * stage_r,
+        struct ggml_tensor  * stage_a,
+        struct ggml_tensor  * slot_idxs,
+        int32_t               qid_rope,
+        int32_t               qid_abs) {
+    GGML_ASSERT(kv_buf->type == GGML_TYPE_I8);
+    GGML_ASSERT(stage_r->type == GGML_TYPE_F32);
+    GGML_ASSERT(stage_a->type == GGML_TYPE_F32);
+    GGML_ASSERT(slot_idxs->type == GGML_TYPE_I64 || slot_idxs->type == GGML_TYPE_I32);
+    GGML_ASSERT(stage_r->ne[1] == stage_a->ne[1]);
+    GGML_ASSERT(stage_r->ne[1] == slot_idxs->ne[0]);
+    GGML_ASSERT(ggml_is_contiguous(stage_r));
+    GGML_ASSERT(ggml_is_contiguous(stage_a));
+    GGML_ASSERT(ggml_is_contiguous(slot_idxs));
+    GGML_ASSERT(ggml_is_contiguous_rows(kv_buf));
+
+    const struct ggml_solokv_layout lay = ggml_solokv_get_layout(
+            (int32_t) stage_r->ne[0], (int32_t) stage_a->ne[0], qid_rope, qid_abs);
+    GGML_ASSERT(kv_buf->ne[0] >= lay.row_bytes);
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, kv_buf);
+    result->op     = GGML_OP_SOLOKV_PACK;
+    result->src[0] = stage_r;
+    result->src[1] = stage_a;
+    result->src[2] = slot_idxs;
+    result->src[3] = kv_buf;
+
+    const int32_t params[8] = {
+        lay.r_dim, lay.d_abs, lay.qid_rope, lay.qid_abs,
+        lay.off_cr, lay.off_ca, lay.off_crs, lay.off_cas,
+    };
+    ggml_set_op_params(result, params, sizeof(params));
+    return result;
+}
+
+struct ggml_tensor * ggml_solokv_score(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * kv_buf,
+        struct ggml_tensor  * q_rot,
+        struct ggml_tensor  * q_tilde,
+        struct ggml_tensor  * dk_rope,
+        struct ggml_tensor  * kv_pos,
+        struct ggml_tensor  * sel_cells,
+        int32_t               r_dim,
+        int32_t               d_abs,
+        int32_t               qid_rope,
+        int32_t               qid_abs,
+        int32_t               n_rep,
+        float                 kq_scale,
+        float                 rope_freq_base,
+        const int32_t         rope_sections[3],
+        int32_t               rope_mode) {
+    GGML_ASSERT(kv_buf->type == GGML_TYPE_I8);
+    GGML_ASSERT(q_rot->type == GGML_TYPE_F32);
+    GGML_ASSERT(q_tilde->type == GGML_TYPE_F32);
+    GGML_ASSERT(dk_rope->type == GGML_TYPE_F16 || dk_rope->type == GGML_TYPE_F32);
+    GGML_ASSERT(kv_pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(q_rot));
+    GGML_ASSERT(ggml_is_contiguous(q_tilde));
+    GGML_ASSERT(ggml_is_contiguous(dk_rope));
+    GGML_ASSERT(ggml_is_contiguous(kv_pos));
+    GGML_ASSERT(ggml_is_contiguous_rows(kv_buf));
+
+    const struct ggml_solokv_layout lay = ggml_solokv_get_layout(r_dim, d_abs, qid_rope, qid_abs);
+    GGML_ASSERT(kv_buf->ne[0] >= lay.row_bytes);
+    GGML_ASSERT(dk_rope->ne[0] == r_dim);
+    GGML_ASSERT(dk_rope->ne[1] == q_rot->ne[0]);
+    GGML_ASSERT(dk_rope->ne[2] == q_rot->ne[2]);
+    GGML_ASSERT(q_tilde->ne[0] == d_abs);
+    GGML_ASSERT(q_tilde->ne[1] == q_rot->ne[1]);
+    GGML_ASSERT(q_tilde->ne[2] == q_rot->ne[2]);
+    GGML_ASSERT(n_rep > 0 && q_rot->ne[1] % n_rep == 0);
+
+    const int64_t n_tokens = q_rot->ne[1] / n_rep;
+    const int64_t n_out    = sel_cells ? sel_cells->ne[0] : kv_buf->ne[1];
+    if (sel_cells != NULL) {
+        GGML_ASSERT(sel_cells->type == GGML_TYPE_I32);
+        GGML_ASSERT(sel_cells->ne[1] == n_tokens);
+        GGML_ASSERT(ggml_is_contiguous(sel_cells));
+    }
+
+    int64_t ne[4] = { n_out, q_rot->ne[1], q_rot->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
+    result->op     = GGML_OP_SOLOKV_SCORE;
+    result->src[0] = kv_buf;
+    result->src[1] = q_rot;
+    result->src[2] = q_tilde;
+    result->src[3] = dk_rope;
+    result->src[4] = kv_pos;
+    result->src[5] = sel_cells;
+
+    int32_t scale_i32 = 0;
+    int32_t freq_i32  = 0;
+    memcpy(&scale_i32, &kq_scale, sizeof(float));
+    memcpy(&freq_i32,  &rope_freq_base, sizeof(float));
+
+    const int32_t params[16] = {
+        lay.r_dim, lay.d_abs, lay.qid_rope, lay.qid_abs,
+        lay.off_cr, lay.off_ca, lay.off_crs, lay.off_cas,
+        n_rep, (int32_t) n_tokens, scale_i32, freq_i32,
+        rope_sections ? rope_sections[0] : 0,
+        rope_sections ? rope_sections[1] : 0,
+        rope_sections ? rope_sections[2] : 0,
+        rope_mode,
+    };
+    ggml_set_op_params(result, params, sizeof(params));
+    return result;
+}
+
+struct ggml_tensor * ggml_solokv_pv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * kv_buf,
+        struct ggml_tensor  * p_hist,
+        struct ggml_tensor  * sel_cells,
+        int32_t               d_abs,
+        int32_t               qid_abs,
+        int32_t               off_ca,
+        int32_t               off_cas,
+        int32_t               n_rep,
+        int32_t               n_tokens) {
+    GGML_ASSERT(kv_buf->type == GGML_TYPE_I8);
+    GGML_ASSERT(p_hist->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(p_hist));
+    GGML_ASSERT(ggml_is_contiguous_rows(kv_buf));
+    GGML_ASSERT(d_abs > 0 && qid_abs >= 0 && qid_abs <= 2);
+    GGML_ASSERT(n_rep > 0 && n_tokens > 0 && p_hist->ne[1] == (int64_t) n_rep * n_tokens);
+    if (sel_cells != NULL) {
+        GGML_ASSERT(sel_cells->type == GGML_TYPE_I32);
+        GGML_ASSERT(sel_cells->ne[0] == p_hist->ne[0]);
+        GGML_ASSERT(sel_cells->ne[1] == n_tokens);
+        GGML_ASSERT(ggml_is_contiguous(sel_cells));
+    } else {
+        GGML_ASSERT(p_hist->ne[0] == kv_buf->ne[1]);
+    }
+
+    int64_t ne[4] = { d_abs, p_hist->ne[1], p_hist->ne[2], 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 3, ne);
+    result->op     = GGML_OP_SOLOKV_PV;
+    result->src[0] = kv_buf;
+    result->src[1] = p_hist;
+    result->src[2] = sel_cells;
+
+    const int32_t params[6] = { d_abs, qid_abs, off_ca, off_cas, n_rep, n_tokens };
+    ggml_set_op_params(result, params, sizeof(params));
     return result;
 }
 
