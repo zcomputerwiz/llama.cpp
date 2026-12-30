@@ -271,3 +271,37 @@ Not worth building on the current code (`bbb9feb99`, dual 3090, c=16384, 14 prom
 - Experimental server flag `--muse-tree-early` (default off), single-slot async Muse DFlash2, 16 tree nodes. The usual early state path excludes trees. Queue all 16 feature rows before target synchronization, relying on the target feature event. Reuse tree cell tracking in the draft context to drop rejected nodes after sampling. This overlaps the draft projections with host acceptance. It does not bypass the dependency on target features.
 - Nsight Systems node captures (2 prompts, 300 outputs each) flagged possible CUDA data loss during shutdown in both runs. In 85 control and 99 experimental complete graph intervals the median time from verifier end to first state kernel was 642 vs 200 us. Last state kernel to draft start grew from 348 to 609 us. Overall handoff 1281 vs 1103 us. Treat as directional. Remaining work includes input copies and graph submission after acceptance.
 - Unprofiled dual 3090, Muse fcE, draft TP off, 16K context, Q4_0/Q8_0, 14 held-out prompts capped at 512 tokens. Early / off / off / early 280.93 / 267.09 / 266.51 / 278.65 t/s, CPU 86.7 / 93.6 / 88.3 / 90.2%. First pair used the prototype, reversed pair the guarded CLI build. Each mode reproduced its own 14 hashes. Pooled 266.80 to 279.78 t/s. Per run control 6769 generated, 5687/15711 accepted vs early 6807 generated, 5718/15881. Ten prompts changed text across modes. No additional prompts with a 20-token phrase repeated more than twice in the CLI pair. This is not a quality evaluation. Test long contexts, cancellation and mixed requests before enabling by default.
+
+## Update (2026-12-29): Muse IQ3_XXS L40-MLP + DFPF-E2E-v2 + Vulkan XAttn + k8v4
+
+- Branch `muse-l40-kv-skip-dev` (based on `development`), HEAD `3186df7ef`.
+- Key commits:
+  - `f21550d8f`: `MKVS v1` prefill KV skip adapter with Walsh-Hadamard `self_k_rot` / `self_v_rot` rotation for quantized KV caches.
+  - `2359160f1`: guard null `t_layer_inp[il]` in `build_layer_inp_dev()`.
+  - `a0e5fb4a5`: `MKVS v2` shared-trunk residual SiLU MLP + `draft_dflash::process` stale-inject guard.
+  - `6ad88a788`: `DFPF v1/v2` target feature predictor (`LLAMA_MUSE_DFLASH_PRED`) predicting `h40 -> h50` for DFlash2 during bulk prefill.
+  - `4dce03a4c`: load `MKVS` and `DFPF` 2D weights as `GGML_TYPE_F16` on device (1D biases stay `F32`) to hit Vulkan native `matmul_f16_f32` / `SPV_DOT2` shaders on RDNA 2 (`gfx1030`).
+  - `3186df7ef`: guard null `buf_ctx` / `dev_buffer` in `ggml_backend_vk_kv_set_planar` so `-fit on` works cleanly with planar KV (`-ctk q8_0 -ctv q4_0`), XAttention, and DFlash2.
+- Best production adapters (`D:\DeepThought\llama-p2p\muse-kv-skip-iq3\`):
+  - `stage15_2m_mlp_l40_h2048.bin` (108 MB disk, 54 MB VRAM as F16): trained on 2.02M tok from `IQ3_XXS.gguf`, held-out `K_R2=0.9759 / K_cos=0.9860`, `V_R2=0.9228 / V_cos=0.9535` (`L43=0.9708`, `L47=0.9342`, `L51=0.8635`).
+  - `dfpf_l40_2m_h2048_e2e_v2.bin` (143 MB disk/VRAM as F16): `DFPF v2` fine-tuned 1800 steps end-to-end through frozen DFlash2 (`stage_ab_600_qat_q2_best.safetensors`) with `0.5*ce + 0.5*kl` (`gamma=6.0`) + MSE regularizer. Held-out (4743 blocks): `mean0..3` `0.6590 -> 0.6676`, `pos0` `0.789 -> 0.803`, `h50` MSE `8.402 -> 6.766` (-19.5%); `EXACT` decode untouched at `0.6867` (`pos0=0.833`).
+- Rejected `DFPF` follow-ups (both kept `EXACT` at `0.6867`, neither beat `e2e_v2`):
+  - Tuning DFlash2 directly (`fc_lr=1e-4`, `layer_lr=2e-5`): `DFPF pos0` `0.791 -> 0.797`, but `EXACT mean0..3` dropped `0.6867 -> 0.6765`.
+  - Unfreezing `w_lin` (`wlin_lr=1e-5`, `mlp_lr=3e-5`): `mean0..3` `0.6675 -> 0.6652` (MSE `6.766 -> 6.714`).
+  - Adding `[h40, h40 - h38]` delta branch: `mean0..3` `0.6675 -> 0.6672` (MSE `6.766 -> 6.700`).
+- Recommended KV config: `-ctk q8_0 -ctv q4_0` (sharper Keys for attention dot products, 4-bit Values for memory; strictly better than inverted `q4_0`/`q8_0`).
+- Vulkan RTX 3090 (`dev-l40`, XAttn + planar KV + `-fit on` + DFlash2 `ft600-qat`, `k8v4`) verified results:
+  - 32K / 64K / 128K multi-needle (`3/3` needles on all 6 runs):
+    - `base`: 32K `1123.8 t/s` (`81.5` dec, `44.98%` acc), 64K `1080.9 t/s` (`70.6` dec, `41.90%` acc), 128K `970.3 t/s` (`74.8` dec, `53.58%` acc, `112.19 s` wall).
+    - `l40 + dfpf-orig`: 32K `1400.5 t/s` (`68.5` dec, `36.33%` acc), 64K `1354.6 t/s` (`55.9` dec, `31.49%` acc), 128K `1227.6 t/s` (`1.265x` pp, `44.8` dec, `29.74%` acc, `98.83 s` wall).
+  - Hard untouched eval repos `7..12` (`triton`, `networkx`, `numpy`, `mpmath`, `flash-attention`, `wandb`; `temp=1.0, top_p=0.95, top_k=64`, `max_tokens=6144`):
+    - `base` (52L): `6/6` stop, `F1=0.4718`, `item_rec=73.44%`, `1135.9 t/s` pp (`126.25 s`), `60.0 t/s` dec, `27.99%` acc.
+    - `l40 + dfpf-orig`: `6/6` stop, `F1=0.4792`, `item_rec=76.56%`, `1424.1 t/s` pp (`1.254x`, `100.70 s`), `53.0 t/s` dec, `25.36%` acc.
+    - `l40 + dfpf-e2e-v2`: `6/6` stop, `F1=0.4951`, `item_rec=73.44%`, `1426.7 t/s` pp (`1.256x`, `100.52 s`), `52.2 t/s` dec, `24.19%` acc.
+- Earlier `max_tokens=3072` cliff: `flash-attention:9` truncated `3/3` on `UD-Q4_K_XL`, `IQ3 base`, and `IQ3 l40`; `mpmath:9` truncated `1/3` on `Q4` (`3065/3027/3072`) and `IQ3 base` (`3072/3034/3005`) and `3/3` on `IQ3 l40`. All 18 outputs were coherent with zero hedging.
+- Env vars for RX 6800 deployment:
+  - `LLAMA_MUSE_KV_SKIP_ADAPTER=...\stage15_2m_mlp_l40_h2048.bin`
+  - `LLAMA_MUSE_KV_SKIP_FULL_ONLY=1`
+  - `LLAMA_MUSE_DFLASH_PRED=...\dfpf_l40_2m_h2048_e2e_v2.bin`
+  - Flags: `-fa 1 -ctk q8_0 -ctv q4_0 -md dflash-muse-ft600-qat-q2-hybrid-q2q4q8-imatrix.gguf --spec-type draft-dflash2 --spec-draft-n-max 15`
+
