@@ -299,9 +299,39 @@ Not worth building on the current code (`bbb9feb99`, dual 3090, c=16384, 14 prom
     - `l40 + dfpf-orig`: `6/6` stop, `F1=0.4792`, `item_rec=76.56%`, `1424.1 t/s` pp (`1.254x`, `100.70 s`), `53.0 t/s` dec, `25.36%` acc.
     - `l40 + dfpf-e2e-v2`: `6/6` stop, `F1=0.4951`, `item_rec=73.44%`, `1426.7 t/s` pp (`1.256x`, `100.52 s`), `52.2 t/s` dec, `24.19%` acc.
 - Earlier `max_tokens=3072` cliff: `flash-attention:9` truncated `3/3` on `UD-Q4_K_XL`, `IQ3 base`, and `IQ3 l40`; `mpmath:9` truncated `1/3` on `Q4` (`3065/3027/3072`) and `IQ3 base` (`3072/3034/3005`) and `3/3` on `IQ3 l40`. All 18 outputs were coherent with zero hedging.
-- Env vars for RX 6800 deployment:
+- Earlier Vulkan configuration for comparison:
   - `LLAMA_MUSE_KV_SKIP_ADAPTER=...\stage15_2m_mlp_l40_h2048.bin`
   - `LLAMA_MUSE_KV_SKIP_FULL_ONLY=1`
   - `LLAMA_MUSE_DFLASH_PRED=...\dfpf_l40_2m_h2048_e2e_v2.bin`
   - Flags: `-fa 1 -ctk q8_0 -ctv q4_0 -md dflash-muse-ft600-qat-q2-hybrid-q2q4q8-imatrix.gguf --spec-type draft-dflash2 --spec-draft-n-max 15`
 
+## Muse IQ3 - isolated upper SWA and demand-driven DFPF
+
+For single-slot text completion with the ft600 Q2 hybrid DFlash2 drafter, set `LLAMA_MUSE_KV_SKIP_ADAPTER` to the L40 stage15_2m_mlp_l40_h2048.bin file.
+Use `-np 1 -sm none -fa 1 -ctk q8_0 -ctv q4_0 -b 2048 -ub 2048 -md <draft.gguf> --spec-type draft-dflash2 --spec-draft-n-max 15`.
+LLAMA_MUSE_KV_SKIP_FULL_ONLY defaults to 1. LLAMA_MUSE_KV_SKIP_TAIL can extend the full-depth tail beyond the model's 2048-token minimum.
+Leave LLAMA_MUSE_DFLASH_PRED unset for this drafter. All five draft layers have a 2048-token attention window.
+The server discards target features outside the draft window even if a predictor path is configured. Inside the tail it uses full-depth target features.
+A drafter that needs earlier features can still use the predictor. Missing required projections fall back to full-depth processing.
+
+Only server batches explicitly marked as eligible prefix chunks can skip layers.
+Every physical tail microbatch runs all 52 layers. The nine upper SWA layers mask skipped positions during warmup.
+The three global layers retain predicted K/V. The graph clears skipped rows before they can reach checkpoints.
+The server rejects reuse that would expose an incomplete upper window.
+
+Vulkan RTX 3090, IQ3_XXS, greedy three-value retrieval, 1024 generation limit.
+The paired run forced E2E-v2 feature production versus discarding unused features on the same masked build.
+Both arms recovered 9/9 values, stopped naturally and matched complete response hashes and draft counts.
+
+| Prompt tokens | E2E-v2 pp t/s | Discard pp t/s | E2E-v2 wall s | Discard wall s | Draft accepted / proposed |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 25681 | 1364.2 | 1380.2 | 26.21 | 26.04 | 472 / 1155 |
+| 51141 | 1349.6 | 1355.2 | 47.67 | 47.53 | 600 / 1410 |
+| 102061 | 1218.1 | 1229.8 | 96.44 | 95.50 | 509 / 1515 |
+
+One pair per length with varying host load. The omitted predictor payload is 143165440 bytes (136.53 MiB) before allocator alignment.
+A final run with the old predictor variable set logged MKVS loading and skipped DFPF loading. All three message hashes and draft counts matched the paired runs. Wall times were 26.02, 48.11 and 95.68 s.
+
+For the isolation regression, disable prompt caching and DFlash, request one greedy token with n_probs=3, and interleave the same 4096-token prompt A with unrelated 2048-token prompts B and C (A B A C A).
+Compare the complete top-three records for A within each -ub setting. Both 512 and 2048 passed.
+At -ub 2048 the one-token cached replay also matched across all three A requests. Comparing fresh to cached replay changed the selected token log probability slightly in both full-depth and MKVS runs.

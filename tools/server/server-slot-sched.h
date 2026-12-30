@@ -35,12 +35,14 @@ struct server_prompt {
     // the disk cache keeps a checkpoint there, other prompts with the same system prompt can use it
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
+    llama_pos mkvs_reuse_min = 0; // first query with a complete upper SWA window
 
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
         last_user_pos = -1;
+        mkvs_reuse_min = 0;
     }
 
     int n_tokens() const {
@@ -54,6 +56,7 @@ struct server_prompt {
             lora,
             n_system,
             last_user_pos,
+            mkvs_reuse_min,
         };
     }
 

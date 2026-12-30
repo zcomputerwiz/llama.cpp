@@ -936,6 +936,10 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     }
 
     mctx->get_swa()->set_input_attn_mask(self_attn_mask_swa, ubatch, cparams.causal_attn);
+    if (upper_swa.raw) {
+        upper_swa.min_pos = ubatch->mkvs_swa_start;
+        mctx->get_swa()->set_input_attn_mask(upper_swa, ubatch, cparams.causal_attn);
+    }
 }
 
 bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
@@ -945,6 +949,9 @@ bool llm_graph_input_attn_kv_iswa::can_reuse(const llm_graph_params & params) {
 
     if ((self_attn_mask.causal_pos || self_attn_mask_swa.causal_pos) &&
             (params.ubatch.n_seqs_unq != 1 || params.ubatch.is_pos_2d() || params.cparams.causal_attn != cparams.causal_attn)) {
+        return false;
+    }
+    if (upper_swa.raw && !can_reuse_attn_mask(upper_swa, mctx->get_swa(), params.ubatch, params.cparams)) {
         return false;
     }
     if (dense_mask_row && (params.ubatch.n_seqs_unq != 1 || params.cparams.causal_attn)) {
@@ -1693,6 +1700,7 @@ void llm_graph_result::reset() {
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
 
+    mkvs_cut = 0;
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
@@ -1749,7 +1757,7 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_h_nextn != nullptr) {
         ggml_set_output(t_h_nextn);
     }
-    {
+    if (!params.ubatch.discard_layer_inputs) {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
         for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
             if (embeddings_layer_inp[il]) {
@@ -4189,8 +4197,9 @@ ggml_tensor * llm_graph_context::build_attn(
             int       il) const {
     const bool is_swa = hparams.is_swa(il);
 
-    const auto & kq_mask = is_swa ? inp->self_attn_mask_swa.raw  : inp->self_attn_mask.raw;
-    const auto & kv_rows = is_swa ? inp->self_attn_mask_swa.rows : inp->self_attn_mask.rows;
+    const auto & swa = inp->upper_swa.raw && il >= ubatch.mkvs_cut ? inp->upper_swa : inp->self_attn_mask_swa;
+    const auto & kq_mask = is_swa ? swa.raw  : inp->self_attn_mask.raw;
+    const auto & kv_rows = is_swa ? swa.rows : inp->self_attn_mask.rows;
 
     return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, kv_rows, sinks, v_mla, kq_scale, il, kq_b, nullptr);
 }
@@ -4480,6 +4489,9 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
             build_muse_causal(inp->self_attn_mask_swa, swa, (int32_t) hparams.n_swa);
         } else {
             inp->self_attn_mask_swa = build_attn_inp_attn_mask(ctx0, swa, ubatch, cparams);
+        }
+        if (ubatch.mkvs_cut > 0) {
+            inp->upper_swa = build_attn_inp_attn_mask(ctx0, swa, ubatch, cparams);
         }
     }
 
@@ -5068,7 +5080,7 @@ void llm_graph_context::build_logits() const {
 }
 
 void llm_graph_context::build_layer_inp_dev() const {
-    if (!cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
+    if (ubatch.discard_layer_inputs || !cparams.embeddings_layer_inp_dev || layer_inp_dev == nullptr) {
         return;
     }
     for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {

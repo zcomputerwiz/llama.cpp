@@ -1248,6 +1248,8 @@ struct llama_model_muse_spark : public llama_model_base {
 };
 
 struct llama_model_muse_glimmer : public llama_model_base {
+    struct adapters;
+    std::shared_ptr<adapters> prefill_adapters;
     llama_model_muse_glimmer(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;

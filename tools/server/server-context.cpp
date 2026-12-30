@@ -1066,9 +1066,12 @@ struct server_slot {
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
 
+    llama_muse_prefill muse_prefill;
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
+        muse_prefill = {};
         spec_is_replay = false;
 
         // a request that stops during verification leaves its tree behind, the next prompt is not a tree
@@ -1797,6 +1800,7 @@ private:
 
     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
     int32_t n_swa_reuse;
+    int32_t mkvs_tail = 0;
 
     // slots / clients
     std::vector<server_slot> slots;
@@ -2180,6 +2184,17 @@ private:
                 params_base.swa_full = false;
                 SRV_WRN("%s\n", "swa_full is not supported by this model, it will be disabled");
             }
+        }
+
+        mkvs_tail = 0;
+        const char * adapter = std::getenv("LLAMA_MUSE_KV_SKIP_ADAPTER");
+        char arch[64] = {};
+        if (adapter && adapter[0] && params_base.n_parallel == 1 &&
+                llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 &&
+                std::string(arch) == "muse-glimmer") {
+            const char * tail = std::getenv("LLAMA_MUSE_KV_SKIP_TAIL");
+            mkvs_tail = std::max<int32_t>(llama_model_n_swa(model_tgt), tail ? std::atoi(tail) : 0);
+            SRV_INF("Muse MKVS full-depth tail = %d tokens\n", mkvs_tail);
         }
 
         n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
@@ -5564,6 +5579,9 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+                        if (n_past == 0 || restored_ckpt) {
+                            slot.prompt.mkvs_reuse_min = 0;
+                        }
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -5639,7 +5657,14 @@ private:
                         batch.size() == 0 && slot.stats.n_prompt_cached == 0 && slot.prompt.n_tokens() < prefix_end &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->n_tokens_shared == 0 &&
                         !input_tokens.has_mtmd && !slot.need_embd();
-                    const int32_t prompt_batch_end = loop_prefix ? prefix_end : prompt_tokens;
+                    const bool muse_prompt = mkvs_tail > 0 && slots.size() == 1 && batch.size() == 0 &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->n_tokens_shared == 0 &&
+                        !input_tokens.has_mtmd && !slot.need_embd();
+                    slot.muse_prefill.prefix = muse_prompt && slot.prompt.n_tokens() < prompt_tokens - mkvs_tail;
+                    int32_t prompt_batch_end = loop_prefix ? prefix_end : prompt_tokens;
+                    if (slot.muse_prefill.prefix) {
+                        prompt_batch_end = prompt_tokens - mkvs_tail;
+                    }
                     bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && !loop_prefix;
 
                     // make checkpoints only for completion tasks
@@ -5771,20 +5796,6 @@ private:
                         //  - 4 + n_ubatch
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
-                        // keep an explicit full-depth tail for MKVS prefill skip so SWA caches are populated
-                        static const int32_t mkvs_skip_tail = [] {
-                            const char * adapter = std::getenv("LLAMA_MUSE_KV_SKIP_ADAPTER");
-                            if (!adapter || !adapter[0]) {
-                                return 0;
-                            }
-                            const char * tail = std::getenv("LLAMA_MUSE_KV_SKIP_TAIL");
-                            const int32_t v = tail ? std::atoi(tail) : 2048;
-                            return v > 0 ? v : 0;
-                        }();
-                        if (mkvs_skip_tail > 0 && slot.task->n_tokens() == slot.prompt.n_tokens() + mkvs_skip_tail) {
-                            break;
-                        }
-
                         if (do_checkpoint) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
@@ -5809,22 +5820,6 @@ private:
                     }
 
                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
-
-                    // force full-depth evaluation for chunks inside the MKVS tail window
-                    static const int32_t mkvs_skip_tail_force = [] {
-                        const char * adapter = std::getenv("LLAMA_MUSE_KV_SKIP_ADAPTER");
-                        if (!adapter || !adapter[0]) {
-                            return 0;
-                        }
-                        const char * tail = std::getenv("LLAMA_MUSE_KV_SKIP_TAIL");
-                        const int32_t v = tail ? std::atoi(tail) : 2048;
-                        return v > 0 ? v : 0;
-                    }();
-                    if (mkvs_skip_tail_force > 0 && n_tokens_cur > 0 &&
-                            slot.task->n_tokens() - slot.prompt.n_tokens() < mkvs_skip_tail_force &&
-                            slot.prompt.n_tokens() < slot.task->n_tokens()) {
-                        batch.set_output(batch.size() - 1, true);
-                    }
 
                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
 
@@ -5863,6 +5858,11 @@ private:
                     // nothing to checkpoint yet
                     // TODO: is this check needed?
                     if (do_checkpoint && pos_min < 0) {
+                        do_checkpoint = false;
+                    }
+
+                    // The checkpoint precedes this batch. Wait for the full upper SWA window.
+                    if (slot.prompt.mkvs_reuse_min > 0 && pos_max < slot.prompt.mkvs_reuse_min) {
                         do_checkpoint = false;
                     }
 
@@ -6077,7 +6077,43 @@ private:
                     (slots.front().state == SLOT_STATE_PROCESSING_PROMPT || slots.front().state == SLOT_STATE_DONE_PROMPT)) {
                 reclaim_decode_before_prefill();
             }
-            if (params_base.loop_prefill_tail > 0) {
+            const bool inject_dflash = spec && !is_tree_batch && ctx_dft && !params_base.speculative.draft.ctx_mtp &&
+                llama_model_dflash_variant(llama_get_model(ctx_dft)) == LLAMA_DFLASH_VARIANT_DFLASH2;
+            bool skip_dflash2_prefill = false;
+            if (inject_dflash) {
+                const llama_model * model_dft = llama_get_model(ctx_dft);
+                const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+                if (off == 0 && n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft)) {
+                    // skip drafter injection on prompt chunks that are entirely outside the drafter's SWA window
+                    const int32_t swa_tail = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+                    bool all_far = false;
+                    for (const auto & slot : slots) {
+                        if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task) {
+                            if (slot.task->n_tokens() - slot.prompt.n_tokens() >= swa_tail) {
+                                all_far = true;
+                            } else {
+                                all_far = false;
+                                break;
+                            }
+                        } else if (slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING) {
+                            all_far = false;
+                            break;
+                        }
+                    }
+                    skip_dflash2_prefill = all_far;
+                }
+            }
+
+            if (mkvs_tail > 0 && slots.size() == 1 &&
+                    (slots.front().state == SLOT_STATE_PROCESSING_PROMPT || slots.front().state == SLOT_STATE_DONE_PROMPT)) {
+                auto & prefill = slots.front().muse_prefill;
+                // No consumer exists for features outside the draft attention window.
+                prefill.discard_features = skip_dflash2_prefill;
+                ret = llama_decode_muse_prefill(ctx_tgt, batch.view.get(), prefill);
+                if (ret == 0 && prefill.cut > 0) {
+                    slots.front().prompt.mkvs_reuse_min = prefill.swa_start + llama_model_n_swa(model_tgt) - 1;
+                }
+            } else if (params_base.loop_prefill_tail > 0) {
                 ret = llama_decode_loop_prefill(ctx_tgt, batch.view.get(), batch.loop_prefill_prefix);
             } else if (draft_async_prepared) {
                 if (draft_async_is_tree) {
@@ -6110,30 +6146,7 @@ private:
             }
             // before the sync, so that the drafter can queue its work behind the target
             // the other drafters can share the compute buffers of the target
-            if (ret == 0 && spec && !is_tree_batch && !device_state && ctx_dft && !params_base.speculative.draft.ctx_mtp &&
-                    llama_model_dflash_variant(llama_get_model(ctx_dft)) == LLAMA_DFLASH_VARIANT_DFLASH2) {
-                bool skip_dflash2_prefill = false;
-                const llama_model * model_dft = llama_get_model(ctx_dft);
-                const int32_t n_swa_dft = llama_model_n_swa(model_dft);
-                if (off == 0 && n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft)) {
-                    // skip drafter injection on prompt chunks that are entirely outside the drafter's SWA window
-                    const int32_t swa_tail = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
-                    bool all_far = false;
-                    for (const auto & slot : slots) {
-                        if (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.task) {
-                            if (slot.task->n_tokens() - slot.prompt.n_tokens() >= swa_tail) {
-                                all_far = true;
-                            } else {
-                                all_far = false;
-                                break;
-                            }
-                        } else if (slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING) {
-                            all_far = false;
-                            break;
-                        }
-                    }
-                    skip_dflash2_prefill = all_far;
-                }
+            if (ret == 0 && inject_dflash && !device_state) {
                 if (!skip_dflash2_prefill) {
                     spec_ok = common_speculative_process(spec.get(), batch.view);
                 }

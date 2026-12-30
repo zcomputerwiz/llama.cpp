@@ -103,6 +103,10 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    bool mkvs_prefix = false;
+    bool discard_layer_inputs = false;
+    int32_t mkvs_cut = 0;
+    llama_pos mkvs_swa_start = 0;
     llama_dflash_check * dflash_check = nullptr; // only for the synchronous set_inputs call
 };
 

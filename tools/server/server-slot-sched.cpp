@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -29,7 +30,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    if (pos_min < pos_min_thold && (mkvs_reuse_min == 0 || pos_eval >= mkvs_reuse_min)) {
         return res;
     }
 
@@ -611,6 +612,18 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
     compat_add_file(buf, params.model.path);
     compat_add_file(buf, params.mmproj.path);
     compat_add_file(buf, params.speculative.draft.mparams.path);
+    const char * mkvs = std::getenv("LLAMA_MUSE_KV_SKIP_ADAPTER");
+    if (mkvs && *mkvs) {
+        compat_add_file(buf, mkvs);
+        const char * predictor = std::getenv("LLAMA_MUSE_DFLASH_PRED");
+        if (predictor && *predictor) {
+            compat_add_file(buf, predictor);
+        }
+        for (const auto * key : {"LLAMA_MUSE_KV_SKIP_TAIL", "LLAMA_MUSE_KV_SKIP_FULL_ONLY"}) {
+            const char * value = std::getenv(key);
+            compat_add(buf, std::string(value ? value : ""));
+        }
+    }
     compat_add(buf, (uint8_t) id_dft.has_value());
     if (id_dft) {
         compat_add(buf, *id_dft);

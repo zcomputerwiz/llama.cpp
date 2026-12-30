@@ -2994,7 +2994,7 @@ void llama_context::finish_loop_pp_state() {
     loop_pp_pending_tokens = 0;
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill, dflash_selection * selection) {
+int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill, dflash_selection * selection, llama_muse_prefill * muse) {
     dflash_tree_backend = nullptr;
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -3272,7 +3272,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
     }
 
     do {
-        const auto & ubatch = mctx->get_ubatch();
+        const auto & current = mctx->get_ubatch();
+        llama_ubatch prompt;
+        if (muse) {
+            prompt = current;
+            prompt.mkvs_prefix = muse->prefix;
+            prompt.discard_layer_inputs = muse->discard_features;
+            prompt.mkvs_cut = muse->cut;
+            prompt.mkvs_swa_start = muse->swa_start;
+        }
+        const auto & ubatch = muse ? prompt : current;
 
         // count the outputs in this ubatch
         {
@@ -3438,7 +3447,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, llama_loop_prefill_
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
-        bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
+        if (muse && res->mkvs_cut) {
+            muse->cut = res->mkvs_cut;
+            muse->swa_start = ubatch.pos[ubatch.n_tokens - 1] + 1;
+        }
+        bool extract_all_idxs = !ubatch.discard_layer_inputs && extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
 
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
@@ -6893,6 +6906,10 @@ void llama_commit_verify_tree(llama_context * ctx, llama_seq_id seq_id, uint32_t
     } else if (auto * kv = dynamic_cast<llama_kv_cache *>(mem)) {
         kv->commit_verify_tree(seq_id, accept_mask);
     }
+}
+
+int32_t llama_decode_muse_prefill(llama_context * ctx, const llama_batch_ext * batch, llama_muse_prefill & prefill) {
+    return ctx->decode(*batch, llama_loop_prefill_mode::full, nullptr, &prefill);
 }
 
 int32_t llama_decode_loop_prefill(llama_context * ctx, llama_batch_ext * batch, bool prefix) {

@@ -2052,6 +2052,7 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+    llama_pos min_pos;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -2254,6 +2255,9 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 }
 
                 p0 = cells.pos_get(j);
+                if (swa && p0 < args.min_pos) {
+                    goto skip;
+                }
 
                 if (!alibi) {
                     if (!prev) {
@@ -2471,6 +2475,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.min_pos          =*/ attn_mask.min_pos,
         };
 
         if (dst->type == GGML_TYPE_F16) {

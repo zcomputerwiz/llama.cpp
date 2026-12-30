@@ -54,6 +54,16 @@ LLAMA_API int32_t llama_decode_launch_tree(struct llama_context * ctx, const lla
 LLAMA_API void llama_set_verify_tree(struct llama_context * ctx, const int32_t * parents, int32_t n_nodes);
 LLAMA_API void llama_commit_verify_tree(struct llama_context * ctx, llama_seq_id seq_id, uint32_t accept_mask);
 
+// A single Muse prompt. Keep the warmup boundary across all physical batches.
+struct llama_muse_prefill {
+    bool prefix = false;
+    bool discard_features = false;
+    int32_t cut = 0;
+    llama_pos swa_start = 0;
+};
+
+LLAMA_API int32_t llama_decode_muse_prefill(struct llama_context * ctx, const struct llama_batch_ext * batch, llama_muse_prefill & prefill);
+
 // Decode one server prefill batch with an explicit Qwen4 loop depth.
 LLAMA_API int32_t llama_decode_loop_prefill(struct llama_context * ctx, struct llama_batch_ext * batch, bool prefix);
 

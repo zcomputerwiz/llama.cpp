@@ -185,7 +185,7 @@ struct llama_context {
         bool tree = false;
     };
     int decode(const llama_batch_ext & batch_inp, llama_loop_prefill_mode loop_prefill = llama_loop_prefill_mode::legacy,
-               dflash_selection * selection = nullptr);
+               dflash_selection * selection = nullptr, llama_muse_prefill * muse = nullptr);
 
     bool decode_prepare(const llama_batch_ext & batch_inp);
     bool decode_submit_device_tree(llama_context & draft);

@@ -399,6 +399,8 @@ struct llm_attn_mask {
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
     uint32_t      n_kv = 0;
 
+    llama_pos min_pos = 0; // first populated key in upper Muse SWA layers
+
     // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
     ggml_tensor * causal_pos = nullptr; // I32 [key positions, query positions], negative for absent keys
@@ -600,6 +602,7 @@ public:
     ggml_tensor * self_k_idxs_swa = nullptr; // I64 [n_batch]
     ggml_tensor * self_v_idxs_swa = nullptr; // I64 [n_batch] or [n_batch*n_embd_v_gqa]
 
+    llm_attn_mask upper_swa;
     ggml_tensor * dense_mask_row = nullptr;
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
@@ -986,7 +989,9 @@ struct llm_graph_params {
             return false;
         }
 
-        if (n_outputs != other.n_outputs || skip_loop_pp != other.skip_loop_pp) {
+        if (n_outputs != other.n_outputs || skip_loop_pp != other.skip_loop_pp ||
+                ubatch.mkvs_prefix != other.ubatch.mkvs_prefix || ubatch.discard_layer_inputs != other.ubatch.discard_layer_inputs ||
+                ubatch.mkvs_cut != other.ubatch.mkvs_cut) {
             return false;
         }
 
@@ -1093,6 +1098,7 @@ public:
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
+    int32_t mkvs_cut = 0;
     std::vector<ggml_tensor *> t_layer_inp;
 
     std::vector<ggml_tensor *> t_sampled;
