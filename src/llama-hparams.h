@@ -620,6 +620,17 @@ struct llama_hparams {
     }
 
 
+    // SoloKV cross-layer shared KV cache (sidecar GGUF loaded via --solokv-file/--shard)
+    uint32_t solokv_d_slot   = 0;
+    uint32_t solokv_r_dim    = 0;
+    uint32_t solokv_d_abs    = 0;
+    uint32_t solokv_d_rot    = 0;
+    uint32_t solokv_qid_rope = 0;
+    uint32_t solokv_qid_abs  = 0;
+    int32_t  solokv_last_fa  = -1;
+
+    bool is_solokv() const { return solokv_d_slot > 0 && solokv_last_fa >= 0; }
+
     bool use_mrope() const;
 };
 

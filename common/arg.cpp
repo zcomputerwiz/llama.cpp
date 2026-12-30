@@ -3162,6 +3162,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LOOP_FILE"));
     add_opt(common_arg(
+        {"--solokv-file"}, "FNAME",
+        "Qwen4 SoloKV shared-KV sidecar GGUF, loaded next to the model; same as --shard FNAME",
+        [](common_params & params, const std::string & value) {
+            params.model.shards.push_back(value);
+        }
+    ).set_env("LLAMA_ARG_SOLOKV_FILE"));
+    add_opt(common_arg(
         {"--loop-cd"}, "W",
         "Qwen4 loop: extrapolate the final hidden state away from the first pass on every token (default from model or loop file, 0 = off)",
         [](common_params & params, const std::string & value) {

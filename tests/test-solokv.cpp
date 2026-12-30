@@ -1,0 +1,757 @@
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <vector>
+
+// Verify SoloKV multi-layer encode accumulation and dual-path absorbed attention
+// (both S=1 decode and S=4 continuation prefill with IMRoPE and QSA mask)
+// against an independent float64 reference matching Alexios-M/SoloKV codec.py + kernels.py.
+
+static std::vector<double> rand_vec(std::mt19937 & rng, size_t n, double scale = 0.25) {
+    std::normal_distribution<double> dist(0.0, scale);
+    std::vector<double> v(n);
+    for (size_t i = 0; i < n; ++i) {
+        v[i] = dist(rng);
+    }
+    return v;
+}
+
+static void fill_f16(ggml_tensor * t, const std::vector<double> & src) {
+    auto * dst = (ggml_fp16_t *) t->data;
+    for (size_t i = 0; i < src.size(); ++i) {
+        dst[i] = ggml_fp32_to_fp16((float) src[i]);
+    }
+}
+
+static void fill_f32(ggml_tensor * t, const std::vector<double> & src) {
+    auto * dst = (float *) t->data;
+    for (size_t i = 0; i < src.size(); ++i) {
+        dst[i] = (float) src[i];
+    }
+}
+
+// Interleaved M-RoPE (GGML_ROPE_TYPE_IMROPE) in NeoX pair ordering for d_rot dims.
+static void apply_imrope_f64(
+        std::vector<double> & x,
+        int n_dim,
+        int n_head,
+        int n_tok,
+        const int32_t * pos, // [4 * n_tok]
+        int n_rot,
+        const int sections[4],
+        double freq_base) {
+    const int half = n_rot / 2;
+    const int sec_t = sections[0];
+    const int sec_y = sections[1];
+    const int sec_x = sections[2];
+    const int sec_end_y = std::min(half, sec_y * 3);
+    const int sec_end_x = std::min(half, sec_x * 3);
+    (void) sec_t;
+
+    for (int t = 0; t < n_tok; ++t) {
+        const int32_t pt = pos[0 * n_tok + t];
+        const int32_t py = pos[1 * n_tok + t];
+        const int32_t px = pos[2 * n_tok + t];
+
+        for (int i = 0; i < half; ++i) {
+            int32_t p = pt;
+            if ((i % 3) == 1 && i < sec_end_y) {
+                p = py;
+            } else if ((i % 3) == 2 && i < sec_end_x) {
+                p = px;
+            }
+            const double freq = std::pow(freq_base, -2.0 * i / (double) n_rot);
+            const double theta = (double) p * freq;
+            const double c = std::cos(theta);
+            const double s = std::sin(theta);
+
+            for (int h = 0; h < n_head; ++h) {
+                const size_t base = ((size_t) t * n_head + h) * n_dim;
+                const double x0 = x[base + i];
+                const double x1 = x[base + i + half];
+                x[base + i]        = x0 * c - x1 * s;
+                x[base + i + half] = x0 * s + x1 * c;
+            }
+        }
+    }
+}
+
+static bool run_case(int n_tokens, bool use_qsa_mask) {
+    constexpr int n_layers = 2;
+    constexpr int hd       = 32;
+    constexpr int d_rot    = 16;
+    constexpr int d_nope   = hd - d_rot;
+    constexpr int g        = 2;
+    constexpr int n_rep    = 2;
+    constexpr int n_head   = g * n_rep;
+    constexpr int r_dim    = 16;
+    constexpr int d_abs    = 24;
+    constexpr int n_past   = 4;
+    constexpr int n_kv     = 6; // includes 2 empty/current trailing slots
+    constexpr int sections[4] = { 4, 2, 2, 0 };
+    constexpr double freq_base = 10000.0;
+    const float kq_scale = 1.0f / std::sqrt((float) hd);
+
+    std::mt19937 rng(42 + n_tokens * 7 + (use_qsa_mask ? 100 : 0));
+
+    // Random SoloKV weights (matching Alexios-M/SoloKV layout before pre-scaling).
+    std::vector<std::vector<double>> ek_rope(n_layers), ek_nope(n_layers), ev(n_layers);
+    std::vector<std::vector<double>> dk_rope(n_layers), dk_nope(n_layers), dv(n_layers);
+    std::vector<std::vector<double>> far_log_sc(n_layers);
+
+    for (int l = 0; l < n_layers; ++l) {
+        ek_rope[l]    = rand_vec(rng, r_dim * (g * d_rot), 0.2);
+        ek_nope[l]    = rand_vec(rng, d_abs * (g * d_nope), 0.2);
+        ev[l]         = rand_vec(rng, d_abs * (g * hd), 0.2);
+        dk_rope[l]    = rand_vec(rng, (g * d_rot) * r_dim, 0.2);
+        dk_nope[l]    = rand_vec(rng, (g * d_nope) * d_abs, 0.2);
+        dv[l]         = rand_vec(rng, (g * hd) * d_abs, 0.2);
+        far_log_sc[l] = rand_vec(rng, g, 0.4);
+    }
+
+    // Historical tokens [0..n_past) encoded additively across all layers into shared C_rope and C_abs.
+    std::vector<double> c_rope_ref((size_t) n_kv * r_dim, 0.0);
+    std::vector<double> c_abs_ref((size_t) n_kv * d_abs, 0.0);
+    for (int l = 0; l < n_layers; ++l) {
+        auto kh_pre = rand_vec(rng, (size_t) n_past * g * hd, 0.5);
+        auto vh_raw = rand_vec(rng, (size_t) n_past * g * hd, 0.5);
+        for (int t = 0; t < n_past; ++t) {
+            for (int r = 0; r < r_dim; ++r) {
+                double acc = 0.0;
+                for (int h = 0; h < g; ++h) {
+                    for (int d = 0; d < d_rot; ++d) {
+                        acc += ek_rope[l][(size_t) r * (g * d_rot) + h * d_rot + d] *
+                               kh_pre[((size_t) t * g + h) * hd + d];
+                    }
+                }
+                c_rope_ref[(size_t) t * r_dim + r] += acc;
+            }
+            for (int a = 0; a < d_abs; ++a) {
+                double acc = 0.0;
+                for (int h = 0; h < g; ++h) {
+                    for (int d = 0; d < d_nope; ++d) {
+                        acc += ek_nope[l][(size_t) a * (g * d_nope) + h * d_nope + d] *
+                               kh_pre[((size_t) t * g + h) * hd + d_rot + d];
+                    }
+                    for (int d = 0; d < hd; ++d) {
+                        acc += ev[l][(size_t) a * (g * hd) + h * hd + d] *
+                               vh_raw[((size_t) t * g + h) * hd + d];
+                    }
+                }
+                c_abs_ref[(size_t) t * d_abs + a] += acc;
+            }
+        }
+    }
+
+    // Query and current token K/V for layer l = 1 (last attention layer).
+    const int eval_l = n_layers - 1;
+    auto q_pre_ref = rand_vec(rng, (size_t) n_tokens * n_head * hd, 0.5);
+    auto k_pre_ref = rand_vec(rng, (size_t) n_tokens * g * hd, 0.5);
+    auto v_cur_ref = rand_vec(rng, (size_t) n_tokens * g * hd, 0.5);
+
+    std::vector<int32_t> kv_pos(4 * n_kv, 0);
+    for (int c = 0; c < n_past; ++c) {
+        kv_pos[0 * n_kv + c] = c + 1;
+        kv_pos[1 * n_kv + c] = c + 2;
+        kv_pos[2 * n_kv + c] = c + 3;
+        kv_pos[3 * n_kv + c] = c + 1;
+    }
+
+    std::vector<int32_t> cur_pos(4 * n_tokens, 0);
+    for (int t = 0; t < n_tokens; ++t) {
+        cur_pos[0 * n_tokens + t] = n_past + t + 1;
+        cur_pos[1 * n_tokens + t] = n_past + t + 2;
+        cur_pos[2 * n_tokens + t] = n_past + t + 3;
+        cur_pos[3 * n_tokens + t] = n_past + t + 1;
+    }
+
+    std::vector<double> hist_mask(n_kv, -std::numeric_limits<double>::infinity());
+    for (int c = 0; c < n_past; ++c) {
+        hist_mask[c] = 0.0;
+    }
+    std::vector<double> curr_mask((size_t) n_tokens * n_tokens, -std::numeric_limits<double>::infinity());
+    for (int q = 0; q < n_tokens; ++q) {
+        for (int k = 0; k <= q; ++k) {
+            curr_mask[(size_t) q * n_tokens + k] = 0.0;
+        }
+    }
+    std::vector<double> sel_mask((size_t) n_tokens * n_kv, 0.0);
+    if (use_qsa_mask) {
+        for (int q = 0; q < n_tokens; ++q) {
+            sel_mask[(size_t) q * n_kv + 1] = -std::numeric_limits<double>::infinity();
+        }
+    }
+
+    // Float64 reference output (direct non-absorbed formulation matching SoloKV decode_layer).
+    std::vector<double> q_rot_ref = q_pre_ref;
+    std::vector<double> k_rot_ref = k_pre_ref;
+    apply_imrope_f64(q_rot_ref, hd, n_head, n_tokens, cur_pos.data(), d_rot, sections, freq_base);
+    apply_imrope_f64(k_rot_ref, hd, g,      n_tokens, cur_pos.data(), d_rot, sections, freq_base);
+
+    std::vector<double> k_sc(g);
+    for (int h = 0; h < g; ++h) {
+        k_sc[h] = std::exp(std::clamp(far_log_sc[eval_l][h], -1.5, 1.5));
+    }
+
+    // Reconstruct historical K_rot, K_nope, V from shared (c_rope_ref, c_abs_ref).
+    std::vector<double> kh_rec((size_t) n_kv * g * hd, 0.0);
+    std::vector<double> vh_rec((size_t) n_kv * g * hd, 0.0);
+    for (int c = 0; c < n_kv; ++c) {
+        for (int h = 0; h < g; ++h) {
+            for (int d = 0; d < d_rot; ++d) {
+                double acc = 0.0;
+                for (int r = 0; r < r_dim; ++r) {
+                    acc += dk_rope[eval_l][(size_t) (h * d_rot + d) * r_dim + r] * c_rope_ref[(size_t) c * r_dim + r];
+                }
+                kh_rec[((size_t) c * g + h) * hd + d] = acc * k_sc[h];
+            }
+            for (int d = 0; d < d_nope; ++d) {
+                double acc = 0.0;
+                for (int a = 0; a < d_abs; ++a) {
+                    acc += dk_nope[eval_l][(size_t) (h * d_nope + d) * d_abs + a] * c_abs_ref[(size_t) c * d_abs + a];
+                }
+                kh_rec[((size_t) c * g + h) * hd + d_rot + d] = acc * k_sc[h];
+            }
+            for (int d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (int a = 0; a < d_abs; ++a) {
+                    acc += dv[eval_l][(size_t) (h * hd + d) * d_abs + a] * c_abs_ref[(size_t) c * d_abs + a];
+                }
+                vh_rec[((size_t) c * g + h) * hd + d] = acc;
+            }
+        }
+    }
+    apply_imrope_f64(kh_rec, hd, g, n_kv, kv_pos.data(), d_rot, sections, freq_base);
+
+    std::vector<double> out_ref((size_t) n_tokens * n_head * hd, 0.0);
+    for (int qt = 0; qt < n_tokens; ++qt) {
+        for (int qh = 0; qh < n_head; ++qh) {
+            const int kh = qh / n_rep;
+            std::vector<double> logits(n_kv + n_tokens, -std::numeric_limits<double>::infinity());
+            double max_l = -std::numeric_limits<double>::infinity();
+            for (int c = 0; c < n_kv; ++c) {
+                double m = hist_mask[c] + (use_qsa_mask ? sel_mask[(size_t) qt * n_kv + c] : 0.0);
+                if (!std::isfinite(m)) {
+                    continue;
+                }
+                double dot = 0.0;
+                for (int d = 0; d < hd; ++d) {
+                    dot += q_rot_ref[((size_t) qt * n_head + qh) * hd + d] *
+                           kh_rec[((size_t) c * g + kh) * hd + d];
+                }
+                logits[c] = dot * kq_scale;
+                max_l = std::max(max_l, logits[c]);
+            }
+            for (int k = 0; k < n_tokens; ++k) {
+                if (!std::isfinite(curr_mask[(size_t) qt * n_tokens + k])) {
+                    continue;
+                }
+                double dot = 0.0;
+                for (int d = 0; d < hd; ++d) {
+                    dot += q_rot_ref[((size_t) qt * n_head + qh) * hd + d] *
+                           k_rot_ref[((size_t) k * g + kh) * hd + d];
+                }
+                logits[n_kv + k] = dot * kq_scale;
+                max_l = std::max(max_l, logits[n_kv + k]);
+            }
+            double sum = 0.0;
+            std::vector<double> probs(n_kv + n_tokens, 0.0);
+            for (int j = 0; j < n_kv + n_tokens; ++j) {
+                if (std::isfinite(logits[j])) {
+                    probs[j] = std::exp(logits[j] - max_l);
+                    sum += probs[j];
+                }
+            }
+            for (int d = 0; d < hd; ++d) {
+                double acc = 0.0;
+                for (int c = 0; c < n_kv; ++c) {
+                    acc += (probs[c] / sum) * vh_rec[((size_t) c * g + kh) * hd + d];
+                }
+                for (int k = 0; k < n_tokens; ++k) {
+                    acc += (probs[n_kv + k] / sum) * v_cur_ref[((size_t) k * g + kh) * hd + d];
+                }
+                out_ref[((size_t) qt * n_head + qh) * hd + d] = acc;
+            }
+        }
+    }
+
+    // Build ggml graph mirroring build_attn_solokv in src/models/qwen4exp.cpp.
+    struct ggml_init_params params = {
+        /*.mem_size   =*/ 64 * 1024 * 1024,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ false,
+    };
+    struct ggml_context * ctx = ggml_init(params);
+
+    // Pre-scaled weights matching tools/solokv/convert_solokv_to_gguf.py (F16).
+    std::vector<double> dk_r_scaled((size_t) (g * d_rot) * r_dim);
+    for (int h = 0; h < g; ++h) {
+        for (int d = 0; d < d_rot; ++d) {
+            for (int r = 0; r < r_dim; ++r) {
+                const size_t idx = (size_t) (h * d_rot + d) * r_dim + r;
+                dk_r_scaled[idx] = dk_rope[eval_l][idx] * k_sc[h];
+            }
+        }
+    }
+    std::vector<double> dk_n_scaled((size_t) g * d_abs * d_nope);
+    for (int h = 0; h < g; ++h) {
+        for (int a = 0; a < d_abs; ++a) {
+            for (int d = 0; d < d_nope; ++d) {
+                dk_n_scaled[((size_t) h * d_abs + a) * d_nope + d] =
+                        dk_nope[eval_l][(size_t) (h * d_nope + d) * d_abs + a] * (k_sc[h] * kq_scale);
+            }
+        }
+    }
+
+    ggml_tensor * t_dk_rope = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, r_dim, g * d_rot);
+    ggml_tensor * t_dk_nope = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d_nope, d_abs, g);
+    ggml_tensor * t_dv      = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, d_abs, hd, g);
+    fill_f16(t_dk_rope, dk_r_scaled);
+    fill_f16(t_dk_nope, dk_n_scaled);
+    fill_f16(t_dv,      dv[eval_l]);
+
+    ggml_tensor * t_c_rope    = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, r_dim, n_kv);
+    ggml_tensor * t_c_abs     = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, d_abs, n_kv);
+    ggml_tensor * t_q_pre     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, n_head, n_tokens);
+    ggml_tensor * t_k_pre     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, g, n_tokens);
+    ggml_tensor * t_v_cur     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, g, n_tokens);
+    ggml_tensor * t_kv_pos    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_kv);
+    ggml_tensor * t_cur_pos   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_tokens);
+    ggml_tensor * t_hist_mask = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_kv, 1, 1);
+    ggml_tensor * t_curr_mask = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_tokens, 1, n_tokens);
+    ggml_tensor * t_sel       = use_qsa_mask ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n_tokens) : nullptr;
+
+    fill_f16(t_c_rope, c_rope_ref);
+    fill_f16(t_c_abs,  c_abs_ref);
+    fill_f32(t_q_pre,  q_pre_ref);
+    fill_f32(t_k_pre,  k_pre_ref);
+    fill_f32(t_v_cur,  v_cur_ref);
+    std::memcpy(t_kv_pos->data,  kv_pos.data(),  kv_pos.size() * sizeof(int32_t));
+    std::memcpy(t_cur_pos->data, cur_pos.data(), cur_pos.size() * sizeof(int32_t));
+    fill_f32(t_hist_mask, hist_mask);
+    fill_f32(t_curr_mask, curr_mask);
+    if (t_sel) {
+        fill_f32(t_sel, sel_mask);
+    }
+
+    int sec_arr[GGML_MROPE_SECTIONS] = { sections[0], sections[1], sections[2], sections[3] };
+    ggml_tensor * q_cur = ggml_rope_multi(ctx, t_q_pre, t_cur_pos, nullptr, d_rot, sec_arr, GGML_ROPE_TYPE_IMROPE, 0, (float) freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+    ggml_tensor * k_cur = ggml_rope_multi(ctx, t_k_pre, t_cur_pos, nullptr, d_rot, sec_arr, GGML_ROPE_TYPE_IMROPE, 0, (float) freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+
+    auto to_g3d = [&](ggml_tensor * x, int64_t dim) -> ggml_tensor * {
+        x = ggml_cont(ctx, x);
+        x = ggml_reshape_4d(ctx, x, dim, n_rep, g, n_tokens);
+        x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 1, 3, 2));
+        return ggml_reshape_3d(ctx, x, dim, n_rep * n_tokens, g);
+    };
+
+    ggml_tensor * c_rope_f32   = ggml_cast(ctx, t_c_rope, GGML_TYPE_F32);
+    ggml_tensor * k_rot_pre    = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, t_dk_rope, c_rope_f32), d_rot, g, n_kv);
+    ggml_tensor * k_rot_hist   = ggml_rope_multi(ctx, k_rot_pre, t_kv_pos, nullptr, d_rot, sec_arr, GGML_ROPE_TYPE_IMROPE, 0, (float) freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+    ggml_tensor * k_rot_hist_g = ggml_cont(ctx, ggml_permute(ctx, k_rot_hist, 0, 2, 1, 3));
+
+    ggml_tensor * q_rot  = ggml_cont(ctx, ggml_view_3d(ctx, q_cur, d_rot, n_head, n_tokens, q_cur->nb[1], q_cur->nb[2], 0));
+    ggml_tensor * sc_rot = ggml_scale(ctx, ggml_mul_mat(ctx, k_rot_hist_g, to_g3d(q_rot, d_rot)), kq_scale);
+
+    ggml_tensor * q_nope  = ggml_cont(ctx, ggml_view_3d(ctx, q_cur, d_nope, n_head, n_tokens, q_cur->nb[1], q_cur->nb[2], d_rot * ggml_element_size(q_cur)));
+    ggml_tensor * q_tilde = ggml_mul_mat(ctx, t_dk_nope, to_g3d(q_nope, d_nope));
+    ggml_tensor * sc_abs  = ggml_mul_mat(ctx, t_c_abs, q_tilde);
+
+    ggml_tensor * sc_hist = ggml_add(ctx, ggml_add(ctx, sc_rot, sc_abs), t_hist_mask);
+    if (t_sel) {
+        ggml_tensor * sel_3d  = ggml_reshape_3d(ctx, t_sel, n_kv, 1, n_tokens);
+        ggml_tensor * sel_rep = ggml_reshape_3d(ctx, ggml_repeat_4d(ctx, sel_3d, n_kv, n_rep, n_tokens, 1), n_kv, n_rep * n_tokens, 1);
+        sc_hist = ggml_add(ctx, sc_hist, sel_rep);
+    }
+
+    ggml_tensor * k_cur_g = ggml_cont(ctx, ggml_permute(ctx, k_cur, 0, 2, 1, 3));
+    ggml_tensor * sc_curr = ggml_scale(ctx, ggml_mul_mat(ctx, k_cur_g, to_g3d(q_cur, hd)), kq_scale);
+    ggml_tensor * cmask_rep = ggml_reshape_3d(ctx, ggml_repeat_4d(ctx, t_curr_mask, n_tokens, n_rep, n_tokens, 1), n_tokens, n_rep * n_tokens, 1);
+    sc_curr = ggml_add(ctx, sc_curr, cmask_rep);
+
+    ggml_tensor * sc_all = ggml_concat(ctx, sc_hist, sc_curr, 0);
+    ggml_tensor * p_all  = ggml_soft_max(ctx, sc_all);
+    ggml_tensor * p_hist = ggml_cont(ctx, ggml_view_3d(ctx, p_all, n_kv, n_rep * n_tokens, g, p_all->nb[1], p_all->nb[2], 0));
+    ggml_tensor * p_curr = ggml_cont(ctx, ggml_view_3d(ctx, p_all, n_tokens, n_rep * n_tokens, g, p_all->nb[1], p_all->nb[2], n_kv * ggml_element_size(p_all)));
+
+    ggml_tensor * c_abs_f32 = ggml_cast(ctx, t_c_abs, GGML_TYPE_F32);
+    ggml_tensor * c_abs_t   = ggml_cont(ctx, ggml_transpose(ctx, c_abs_f32));
+    ggml_tensor * c_bar     = ggml_mul_mat(ctx, c_abs_t, p_hist);
+    ggml_tensor * ao_hist   = ggml_mul_mat(ctx, t_dv, c_bar);
+
+    ggml_tensor * v_cur_t = ggml_cont(ctx, ggml_permute(ctx, t_v_cur, 1, 2, 0, 3));
+    ggml_tensor * ao_curr = ggml_mul_mat(ctx, v_cur_t, p_curr);
+
+    ggml_tensor * ao = ggml_add(ctx, ao_hist, ao_curr);
+    ao = ggml_reshape_4d(ctx, ao, hd, n_rep, n_tokens, g);
+    ao = ggml_cont(ctx, ggml_permute(ctx, ao, 0, 1, 3, 2));
+    ggml_tensor * out = ggml_reshape_2d(ctx, ao, hd * n_head, n_tokens);
+
+    struct ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, out);
+
+    struct ggml_cplan cplan = ggml_graph_plan(gf, 1, nullptr);
+    std::vector<uint8_t> work(cplan.work_size);
+    cplan.work_data = work.empty() ? nullptr : work.data();
+    ggml_status status = ggml_graph_compute(gf, &cplan);
+    if (status != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "ggml_graph_compute failed with status %d\n", (int) status);
+        ggml_free(ctx);
+        return false;
+    }
+
+    const auto * out_data = (const float *) out->data;
+    double max_diff = 0.0;
+    for (size_t i = 0; i < out_ref.size(); ++i) {
+        const double diff = std::abs((double) out_data[i] - out_ref[i]);
+        if (diff > max_diff) {
+            max_diff = diff;
+        }
+    }
+
+    ggml_free(ctx);
+
+    const bool ok = max_diff < 1e-3;
+    printf("test-solokv (n_tokens=%d, qsa_mask=%d): max_abs_diff = %.6e [%s]\n",
+            n_tokens, (int) use_qsa_mask, max_diff, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+struct solokv_meta_ud {
+    size_t n_devs = 2;
+};
+
+static struct ggml_backend_meta_split_state solokv_meta_split_cb(const struct ggml_tensor * t, void * userdata) {
+    const size_t n_devs = ((const solokv_meta_ud *) userdata)->n_devs;
+    struct ggml_backend_meta_split_state ss = {};
+    ss.nr[0] = 1;
+    ss.n_segments = 1;
+    const char * name = t->name;
+
+    if (std::strcmp(name, "dk_rope") == 0) {
+        ss.axis = GGML_BACKEND_SPLIT_AXIS_1;
+        for (size_t j = 0; j < n_devs; ++j) {
+            ss.ne[j] = t->ne[1] / (int64_t) n_devs;
+        }
+        return ss;
+    }
+    if (std::strcmp(name, "dk_nope") == 0 || std::strcmp(name, "dv") == 0) {
+        ss.axis = GGML_BACKEND_SPLIT_AXIS_2;
+        for (size_t j = 0; j < n_devs; ++j) {
+            ss.ne[j] = t->ne[2] / (int64_t) n_devs;
+        }
+        return ss;
+    }
+    if (std::strcmp(name, "q_pre") == 0 || std::strcmp(name, "k_pre") == 0 || std::strcmp(name, "v_cur") == 0) {
+        ss.axis = GGML_BACKEND_SPLIT_AXIS_1;
+        for (size_t j = 0; j < n_devs; ++j) {
+            ss.ne[j] = t->ne[1] / (int64_t) n_devs;
+        }
+        return ss;
+    }
+    if (std::strcmp(name, "ek_rope") == 0 || std::strcmp(name, "ek_nope") == 0 || std::strcmp(name, "ev") == 0) {
+        ss.axis = GGML_BACKEND_SPLIT_AXIS_0;
+        for (size_t j = 0; j < n_devs; ++j) {
+            ss.ne[j] = t->ne[0] / (int64_t) n_devs;
+        }
+        return ss;
+    }
+
+    ss.axis = GGML_BACKEND_SPLIT_AXIS_MIRRORED;
+    return ss;
+}
+
+static bool run_meta_case(int n_tokens) {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!cpu_dev) {
+        fprintf(stderr, "no CPU backend device found\n");
+        return false;
+    }
+    ggml_backend_dev_t devs[2] = { cpu_dev, cpu_dev };
+    solokv_meta_ud ud{ 2 };
+    ggml_backend_dev_t meta_dev = ggml_backend_meta_device(devs, 2, solokv_meta_split_cb, &ud);
+    ggml_backend_t meta_be = ggml_backend_dev_init(meta_dev, nullptr);
+    ggml_backend_buffer_type_t meta_buft = ggml_backend_dev_buffer_type(meta_dev);
+
+    constexpr int hd     = 32;
+    constexpr int d_rot  = 16;
+    constexpr int d_nope = hd - d_rot;
+    constexpr int g      = 2;
+    constexpr int n_rep  = 2;
+    constexpr int n_head = g * n_rep;
+    constexpr int r_dim  = 16;
+    constexpr int d_abs  = 24;
+    constexpr int n_past = 4;
+    constexpr int n_kv   = 6;
+    constexpr double freq_base = 10000.0;
+    const float kq_scale = 1.0f / std::sqrt((float) hd);
+
+    std::mt19937 rng(999 + n_tokens * 13);
+    auto v_dk_rope = rand_vec(rng, (size_t) (g * d_rot) * r_dim, 0.2);
+    auto v_dk_nope = rand_vec(rng, (size_t) g * d_abs * d_nope, 0.2);
+    auto v_dv      = rand_vec(rng, (size_t) g * hd * d_abs, 0.2);
+    auto v_c_rope  = rand_vec(rng, (size_t) n_kv * r_dim, 0.3);
+    auto v_c_abs   = rand_vec(rng, (size_t) n_kv * d_abs, 0.3);
+    auto v_q_pre   = rand_vec(rng, (size_t) n_tokens * n_head * hd, 0.5);
+    auto v_k_pre   = rand_vec(rng, (size_t) n_tokens * g * hd, 0.5);
+    auto v_v_cur   = rand_vec(rng, (size_t) n_tokens * g * hd, 0.5);
+    auto v_ek_rope = rand_vec(rng, (size_t) r_dim * (g * d_rot), 0.2);
+    auto v_ek_nope = rand_vec(rng, (size_t) d_abs * (g * d_nope), 0.2);
+    auto v_ev      = rand_vec(rng, (size_t) d_abs * (g * hd), 0.2);
+
+    std::vector<int32_t> kv_pos(4 * n_kv, 0);
+    for (int c = 0; c < n_past; ++c) {
+        kv_pos[0 * n_kv + c] = c + 1;
+        kv_pos[1 * n_kv + c] = c + 2;
+        kv_pos[2 * n_kv + c] = c + 3;
+        kv_pos[3 * n_kv + c] = c + 1;
+    }
+    std::vector<int32_t> cur_pos(4 * n_tokens, 0);
+    for (int t = 0; t < n_tokens; ++t) {
+        cur_pos[0 * n_tokens + t] = n_past + t + 1;
+        cur_pos[1 * n_tokens + t] = n_past + t + 2;
+        cur_pos[2 * n_tokens + t] = n_past + t + 3;
+        cur_pos[3 * n_tokens + t] = n_past + t + 1;
+    }
+    std::vector<double> hist_mask(n_kv, -std::numeric_limits<double>::infinity());
+    for (int c = 0; c < n_past; ++c) {
+        hist_mask[c] = 0.0;
+    }
+    std::vector<double> curr_mask((size_t) n_tokens * n_tokens, -std::numeric_limits<double>::infinity());
+    for (int q = 0; q < n_tokens; ++q) {
+        for (int k = 0; k <= q; ++k) {
+            curr_mask[(size_t) q * n_tokens + k] = 0.0;
+        }
+    }
+
+    auto to_f16 = [](const std::vector<double> & src) {
+        std::vector<ggml_fp16_t> dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) {
+            dst[i] = ggml_fp32_to_fp16((float) src[i]);
+        }
+        return dst;
+    };
+    auto to_f32 = [](const std::vector<double> & src) {
+        std::vector<float> dst(src.size());
+        for (size_t i = 0; i < src.size(); ++i) {
+            dst[i] = (float) src[i];
+        }
+        return dst;
+    };
+
+    auto run_on_backend = [&](ggml_backend_t be, ggml_backend_buffer_type_t buft,
+                              std::vector<float> & out_vec, std::vector<float> & st_r_vec, std::vector<float> & st_a_vec) {
+        struct ggml_init_params wparams = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context * wctx = ggml_init(wparams);
+
+        ggml_tensor * t_dk_rope   = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, r_dim, g * d_rot);
+        ggml_tensor * t_dk_nope   = ggml_new_tensor_3d(wctx, GGML_TYPE_F16, d_nope, d_abs, g);
+        ggml_tensor * t_dv        = ggml_new_tensor_3d(wctx, GGML_TYPE_F16, d_abs, hd, g);
+        ggml_tensor * t_ek_rope   = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, g * d_rot, r_dim);
+        ggml_tensor * t_ek_nope   = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, g * d_nope, d_abs);
+        ggml_tensor * t_ev        = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, g * hd, d_abs);
+        ggml_tensor * t_c_rope    = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, r_dim, n_kv);
+        ggml_tensor * t_c_abs     = ggml_new_tensor_2d(wctx, GGML_TYPE_F16, d_abs, n_kv);
+        ggml_tensor * t_q_pre     = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, hd, n_head, n_tokens);
+        ggml_tensor * t_k_pre     = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, hd, g, n_tokens);
+        ggml_tensor * t_v_cur     = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, hd, g, n_tokens);
+        ggml_tensor * t_kv_pos    = ggml_new_tensor_1d(wctx, GGML_TYPE_I32, 4 * n_kv);
+        ggml_tensor * t_cur_pos   = ggml_new_tensor_1d(wctx, GGML_TYPE_I32, 4 * n_tokens);
+        ggml_tensor * t_hist_mask = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, n_kv, 1, 1);
+        ggml_tensor * t_curr_mask = ggml_new_tensor_3d(wctx, GGML_TYPE_F32, n_tokens, 1, n_tokens);
+        ggml_tensor * t_idxs      = ggml_new_tensor_1d(wctx, GGML_TYPE_I64, n_tokens);
+
+        ggml_set_name(t_dk_rope,   "dk_rope");
+        ggml_set_name(t_dk_nope,   "dk_nope");
+        ggml_set_name(t_dv,        "dv");
+        ggml_set_name(t_ek_rope,   "ek_rope");
+        ggml_set_name(t_ek_nope,   "ek_nope");
+        ggml_set_name(t_ev,        "ev");
+        ggml_set_name(t_c_rope,    "c_rope");
+        ggml_set_name(t_c_abs,     "c_abs");
+        ggml_set_name(t_q_pre,     "q_pre");
+        ggml_set_name(t_k_pre,     "k_pre");
+        ggml_set_name(t_v_cur,     "v_cur");
+        ggml_set_name(t_kv_pos,    "kv_pos");
+        ggml_set_name(t_cur_pos,   "cur_pos");
+        ggml_set_name(t_hist_mask, "hist_mask");
+        ggml_set_name(t_curr_mask, "curr_mask");
+        ggml_set_name(t_idxs,      "idxs");
+
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, buft);
+
+        auto f_dk_rope = to_f16(v_dk_rope);
+        auto f_dk_nope = to_f16(v_dk_nope);
+        auto f_dv      = to_f16(v_dv);
+        auto f_ek_rope = to_f16(v_ek_rope);
+        auto f_ek_nope = to_f16(v_ek_nope);
+        auto f_ev      = to_f16(v_ev);
+        auto f_c_rope  = to_f16(v_c_rope);
+        auto f_c_abs   = to_f16(v_c_abs);
+        auto f_q_pre   = to_f32(v_q_pre);
+        auto f_k_pre   = to_f32(v_k_pre);
+        auto f_v_cur   = to_f32(v_v_cur);
+        auto f_hmask   = to_f32(hist_mask);
+        auto f_cmask   = to_f32(curr_mask);
+        std::vector<int64_t> f_idxs(n_tokens);
+        for (int t = 0; t < n_tokens; ++t) {
+            f_idxs[t] = (n_past + t) % n_kv;
+        }
+
+        ggml_backend_tensor_set(t_dk_rope,   f_dk_rope.data(), 0, ggml_nbytes(t_dk_rope));
+        ggml_backend_tensor_set(t_dk_nope,   f_dk_nope.data(), 0, ggml_nbytes(t_dk_nope));
+        ggml_backend_tensor_set(t_dv,        f_dv.data(),      0, ggml_nbytes(t_dv));
+        ggml_backend_tensor_set(t_ek_rope,   f_ek_rope.data(), 0, ggml_nbytes(t_ek_rope));
+        ggml_backend_tensor_set(t_ek_nope,   f_ek_nope.data(), 0, ggml_nbytes(t_ek_nope));
+        ggml_backend_tensor_set(t_ev,        f_ev.data(),      0, ggml_nbytes(t_ev));
+        ggml_backend_tensor_set(t_c_rope,    f_c_rope.data(),  0, ggml_nbytes(t_c_rope));
+        ggml_backend_tensor_set(t_c_abs,     f_c_abs.data(),   0, ggml_nbytes(t_c_abs));
+        ggml_backend_tensor_set(t_q_pre,     f_q_pre.data(),   0, ggml_nbytes(t_q_pre));
+        ggml_backend_tensor_set(t_k_pre,     f_k_pre.data(),   0, ggml_nbytes(t_k_pre));
+        ggml_backend_tensor_set(t_v_cur,     f_v_cur.data(),   0, ggml_nbytes(t_v_cur));
+        ggml_backend_tensor_set(t_kv_pos,    kv_pos.data(),    0, ggml_nbytes(t_kv_pos));
+        ggml_backend_tensor_set(t_cur_pos,   cur_pos.data(),   0, ggml_nbytes(t_cur_pos));
+        ggml_backend_tensor_set(t_hist_mask, f_hmask.data(),   0, ggml_nbytes(t_hist_mask));
+        ggml_backend_tensor_set(t_curr_mask, f_cmask.data(),   0, ggml_nbytes(t_curr_mask));
+        ggml_backend_tensor_set(t_idxs,      f_idxs.data(),    0, ggml_nbytes(t_idxs));
+
+        struct ggml_init_params gparams = { ggml_tensor_overhead() * 128 + ggml_graph_overhead(), nullptr, true };
+        ggml_context * gctx = ggml_init(gparams);
+
+        // Encode branch matching build_layer_attn.
+        ggml_tensor * k_rot_e  = ggml_cont(gctx, ggml_view_3d(gctx, t_k_pre, d_rot, g, n_tokens, t_k_pre->nb[1], t_k_pre->nb[2], 0));
+        ggml_tensor * k_nope_e = ggml_cont(gctx, ggml_view_3d(gctx, t_k_pre, d_nope, g, n_tokens, t_k_pre->nb[1], t_k_pre->nb[2], d_rot * ggml_element_size(t_k_pre)));
+        ggml_tensor * st_r = ggml_mul_mat(gctx, t_ek_rope, ggml_reshape_2d(gctx, k_rot_e, d_rot * g, n_tokens));
+        ggml_tensor * st_a = ggml_add(gctx,
+                ggml_mul_mat(gctx, t_ek_nope, ggml_reshape_2d(gctx, k_nope_e, d_nope * g, n_tokens)),
+                ggml_mul_mat(gctx, t_ev, ggml_reshape_2d(gctx, ggml_cont(gctx, t_v_cur), hd * g, n_tokens)));
+
+        // Attention branch matching build_attn_solokv.
+        int sec_arr[GGML_MROPE_SECTIONS] = { 4, 2, 2, 0 };
+        ggml_tensor * q_cur = ggml_rope_multi(gctx, t_q_pre, t_cur_pos, nullptr, d_rot, sec_arr, GGML_ROPE_TYPE_IMROPE, 0, (float) freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor * k_cur = ggml_rope_multi(gctx, t_k_pre, t_cur_pos, nullptr, d_rot, sec_arr, GGML_ROPE_TYPE_IMROPE, 0, (float) freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+
+        auto to_g3d = [&](ggml_tensor * x, int64_t dim) -> ggml_tensor * {
+            x = ggml_cont(gctx, x);
+            x = ggml_reshape_4d(gctx, x, dim, n_rep, g, n_tokens);
+            x = ggml_cont(gctx, ggml_permute(gctx, x, 0, 1, 3, 2));
+            return ggml_reshape_3d(gctx, x, dim, n_rep * n_tokens, g);
+        };
+
+        ggml_tensor * c_rope_f32   = ggml_cast(gctx, t_c_rope, GGML_TYPE_F32);
+        ggml_tensor * k_rot_pre    = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, t_dk_rope, c_rope_f32), d_rot, g, n_kv);
+        ggml_tensor * k_rot_hist   = ggml_rope_multi(gctx, k_rot_pre, t_kv_pos, nullptr, d_rot, sec_arr, GGML_ROPE_TYPE_IMROPE, 0, (float) freq_base, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor * k_rot_hist_g = ggml_cont(gctx, ggml_permute(gctx, k_rot_hist, 0, 2, 1, 3));
+
+        ggml_tensor * q_rot  = ggml_cont(gctx, ggml_view_3d(gctx, q_cur, d_rot, n_head, n_tokens, q_cur->nb[1], q_cur->nb[2], 0));
+        ggml_tensor * sc_rot = ggml_scale(gctx, ggml_mul_mat(gctx, k_rot_hist_g, to_g3d(q_rot, d_rot)), kq_scale);
+
+        ggml_tensor * q_nope  = ggml_cont(gctx, ggml_view_3d(gctx, q_cur, d_nope, n_head, n_tokens, q_cur->nb[1], q_cur->nb[2], d_rot * ggml_element_size(q_cur)));
+        ggml_tensor * q_tilde = ggml_mul_mat(gctx, t_dk_nope, to_g3d(q_nope, d_nope));
+        ggml_tensor * sc_abs  = ggml_mul_mat(gctx, t_c_abs, q_tilde);
+
+        ggml_tensor * sc_hist = ggml_add(gctx, ggml_add(gctx, sc_rot, sc_abs), t_hist_mask);
+
+        ggml_tensor * k_cur_g = ggml_cont(gctx, ggml_permute(gctx, k_cur, 0, 2, 1, 3));
+        ggml_tensor * sc_curr = ggml_scale(gctx, ggml_mul_mat(gctx, k_cur_g, to_g3d(q_cur, hd)), kq_scale);
+        ggml_tensor * cmask_rep = ggml_reshape_3d(gctx, ggml_repeat_4d(gctx, t_curr_mask, n_tokens, n_rep, n_tokens, 1), n_tokens, n_rep * n_tokens, 1);
+        sc_curr = ggml_add(gctx, sc_curr, cmask_rep);
+
+        ggml_tensor * sc_all = ggml_concat(gctx, sc_hist, sc_curr, 0);
+        ggml_tensor * p_all  = ggml_soft_max(gctx, sc_all);
+        ggml_tensor * p_hist = ggml_cont(gctx, ggml_view_3d(gctx, p_all, n_kv, n_rep * n_tokens, g, p_all->nb[1], p_all->nb[2], 0));
+        ggml_tensor * p_curr = ggml_cont(gctx, ggml_view_3d(gctx, p_all, n_tokens, n_rep * n_tokens, g, p_all->nb[1], p_all->nb[2], n_kv * ggml_element_size(p_all)));
+
+        ggml_tensor * c_abs_f32 = ggml_cast(gctx, t_c_abs, GGML_TYPE_F32);
+        ggml_tensor * c_abs_t   = ggml_cont(gctx, ggml_transpose(gctx, c_abs_f32));
+        ggml_tensor * c_bar     = ggml_mul_mat(gctx, c_abs_t, p_hist);
+        ggml_tensor * ao_hist   = ggml_mul_mat(gctx, t_dv, c_bar);
+
+        ggml_tensor * v_cur_t = ggml_cont(gctx, ggml_permute(gctx, t_v_cur, 1, 2, 0, 3));
+        ggml_tensor * ao_curr = ggml_mul_mat(gctx, v_cur_t, p_curr);
+
+        ggml_tensor * ao = ggml_add(gctx, ao_hist, ao_curr);
+        ao = ggml_reshape_4d(gctx, ao, hd, n_rep, n_tokens, g);
+        ao = ggml_cont(gctx, ggml_permute(gctx, ao, 0, 1, 3, 2));
+        ggml_tensor * out = ggml_reshape_2d(gctx, ao, hd * n_head, n_tokens);
+
+        ggml_tensor * c_r_tmp = ggml_dup(gctx, t_c_rope);
+        ggml_tensor * c_a_tmp = ggml_dup(gctx, t_c_abs);
+        ggml_tensor * wr_r = ggml_set_rows(gctx, c_r_tmp, st_r, t_idxs);
+        ggml_tensor * wr_a = ggml_set_rows(gctx, c_a_tmp, st_a, t_idxs);
+
+        ggml_cgraph * gf = ggml_new_graph_custom(gctx, 256, false);
+        ggml_build_forward_expand(gf, out);
+        ggml_build_forward_expand(gf, wr_r);
+        ggml_build_forward_expand(gf, wr_a);
+
+        ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+        ggml_gallocr_alloc_graph(allocr, gf);
+        ggml_status status = ggml_backend_graph_compute(be, gf);
+        GGML_ASSERT(status == GGML_STATUS_SUCCESS);
+
+        out_vec.resize(ggml_nelements(out));
+        ggml_backend_tensor_get(out, out_vec.data(), 0, ggml_nbytes(out));
+
+        std::vector<ggml_fp16_t> cr_h(ggml_nelements(c_r_tmp));
+        std::vector<ggml_fp16_t> ca_h(ggml_nelements(c_a_tmp));
+        ggml_backend_tensor_get(c_r_tmp, cr_h.data(), 0, ggml_nbytes(c_r_tmp));
+        ggml_backend_tensor_get(c_a_tmp, ca_h.data(), 0, ggml_nbytes(c_a_tmp));
+        st_r_vec.resize(cr_h.size());
+        st_a_vec.resize(ca_h.size());
+        for (size_t i = 0; i < cr_h.size(); ++i) {
+            st_r_vec[i] = ggml_fp16_to_fp32(cr_h[i]);
+        }
+        for (size_t i = 0; i < ca_h.size(); ++i) {
+            st_a_vec[i] = ggml_fp16_to_fp32(ca_h[i]);
+        }
+
+        ggml_gallocr_free(allocr);
+        ggml_free(gctx);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+    };
+
+    ggml_backend_t cpu_be = ggml_backend_dev_init(cpu_dev, nullptr);
+    std::vector<float> ref_out, ref_r, ref_a, meta_out, meta_r, meta_a;
+    run_on_backend(cpu_be, ggml_backend_dev_buffer_type(cpu_dev), ref_out, ref_r, ref_a);
+    run_on_backend(meta_be, meta_buft, meta_out, meta_r, meta_a);
+
+    ggml_backend_free(cpu_be);
+    ggml_backend_free(meta_be);
+
+    double max_diff = 0.0;
+    for (size_t i = 0; i < ref_out.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs((double) ref_out[i] - meta_out[i]));
+    }
+    for (size_t i = 0; i < ref_r.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs((double) ref_r[i] - meta_r[i]));
+    }
+    for (size_t i = 0; i < ref_a.size(); ++i) {
+        max_diff = std::max(max_diff, std::abs((double) ref_a[i] - meta_a[i]));
+    }
+    const bool ok = max_diff < 1e-4;
+    printf("test-solokv-meta (n_tokens=%d, 2 devs): max_abs_diff = %.6e [%s]\n",
+            n_tokens, max_diff, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+int main() {
+    bool ok = true;
+    ok &= run_case(1, false);
+    ok &= run_case(1, true);
+    ok &= run_case(4, false);
+    ok &= run_case(4, true);
+    ok &= run_meta_case(1);
+    ok &= run_meta_case(4);
+    return ok ? 0 : 1;
+}

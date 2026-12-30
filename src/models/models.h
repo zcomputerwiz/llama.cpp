@@ -3257,6 +3257,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;
+    class llm_graph_input_solokv;
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
@@ -3314,6 +3315,22 @@ struct llama_model_qwen4exp : public llama_model_base {
                         int64_t   n_sel,
                           float   kq_scale,
                             int   il);
+
+        llm_graph_input_solokv * build_inp_solokv(llm_graph_input_attn_kv * inp_attn);
+
+        // SoloKV graph-op dual-path attention: absorbed historical shared slot + exact causal current ubatch
+        ggml_tensor * build_attn_solokv(
+        llm_graph_input_attn_kv * inp,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                    ggml_tensor * sel,
+                          float   kq_scale,
+                            int   il);
+
+        llm_graph_input_solokv * inp_solokv     = nullptr;
+        ggml_tensor            * solokv_stage_r = nullptr;
+        ggml_tensor            * solokv_stage_a = nullptr;
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
@@ -3436,6 +3453,17 @@ struct llama_model_qwen4exp : public llama_model_base {
     ggml_tensor * loop_gm      = nullptr; // [n_embd, hc, passes - 1]
     std::vector<loop_mixer> loop_mixers;
     llama_hparams hparams_file; // hparams as stored in the file, for loading the physical tensors
+
+    struct solokv_layer {
+        ggml_tensor * ek_rope = nullptr; // [G * d_rot, r_dim]
+        ggml_tensor * ek_nope = nullptr; // [G * d_nope, d_abs]
+        ggml_tensor * ev      = nullptr; // [G * hd, d_abs]
+        ggml_tensor * dk_rope = nullptr; // [r_dim, G * d_rot] (pre-scaled by exp(far_k_log_scale))
+        ggml_tensor * dk_nope = nullptr; // [d_nope, d_abs, G] (pre-scaled by exp(far_k_log_scale) * attn_scale)
+        ggml_tensor * dv      = nullptr; // [d_abs, hd, G]
+    };
+
+    std::vector<solokv_layer> solokv_layers;
 
     struct graph_loop : public graph {
         graph_loop(const llm_graph_params & params);

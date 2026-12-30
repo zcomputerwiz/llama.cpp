@@ -3811,6 +3811,64 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
     kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
 }
 
+void llama_kv_cache::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_mask, ggml_tensor * curr_mask,
+        const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t n_kv) const {
+    GGML_ASSERT(sinfo.n_stream() == 1);
+    GGML_ASSERT(ggml_backend_buffer_is_host(kv_pos->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(hist_mask->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(curr_mask->buffer));
+
+    const uint32_t n_tokens       = ubatch->n_tokens;
+    const uint32_t n_pos_per_embd = model.hparams.n_pos_per_embd();
+    GGML_ASSERT(kv_pos->ne[0] == (int64_t) n_pos_per_embd * n_kv);
+    GGML_ASSERT(hist_mask->ne[0] == (int64_t) n_kv);
+    GGML_ASSERT(curr_mask->ne[0] == (int64_t) n_tokens && curr_mask->ne[2] == (int64_t) n_tokens);
+
+    int32_t * pos_data  = (int32_t *) kv_pos->data;
+    float   * hmask     = (float   *) hist_mask->data;
+    float   * cmask     = (float   *) curr_mask->data;
+
+    const auto & cells = v_cells[sinfo.strm[0]];
+
+    std::fill(pos_data, pos_data + (size_t) n_pos_per_embd * n_kv, 0);
+    for (uint32_t c = 0; c < n_kv; ++c) {
+        if (c >= cells.size() || cells.is_empty(c)) {
+            hmask[c] = -INFINITY;
+            continue;
+        }
+        const llama_pos p = cells.pos_get(c);
+        if (n_pos_per_embd == GGML_MROPE_SECTIONS) {
+            const auto & e = cells.ext_get(c);
+            pos_data[0 * n_kv + c] = p;
+            pos_data[1 * n_kv + c] = e.y;
+            pos_data[2 * n_kv + c] = e.x;
+            pos_data[3 * n_kv + c] = p;
+        } else {
+            pos_data[c] = p;
+        }
+        hmask[c] = 0.0f;
+    }
+
+    // Current ubatch cells are not yet committed to the shared slot; exclude them from hist_mask.
+    for (uint32_t i = 0; i < sinfo.size(); ++i) {
+        const uint32_t c = sinfo.idxs[0][i];
+        if (c < n_kv) {
+            hmask[c] = -INFINITY;
+        }
+    }
+
+    for (uint32_t q = 0; q < n_tokens; ++q) {
+        for (uint32_t k = 0; k < n_tokens; ++k) {
+            cmask[(size_t) q * n_tokens + k] = (k <= q) ? 0.0f : -INFINITY;
+        }
+    }
+}
+
+void llama_kv_cache_context::set_input_solokv(ggml_tensor * kv_pos, ggml_tensor * hist_mask, ggml_tensor * curr_mask,
+        const llama_ubatch * ubatch) const {
+    kv->set_input_solokv(kv_pos, hist_mask, curr_mask, ubatch, sinfos[i_cur], n_kv);
+}
+
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent);
 }

@@ -94,6 +94,9 @@ public:
 private:
     const llama_hparams & hparams;
 
+    // modified hparams for SoloKV single-slot shared KV cache (must outlive mem_attn)
+    std::unique_ptr<llama_hparams> hparams_attn;
+
     const std::unique_ptr<llama_kv_cache> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
 };

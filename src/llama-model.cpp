@@ -499,6 +499,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_qk_norm         ("blk\\.\\d*\\.attn_(q|k)_norm\\.weight");
     static const std::regex pattern_kv_cache        ("cache_(k|v)_l\\d*");
     static const std::regex pattern_idx_cache       ("cache_idx_(k|v)_l\\d*");
+    static const std::regex pattern_solokv_cache    ("cache_solokv_(k|v)_l\\d*");
+    static const std::regex pattern_solokv_ek_rope  ("blk\\.\\d+\\.solokv_ek_rope\\.weight");
+    static const std::regex pattern_solokv_ek_nope  ("blk\\.\\d+\\.solokv_ek_nope\\.weight");
+    static const std::regex pattern_solokv_ev       ("blk\\.\\d+\\.solokv_ev\\.weight");
+    static const std::regex pattern_solokv_dk_rope  ("blk\\.\\d+\\.solokv_dk_rope\\.weight");
+    static const std::regex pattern_solokv_dk_nope  ("blk\\.\\d+\\.solokv_dk_nope\\.weight");
+    static const std::regex pattern_solokv_dv       ("blk\\.\\d+\\.solokv_dv\\.weight");
     static const std::regex pattern_dsv4_state      ("dsv4_(csa|hca|lid)_state_(kv|score)_l\\d*");
     static const std::regex pattern_attn_sinks      ("blk\\.\\d*\\.attn_sinks.weight");
     static const std::regex pattern_attn_gate_bias  ("blk\\.\\d*\\.attn_gate\\.bias");
@@ -594,7 +601,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             GGML_ASSERT(length_prefix != std::string::npos);
             prefix = tensor_name.substr(0, length_prefix + 1);
             il = std::stoull(tensor_name.substr(4, length_prefix));
-            const bool is_attn = tensor_name.compare(prefix.size(), 5, "attn_") == 0;
+            const bool is_attn = tensor_name.compare(prefix.size(), 5, "attn_") == 0 ||
+                                 tensor_name.compare(prefix.size(), 7, "solokv_") == 0;
             if (is_attn && ud->model->arch == LLM_ARCH_GEMMA4_ASSISTANT) {
                 // the assistant reads the KV of the last target layer with own KV and the same SWA type, see get_il_eff_kv
                 rotation = 0;
@@ -682,6 +690,23 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // the qsa indexer has one key head and its projections are mirrored, so its cache cannot be split
         if (std::regex_match(tensor_name, pattern_idx_cache)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
+
+        // SoloKV shared cache holds one compressed slot across all attention layers, so mirror it
+        if (std::regex_match(tensor_name, pattern_solokv_cache)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
+        if (std::regex_match(tensor_name, pattern_solokv_ek_rope) ||
+                std::regex_match(tensor_name, pattern_solokv_ek_nope) ||
+                std::regex_match(tensor_name, pattern_solokv_ev)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
+        }
+        if (std::regex_match(tensor_name, pattern_solokv_dk_rope)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+        }
+        if (std::regex_match(tensor_name, pattern_solokv_dk_nope) ||
+                std::regex_match(tensor_name, pattern_solokv_dv)) {
+            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2, "attn_output.weight");
         }
 
         // the PLE table is model-level and its conv is mirrored, so every device runs the whole conv and needs the whole history
@@ -1088,6 +1113,24 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 GGML_ASSERT(segments.size() == 1);
                 const bool is_v = tensor_name.find("attn_v") != std::string::npos || tensor_name.find("cache_v") != std::string::npos;
                 return {is_v ? granularity_v : granularity_kv};
+            }
+            if (std::regex_match(tensor_name, pattern_solokv_ek_rope) ||
+                std::regex_match(tensor_name, pattern_solokv_dk_rope)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {(int64_t) hparams.solokv_d_rot};
+            }
+            if (std::regex_match(tensor_name, pattern_solokv_ek_nope)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {(int64_t) (hparams.n_embd_head_k(il) - hparams.solokv_d_rot)};
+            }
+            if (std::regex_match(tensor_name, pattern_solokv_ev)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {(int64_t) hparams.n_embd_head_v(il)};
+            }
+            if (std::regex_match(tensor_name, pattern_solokv_dk_nope) ||
+                std::regex_match(tensor_name, pattern_solokv_dv)) {
+                GGML_ASSERT(segments.size() == 1);
+                return {1};
             }
             if (std::regex_match(tensor_name, pattern_attn_kv_conv_prj)) {
                 GGML_ASSERT(segments.size() == 1);

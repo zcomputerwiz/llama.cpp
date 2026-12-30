@@ -221,6 +221,57 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     }
     ml.get_key(LLM_KV_LOOP_CD_OMEGA, loop_cd_omega, false);
     ml.get_key(LLM_KV_LOOP_NO_PP,    loop_no_pp,    false);
+    if (const auto * w = ml.get_weight(tn(LLM_TENSOR_SOLOKV_INFO, "weight").str().c_str())) {
+        const int64_t n = ggml_nelements(w->tensor);
+        if (w->tensor->type != GGML_TYPE_F32 || n != 8) {
+            throw std::runtime_error("qwen4exp solokv: solokv.info.weight must hold 8 F32 values");
+        }
+        float info[8] = { 0.0f };
+        ml.files.at(w->idx)->seek(w->offs, SEEK_SET);
+        ml.files.at(w->idx)->read_raw(info, sizeof(info));
+
+        hparams.solokv_d_slot   = (uint32_t) info[0];
+        hparams.solokv_r_dim    = (uint32_t) info[1];
+        hparams.solokv_d_abs    = (uint32_t) info[2];
+        hparams.solokv_d_rot    = (uint32_t) info[3];
+        const uint32_t g_file   = (uint32_t) info[4];
+        const uint32_t hd_file  = (uint32_t) info[5];
+        hparams.solokv_qid_rope = (uint32_t) info[6];
+        hparams.solokv_qid_abs  = (uint32_t) info[7];
+
+        if (hparams.solokv_d_slot == 0 || hparams.solokv_r_dim == 0 || hparams.solokv_d_abs == 0 ||
+                hparams.solokv_d_slot != hparams.solokv_r_dim + hparams.solokv_d_abs) {
+            throw std::runtime_error(format("qwen4exp solokv: invalid slot dims d_slot=%u r_dim=%u d_abs=%u",
+                    hparams.solokv_d_slot, hparams.solokv_r_dim, hparams.solokv_d_abs));
+        }
+
+        int32_t last_fa = -1;
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (!hparams.is_recr(il)) {
+                last_fa = (int32_t) il;
+            }
+        }
+        if (last_fa < 0) {
+            throw std::runtime_error("qwen4exp solokv: model has no full-attention layers");
+        }
+        if (g_file != hparams.n_head_kv(last_fa) || hd_file != hparams.n_embd_head_k(last_fa) ||
+                hparams.solokv_d_rot == 0 || hparams.solokv_d_rot >= hd_file ||
+                hparams.solokv_d_rot != hparams.n_rot(last_fa)) {
+            throw std::runtime_error(format(
+                    "qwen4exp solokv: shape mismatch (file G=%u hd=%u d_rot=%u, model G=%u hd=%u d_rot=%u)",
+                    g_file, hd_file, hparams.solokv_d_rot,
+                    hparams.n_head_kv(last_fa), hparams.n_embd_head_k(last_fa), hparams.n_rot(last_fa)));
+        }
+        if (loop_passes > 1) {
+            throw std::runtime_error("qwen4exp solokv: loop_passes > 1 is not supported with SoloKV weights");
+        }
+
+        hparams.solokv_last_fa = last_fa;
+        LLAMA_LOG_INFO("%s: qwen4exp solokv: d_slot=%u (r_dim=%u, d_abs=%u), d_rot=%u, last_fa=%d, qid_rope=%u, qid_abs=%u\n",
+                __func__, hparams.solokv_d_slot, hparams.solokv_r_dim, hparams.solokv_d_abs,
+                hparams.solokv_d_rot, hparams.solokv_last_fa, hparams.solokv_qid_rope, hparams.solokv_qid_abs);
+    }
+
     if (loop_passes <= 1) {
         loop_passes = 1;
         return;
@@ -492,6 +543,30 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             loop_mixers  = std::move(mixers);
         }
     }
+    if (hparams.is_solokv()) {
+        if (const auto * w = ml.get_weight(tn(LLM_TENSOR_SOLOKV_INFO, "weight").str().c_str())) {
+            create_tensor(tn(LLM_TENSOR_SOLOKV_INFO, "weight"), { w->tensor->ne[0] }, TENSOR_NOT_REQUIRED | TENSOR_SKIP);
+        }
+        const int64_t r_dim = hparams.solokv_r_dim;
+        const int64_t d_abs = hparams.solokv_d_abs;
+        const int64_t d_rot = hparams.solokv_d_rot;
+        solokv_layers.resize(n_phys);
+        for (int il = 0; il < n_phys; ++il) {
+            if (hparams.is_recr(il)) {
+                continue;
+            }
+            const int64_t g      = hparams.n_head_kv(il);
+            const int64_t hd     = hparams.n_embd_head_k(il);
+            const int64_t d_nope = hd - d_rot;
+            auto & sl  = solokv_layers[il];
+            sl.ek_rope = create_tensor(tn(LLM_TENSOR_SOLOKV_EK_ROPE, "weight", il), { g * d_rot, r_dim }, 0);
+            sl.ek_nope = create_tensor(tn(LLM_TENSOR_SOLOKV_EK_NOPE, "weight", il), { g * d_nope, d_abs }, 0);
+            sl.ev      = create_tensor(tn(LLM_TENSOR_SOLOKV_EV,      "weight", il), { g * hd, d_abs }, 0);
+            sl.dk_rope = create_tensor(tn(LLM_TENSOR_SOLOKV_DK_ROPE, "weight", il), { r_dim, g * d_rot }, 0);
+            sl.dk_nope = create_tensor(tn(LLM_TENSOR_SOLOKV_DK_NOPE, "weight", il), { d_nope, d_abs, g }, 0);
+            sl.dv      = create_tensor(tn(LLM_TENSOR_SOLOKV_DV,      "weight", il), { d_abs, hd, g }, 0);
+        }
+    }
 }
 
 void llama_model_qwen4exp::post_arch_tensors(llama_model_loader &) {
@@ -515,6 +590,11 @@ llama_model::memory_layers llama_model_qwen4exp::get_memory_layers(const llama_m
     if (hparams.indexer_head_size > 0) {
         // QSA runs on the dense-attention layers only
         res.idx = [this](uint32_t il) { return il < hparams.n_layer() && !hparams.is_recr(il); };
+    }
+
+    if (hparams.is_solokv() && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+        // single shared KV slot lives on the last full-attention layer; indexer stays on all attention layers
+        res.attn = [this](uint32_t il) { return (int32_t) il == hparams.solokv_last_fa; };
     }
 
     // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
@@ -699,6 +779,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_idx && hparams.indexer_kpool > 0) {
         inp_kpool = build_inp_kpool(mctx_hyb);
+    }
+
+    if (hparams.is_solokv()) {
+        inp_solokv = build_inp_solokv(inp->get_attn());
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
@@ -1063,7 +1147,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= n_group           == (solokv ? 0 : sel_group(params.cparams, params.ubatch));
 
         return res;
     }
@@ -1111,6 +1195,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    bool solokv = false;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -1551,6 +1636,134 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     return cur;
 }
 
+class llama_model_qwen4exp::llm_graph_input_solokv : public llm_graph_input_i {
+public:
+    llm_graph_input_solokv(const llama_kv_cache_context * mctx_attn, uint32_t n_pos_per_embd)
+        : mctx_attn(mctx_attn), n_pos_per_embd(n_pos_per_embd) {}
+    virtual ~llm_graph_input_solokv() = default;
+
+    void set_input(const llama_ubatch * ubatch) override {
+        mctx_attn->set_input_solokv(kv_pos, hist_mask, curr_mask, ubatch);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        if (params.mctx == nullptr) {
+            return false;
+        }
+        const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+        mctx_attn = mctx_hyb->get_attn();
+        if (mctx_attn == nullptr) {
+            return false;
+        }
+        const uint32_t n_kv = mctx_attn->get_n_kv();
+        return kv_pos->ne[0] == (int64_t) n_pos_per_embd * n_kv &&
+               hist_mask->ne[0] == (int64_t) n_kv &&
+               curr_mask->ne[0] == (int64_t) params.ubatch.n_tokens;
+    }
+
+    const llama_kv_cache_context * mctx_attn = nullptr;
+    const uint32_t n_pos_per_embd = 1;
+
+    ggml_tensor * kv_pos    = nullptr; // I32 [n_pos_per_embd * n_kv]
+    ggml_tensor * hist_mask = nullptr; // F32 [n_kv, 1, 1]
+    ggml_tensor * curr_mask = nullptr; // F32 [n_tokens, 1, n_tokens]
+};
+
+llama_model_qwen4exp::llm_graph_input_solokv * llama_model_qwen4exp::graph::build_inp_solokv(llm_graph_input_attn_kv * inp_attn) {
+    GGML_ASSERT(inp_attn != nullptr && inp_attn->mctx != nullptr);
+    const uint32_t n_kv           = inp_attn->mctx->get_n_kv();
+    const uint32_t n_pos_per_embd = hparams.n_pos_per_embd();
+
+    auto inp = std::make_unique<llm_graph_input_solokv>(inp_attn->mctx, n_pos_per_embd);
+
+    inp->kv_pos    = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t) n_pos_per_embd * n_kv);
+    inp->hist_mask = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_kv, 1, 1);
+    inp->curr_mask = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_tokens, 1, n_tokens);
+    ggml_set_input(inp->kv_pos);
+    ggml_set_input(inp->hist_mask);
+    ggml_set_input(inp->curr_mask);
+
+    ggml_build_forward_expand(gf, inp->kv_pos);
+    ggml_build_forward_expand(gf, inp->hist_mask);
+    ggml_build_forward_expand(gf, inp->curr_mask);
+
+    return (llm_graph_input_solokv *) res->add_input(std::move(inp));
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_attn_solokv(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor *             q_cur,
+        ggml_tensor *             k_cur,
+        ggml_tensor *             v_cur,
+        ggml_tensor *             sel,
+        float                     kq_scale,
+        int                       il) {
+    const auto & sl       = static_cast<const llama_model_qwen4exp &>(model).solokv_layers[il];
+    const int32_t last_fa = hparams.solokv_last_fa;
+    const int64_t g       = n_head_kv;
+    const int64_t n_rep   = n_head / n_head_kv;
+    const int64_t hd      = hparams.n_embd_head_k(il);
+    const int64_t d_rot   = hparams.solokv_d_rot;
+    const int64_t d_nope  = hd - d_rot;
+    const int64_t n_kv    = inp->mctx->get_n_kv();
+
+    ggml_tensor * c_rope = ggml_reshape_2d(ctx0, inp->mctx->get_k(ctx0, last_fa), hparams.solokv_r_dim, n_kv);
+    ggml_tensor * c_abs  = ggml_reshape_2d(ctx0, inp->mctx->get_v(ctx0, last_fa), hparams.solokv_d_abs, n_kv);
+
+    // Keep KV head count g on axis 2 so -sm tensor broadcasts cleanly across mirrored C_rope/C_abs.
+    auto to_g3d = [&](ggml_tensor * x, int64_t dim) -> ggml_tensor * {
+        x = ggml_cont(ctx0, x);
+        x = ggml_reshape_4d(ctx0, x, dim, n_rep, g, n_tokens);
+        x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 1, 3, 2)); // [dim, n_rep, n_tokens, g]
+        return ggml_reshape_3d(ctx0, x, dim, n_rep * n_tokens, g);
+    };
+
+    ggml_tensor * c_rope_f32   = c_rope->type == GGML_TYPE_F32 ? c_rope : ggml_cast(ctx0, c_rope, GGML_TYPE_F32);
+    ggml_tensor * k_rot_pre    = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, sl.dk_rope, c_rope_f32), d_rot, g, n_kv);
+    ggml_tensor * k_rot_hist   = build_rope(k_rot_pre, inp_solokv->kv_pos, il);
+    ggml_tensor * k_rot_hist_g = ggml_cont(ctx0, ggml_permute(ctx0, k_rot_hist, 0, 2, 1, 3)); // [d_rot, n_kv, g]
+
+    ggml_tensor * q_rot  = ggml_cont(ctx0, ggml_view_3d(ctx0, q_cur, d_rot, n_head, n_tokens, q_cur->nb[1], q_cur->nb[2], 0));
+    ggml_tensor * sc_rot = ggml_scale(ctx0, ggml_mul_mat(ctx0, k_rot_hist_g, to_g3d(q_rot, d_rot)), kq_scale);
+
+    ggml_tensor * q_nope  = ggml_cont(ctx0, ggml_view_3d(ctx0, q_cur, d_nope, n_head, n_tokens, q_cur->nb[1], q_cur->nb[2], d_rot * ggml_element_size(q_cur)));
+    ggml_tensor * q_tilde = ggml_mul_mat(ctx0, sl.dk_nope, to_g3d(q_nope, d_nope)); // [d_abs, n_rep * n_tokens, g]
+    ggml_tensor * sc_abs  = ggml_mul_mat(ctx0, c_abs, q_tilde); // [n_kv, n_rep * n_tokens, g]
+
+    ggml_tensor * sc_hist = ggml_add(ctx0, ggml_add(ctx0, sc_rot, sc_abs), inp_solokv->hist_mask);
+    if (sel != nullptr) {
+        ggml_tensor * sel_f32 = sel->type == GGML_TYPE_F32 ? sel : ggml_cast(ctx0, sel, GGML_TYPE_F32);
+        ggml_tensor * sel_3d  = ggml_reshape_3d(ctx0, sel_f32, n_kv, 1, n_tokens);
+        ggml_tensor * sel_rep = ggml_reshape_3d(ctx0, ggml_repeat_4d(ctx0, sel_3d, n_kv, n_rep, n_tokens, 1), n_kv, n_rep * n_tokens, 1);
+        sc_hist = ggml_add(ctx0, sc_hist, sel_rep);
+    }
+
+    ggml_tensor * k_cur_g = ggml_cont(ctx0, ggml_permute(ctx0, k_cur, 0, 2, 1, 3)); // [hd, n_tokens, g]
+    ggml_tensor * sc_curr = ggml_scale(ctx0, ggml_mul_mat(ctx0, k_cur_g, to_g3d(q_cur, hd)), kq_scale);
+    ggml_tensor * cmask_rep = ggml_reshape_3d(ctx0,
+            ggml_repeat_4d(ctx0, inp_solokv->curr_mask, n_tokens, n_rep, n_tokens, 1),
+            n_tokens, n_rep * n_tokens, 1);
+    sc_curr = ggml_add(ctx0, sc_curr, cmask_rep);
+
+    ggml_tensor * sc_all = ggml_concat(ctx0, sc_hist, sc_curr, 0); // [n_kv + n_tokens, n_rep * n_tokens, g]
+    ggml_tensor * p_all  = ggml_soft_max(ctx0, sc_all);
+    ggml_tensor * p_hist = ggml_cont(ctx0, ggml_view_3d(ctx0, p_all, n_kv, n_rep * n_tokens, g, p_all->nb[1], p_all->nb[2], 0));
+    ggml_tensor * p_curr = ggml_cont(ctx0, ggml_view_3d(ctx0, p_all, n_tokens, n_rep * n_tokens, g, p_all->nb[1], p_all->nb[2], n_kv * ggml_element_size(p_all)));
+
+    ggml_tensor * c_abs_f32 = c_abs->type == GGML_TYPE_F32 ? c_abs : ggml_cast(ctx0, c_abs, GGML_TYPE_F32);
+    ggml_tensor * c_abs_t   = ggml_cont(ctx0, ggml_transpose(ctx0, c_abs_f32)); // [n_kv, d_abs]
+    ggml_tensor * c_bar     = ggml_mul_mat(ctx0, c_abs_t, p_hist); // [d_abs, n_rep * n_tokens, g]
+    ggml_tensor * ao_hist   = ggml_mul_mat(ctx0, sl.dv, c_bar); // [hd, n_rep * n_tokens, g]
+
+    ggml_tensor * v_cur_t = ggml_cont(ctx0, ggml_permute(ctx0, v_cur, 1, 2, 0, 3)); // [n_tokens, hd, g]
+    ggml_tensor * ao_curr = ggml_mul_mat(ctx0, v_cur_t, p_curr); // [hd, n_rep * n_tokens, g]
+
+    ggml_tensor * ao = ggml_add(ctx0, ao_hist, ao_curr);
+    ao = ggml_reshape_4d(ctx0, ao, hd, n_rep, n_tokens, g);
+    ao = ggml_cont(ctx0, ggml_permute(ctx0, ao, 0, 1, 3, 2)); // [hd, n_rep, g, n_tokens]
+    return ggml_reshape_2d(ctx0, ao, hd * n_head, n_tokens);
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         const llama_memory_hybrid_idx_context * mctx_hyb,
@@ -1600,6 +1813,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
+    const bool use_solokv = hparams.is_solokv() && inp != nullptr && inp_solokv != nullptr;
+    if (use_solokv) {
+        const auto & sl     = static_cast<const llama_model_qwen4exp &>(model).solokv_layers[il];
+        const int64_t d_rot = hparams.solokv_d_rot;
+        const int64_t d_nope = n_embd_head - d_rot;
+        const size_t el_k   = ggml_element_size(Kcur);
+
+        ggml_tensor * k_rot = ggml_cont(ctx0, ggml_view_3d(ctx0, Kcur, d_rot, n_head_kv, n_tokens, Kcur->nb[1], Kcur->nb[2], 0));
+        ggml_tensor * k_rot_2d = ggml_reshape_2d(ctx0, k_rot, d_rot * n_head_kv, n_tokens);
+
+        ggml_tensor * k_nope = ggml_cont(ctx0, ggml_view_3d(ctx0, Kcur, d_nope, n_head_kv, n_tokens, Kcur->nb[1], Kcur->nb[2], d_rot * el_k));
+        ggml_tensor * k_nope_2d = ggml_reshape_2d(ctx0, k_nope, d_nope * n_head_kv, n_tokens);
+
+        ggml_tensor * v_2d = ggml_reshape_2d(ctx0, ggml_cont(ctx0, Vcur), n_embd_head * n_head_kv, n_tokens);
+
+        ggml_tensor * dc_r = ggml_mul_mat(ctx0, sl.ek_rope, k_rot_2d);
+        ggml_tensor * dc_a = ggml_add(ctx0,
+                ggml_mul_mat(ctx0, sl.ek_nope, k_nope_2d),
+                ggml_mul_mat(ctx0, sl.ev,      v_2d));
+
+        solokv_stage_r = solokv_stage_r ? ggml_add(ctx0, solokv_stage_r, dc_r) : dc_r;
+        solokv_stage_a = solokv_stage_a ? ggml_add(ctx0, solokv_stage_a, dc_a) : dc_a;
+    }
+
     // Apply IMRoPE
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
@@ -1617,6 +1854,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         Kcur = ggml_pad(ctx0, Kcur, 0, 0, n_kv_pad, 0);
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+    } else if (use_solokv) {
+        cur = build_attn_solokv(inp, Qcur, Kcur, Vcur, sel, kq_scale, il);
+        if (il == hparams.solokv_last_fa) {
+            const auto & k_idxs = inp->get_k_idxs();
+            const auto & v_idxs = inp->get_v_idxs();
+            ggml_tensor * st_r = ggml_reshape_3d(ctx0, solokv_stage_r, hparams.solokv_r_dim, 1, n_tokens);
+            ggml_tensor * st_a = ggml_reshape_3d(ctx0, solokv_stage_a, hparams.solokv_d_abs, 1, n_tokens);
+            ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, st_r, k_idxs, il));
+            ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, st_a, v_idxs, il));
+            solokv_stage_r = nullptr;
+            solokv_stage_a = nullptr;
+        }
     } else if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
     } else {

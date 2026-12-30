@@ -34,13 +34,27 @@ llama_memory_hybrid::llama_memory_hybrid(
                const char * attn_mmap_dir,
     const layer_filter_cb & filter_attn_mmap) :
     hparams(model.hparams),
+    hparams_attn(!model.hparams.is_solokv() ? nullptr : [&] {
+        if (n_seq_max > 1) {
+            throw std::runtime_error("SoloKV MVP currently supports n_seq_max = 1 only");
+        }
+        auto hp = std::make_unique<llama_hparams>(model.hparams);
+        const int32_t last_fa = hp->solokv_last_fa;
+        hp->n_head_kv_arr[last_fa] = 1;
+        hp->n_embd_head_k_full     = hp->solokv_r_dim;
+        hp->n_embd_head_v_full     = hp->solokv_d_abs;
+        hp->rope_type              = LLAMA_ROPE_TYPE_NONE;
+        LLAMA_LOG_INFO("%s: creating SoloKV shared KV cache on layer %d (r_dim=%u, d_abs=%u, size=%u cells)\n",
+                __func__, last_fa, hp->solokv_r_dim, hp->solokv_d_abs, kv_size);
+        return hp;
+    }()),
     mem_attn(new llama_kv_cache(
         model,
         no_alloc,
-        model.hparams,
+        hparams_attn ? *hparams_attn : model.hparams,
         type_k,
         type_v,
-        v_trans,
+        hparams_attn ? false : v_trans,
         offload,
         unified,
         kv_size,
@@ -53,10 +67,10 @@ llama_memory_hybrid::llama_memory_hybrid(
             : filter_attn,
         nullptr,
         nullptr,
-        "",
+        hparams_attn ? "solokv_" : "",
         false,
-        attn_mmap_dir,
-        filter_attn_mmap
+        hparams_attn ? nullptr : attn_mmap_dir,
+        hparams_attn ? nullptr : filter_attn_mmap
     )),
     mem_recr(new llama_memory_recurrent(
         model,
