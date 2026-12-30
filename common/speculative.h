@@ -148,6 +148,14 @@ bool common_speculative_draft_async_is_tree(const common_speculative * spec);
 // Wait for an asynchronously launched DFlash2 draft and write its tokens into the registered draft vector.
 void common_speculative_draft_async_finish(common_speculative * spec);
 
+// capture verifier predictions from rejected verify rows for SoloSpec prediction carry
+void common_speculative_record_verify_logits(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const int32_t * i_batch,
+        int32_t n_batch,
+        uint16_t n_accepted);
+
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 

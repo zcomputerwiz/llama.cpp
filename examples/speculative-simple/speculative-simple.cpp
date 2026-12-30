@@ -297,6 +297,14 @@ int main(int argc, char ** argv) {
             continue;
         }
 
+        {
+            std::vector<int32_t> i_batch(n_draft + 1);
+            for (size_t i = 0; i <= n_draft; ++i) {
+                i_batch[i] = (int32_t) i;
+            }
+            common_speculative_record_verify_logits(spec, seq_id, i_batch.data(), (int32_t) i_batch.size(), (uint16_t) (ids.size() - 1));
+        }
+
         common_speculative_accept(spec, seq_id, ids.size() - 1);
 
         // full acceptance: consume the draft and commit accepted tokens

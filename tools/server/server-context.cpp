@@ -6495,6 +6495,10 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
+                if (!use_tree_verify && !slot.spec_is_replay && synth_probs.empty()) {
+                    common_speculative_record_verify_logits(spec.get(), slot.id, spec_i_batch.data(), (int32_t) spec_i_batch.size(), (uint16_t) (accepted.size() - 1));
+                }
+
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 #ifdef LLAMA_SERVER_EXPERT_PREDICTOR
                 if (forecast) {

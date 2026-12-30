@@ -3200,8 +3200,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "SoloSpec: read aligned logits[i+1] instead of shifted logits[i] for draft position i+1",
         [](common_params & params) {
             params.speculative.solospec.shifted_logits = false;
+            params.speculative.solospec.shifted_logits_set = true;
         }
     ).set_env("LLAMA_ARG_SOLOSPEC_ALIGNED_LOGITS"));
+    add_opt(common_arg(
+        {"--solospec-carry"}, {"--no-solospec-carry"},
+        "SoloSpec: seed next draft block with unused verifier predictions from rejected suffix (default: enabled)",
+        [](common_params & params, bool value) {
+            params.speculative.solospec.carry = value;
+            params.speculative.solospec.carry_set = true;
+        }
+    ).set_env("LLAMA_ARG_SOLOSPEC_CARRY"));
     add_opt(common_arg(
         {"--loop-cd"}, "W",
         "Qwen4 loop: extrapolate the final hidden state away from the first pass on every token (default from model or loop file, 0 = off)",

@@ -413,9 +413,12 @@ struct common_params_speculative_ngram_cache {
 
 struct common_params_speculative_solospec {
     std::string lora_path;
-    float       lora_scale     = 1.0f;
-    llama_token mask_token     = LLAMA_TOKEN_NULL;
-    bool        shifted_logits = true; // true: logit[i] predicts token[i+1]; false: aligned logit[i+1] predicts token[i+1]
+    float       lora_scale         = 1.0f;
+    llama_token mask_token         = LLAMA_TOKEN_NULL;
+    bool        shifted_logits     = true; // true: logit[i] predicts token[i+1]; false: aligned logit[i+1] predicts token[i+1]
+    bool        carry              = true; // seed next draft block slots 1.. with unused verifier predictions
+    bool        shifted_logits_set = false;
+    bool        carry_set          = false;
 };
 
 struct common_params_speculative {
