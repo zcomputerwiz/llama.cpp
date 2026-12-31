@@ -1256,8 +1256,8 @@ static bool run_int4_pv_case(ggml_backend_dev_t device, int n_tokens) {
         const float diff = std::abs(reference[i] - actual[i]);
         max_diff = std::isfinite(diff) ? std::max(max_diff, diff) : INFINITY;
     }
-    // Tiled prefill rounds probabilities and unpacked values to F16.
-    const float tolerance = n_tokens >= 16 ? 3e-5f : 3e-6f;
+    // Tiled score/PV kernels round probabilities and unpacked values to F16.
+    const float tolerance = n_tokens >= 2 ? 3e-5f : 3e-6f;
     const bool ok = max_diff <= tolerance;
     printf("test-solokv-int4-pv-%s (n_tok=%d, n_sel=%d): max_abs_diff = %.6e [%s]\n",
             ggml_backend_dev_name(device), n_tokens, n_sel, max_diff, ok ? "PASS" : "FAIL");
