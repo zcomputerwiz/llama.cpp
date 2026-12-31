@@ -192,6 +192,12 @@ static __global__ void solokv_pack_f32_kernel(
     solokv_pack_slice_dev(sa, row + off_ca, row + off_cas, d_abs, qid_abs, smem);
 }
 
+struct solokv_rope_frequencies {
+    static constexpr int capacity = 64;
+    float values[capacity];
+    bool valid;
+};
+
 template<bool prepare_rope>
 static __global__ void solokv_score_f32_kernel(
         const uint8_t * __restrict__ kv_buf,
@@ -222,6 +228,7 @@ static __global__ void solokv_score_f32_kernel(
         int32_t n_tokens,
         float   kq_scale,
         float   freq_base,
+        solokv_rope_frequencies frequencies,
         int32_t sec0,
         int32_t sec1,
         int32_t sec2,
@@ -303,7 +310,9 @@ static __global__ void solokv_score_f32_kernel(
                     p = px;
                 }
             }
-            const float theta = (float) p * powf(freq_base, -2.0f * (float) i / (float) d_rot);
+            const float inv_freq = frequencies.valid ? frequencies.values[i] :
+                powf(freq_base, -2.0f * (float) i / (float) d_rot);
+            const float theta = (float) p * inv_freq;
             const float c = cosf(theta);
             const float sn = sinf(theta);
             if (is_neox || is_imrope || is_mrope) {
@@ -432,6 +441,87 @@ static __global__ void solokv_pv_f32_kernel(
     out_row[d] = acc;
 }
 
+template<int n_splits>
+static __global__ void solokv_pv_int4_grouped_kernel(
+        const uint8_t * __restrict__ kv_buf,
+        const float   * __restrict__ p_hist,
+        const int32_t * __restrict__ sel_cells,
+        float         * __restrict__ dst,
+        int64_t n_kv, int64_t n_sel,
+        size_t kv_nb1,
+        size_t p_nb1, size_t p_nb2,
+        size_t dst_nb1, size_t dst_nb2, size_t split_stride,
+        int32_t d_abs, int32_t off_ca, int32_t off_cas) {
+    constexpr int n_heads = 8;
+    const int32_t split = blockIdx.x % n_splits;
+    const int32_t packed = (blockIdx.x / n_splits) * blockDim.x + threadIdx.x;
+    // One warp processes both nibbles of each byte in a scale group.
+    const int32_t lane = threadIdx.x % WARP_SIZE;
+    const int32_t group = packed / 32;
+    const int32_t d_lo = group * 64 + lane;
+    const int64_t rt = (int64_t) blockIdx.y * n_heads;
+    const int64_t g = blockIdx.z;
+    if (d_lo >= d_abs) {
+        return;
+    }
+
+    const uint8_t * probs = reinterpret_cast<const uint8_t *>(p_hist) + g * p_nb2 + rt * p_nb1;
+    const int32_t * cells = sel_cells + (size_t) blockIdx.y * n_sel;
+    float lo[n_heads] = {};
+    float hi[n_heads] = {};
+
+    const int64_t begin = n_sel * split / n_splits;
+    const int64_t end = n_sel * (split + 1) / n_splits;
+    for (int64_t s = begin; s < end; ++s) {
+        const int32_t cell = cells[s];
+        if (cell < 0 || cell >= n_kv) {
+            continue;
+        }
+        const float p_local = lane < n_heads ? reinterpret_cast<const float *>(probs + lane * p_nb1)[s] : 0.0f;
+        if (!__any_sync(0xffffffff, p_local != 0.0f)) {
+            continue;
+        }
+        const uint8_t * row = kv_buf + (size_t) cell * kv_nb1;
+        const float scale = solokv_fp16_to_f32(solokv_load_u16(row + off_cas + group * 2));
+        const uint8_t value = row[off_ca + packed];
+        const float v_lo = (float) ((value & 15) - 8) * scale;
+        const float v_hi = (float) ((value >> 4) - 8) * scale;
+#pragma unroll
+        for (int head = 0; head < n_heads; ++head) {
+            const float p = __shfl_sync(0xffffffff, p_local, head);
+            if (p != 0.0f) {
+                lo[head] += p * v_lo;
+                hi[head] += p * v_hi;
+            }
+        }
+    }
+
+    uint8_t * output = reinterpret_cast<uint8_t *>(dst) + split * split_stride + g * dst_nb2 + rt * dst_nb1;
+#pragma unroll
+    for (int head = 0; head < n_heads; ++head) {
+        float * out_head = reinterpret_cast<float *>(output + head * dst_nb1);
+        out_head[d_lo] = lo[head];
+        out_head[d_lo + 32] = hi[head];
+    }
+}
+
+template<int n_splits>
+static __global__ void solokv_pv_sum_kernel(
+        const float * __restrict__ partials, float * __restrict__ dst,
+        int32_t d_abs, size_t row_stride, size_t group_stride, size_t split_stride) {
+    const int32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= d_abs) {
+        return;
+    }
+    const size_t i = blockIdx.z * group_stride + blockIdx.y * row_stride + d;
+    float sum = partials[i];
+#pragma unroll
+    for (int split = 1; split < n_splits; ++split) {
+        sum += partials[i + split * split_stride];
+    }
+    dst[i] = sum;
+}
+
 void ggml_cuda_solokv_pack(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * stage_r   = dst->src[0];
     const ggml_tensor * stage_a   = dst->src[1];
@@ -513,6 +603,21 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         rope_cache.alloc(rope_elements);
     }
 
+    static const bool precompute_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_ROPE_FREQ") == nullptr;
+    static thread_local float previous_base = 0.0f;
+    static thread_local int64_t previous_dims = 0;
+    static thread_local solokv_rope_frequencies frequencies{};
+    if (d_rot != previous_dims || freq_base != previous_base) {
+        previous_dims = d_rot;
+        previous_base = freq_base;
+        frequencies.valid = precompute_enabled && d_rot / 2 <= solokv_rope_frequencies::capacity;
+        if (frequencies.valid) {
+            for (int64_t i = 0; i < d_rot / 2; ++i) {
+                frequencies.values[i] = std::pow(freq_base, -2.0f * (float) i / (float) d_rot);
+            }
+        }
+    }
+
     const auto launch = [&](auto prepare, dim3 launch_grid) {
         solokv_score_f32_kernel<decltype(prepare)::value><<<launch_grid, block_size, smem_bytes, ctx.stream()>>>(
             static_cast<const uint8_t *>(kv_buf->data),
@@ -530,7 +635,7 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             dst->nb[1], dst->nb[2],
             r_dim, d_abs, qid_rope, qid_abs,
             off_cr, off_ca, off_crs, off_cas,
-            n_rep, n_tokens, kq_scale, freq_base,
+            n_rep, n_tokens, kq_scale, freq_base, frequencies,
             sec0, sec1, sec2, rope_mode,
             dk_rope->type == GGML_TYPE_F16, rope_cache.get());
     };
@@ -561,6 +666,44 @@ void ggml_cuda_solokv_pv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int block_size = 128;
     const dim3 grid((uint32_t) ((d_abs + block_size - 1) / block_size), (uint32_t) rt_cnt, (uint32_t) g_cnt);
+
+    static const bool grouped_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_GROUPED_PV") == nullptr;
+    static const bool split_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_SPLIT_PV") == nullptr;
+    const int64_t n_tokens = ggml_get_op_params_i32(dst, 5);
+    const bool long_history = n_sel >= 512 && n_kv >= 512;
+    if (grouped_enabled && qid_abs == 2 && n_rep == 8 && sel_cells && (n_tokens > 8 || long_history)) {
+        constexpr int grouped_block_size = 64;
+        const int tiles = (d_abs / 2 + grouped_block_size - 1) / grouped_block_size;
+        const auto launch = [&](auto splits, float * output, size_t split_stride) {
+            const dim3 grouped_grid(tiles * decltype(splits)::value, (uint32_t) n_tokens, (uint32_t) g_cnt);
+            solokv_pv_int4_grouped_kernel<decltype(splits)::value><<<grouped_grid, grouped_block_size, 0, ctx.stream()>>>(
+                static_cast<const uint8_t *>(kv_buf->data),
+                static_cast<const float *>(p_hist->data),
+                static_cast<const int32_t *>(sel_cells->data), output,
+                n_kv, n_sel, kv_buf->nb[1], p_hist->nb[1], p_hist->nb[2],
+                dst->nb[1], dst->nb[2], split_stride, d_abs, off_ca, off_cas);
+        };
+
+        const auto launch_split = [&](auto splits) {
+            constexpr int n_splits = decltype(splits)::value;
+            const size_t split_stride = dst->nb[2] * g_cnt;
+            ggml_cuda_pool_alloc<float> partials(ctx.pool(), n_splits * split_stride / sizeof(float));
+            launch(splits, partials.get(), split_stride);
+            solokv_pv_sum_kernel<n_splits><<<grid, block_size, 0, ctx.stream()>>>(
+                partials.get(), static_cast<float *>(dst->data), d_abs, dst->nb[1] / sizeof(float),
+                dst->nb[2] / sizeof(float), split_stride / sizeof(float));
+        };
+        if (split_enabled && n_tokens <= 8) {
+            if (n_tokens <= 2) {
+                launch_split(std::integral_constant<int, 8>{});
+            } else {
+                launch_split(std::integral_constant<int, 4>{});
+            }
+        } else {
+            launch(std::integral_constant<int, 1>{}, static_cast<float *>(dst->data), 0);
+        }
+        return;
+    }
 
     solokv_pv_f32_kernel<<<grid, block_size, 0, ctx.stream()>>>(
         static_cast<const uint8_t *>(kv_buf->data),

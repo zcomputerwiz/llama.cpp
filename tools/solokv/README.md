@@ -9,3 +9,7 @@ Run `ctest --test-dir BUILD -R "^test-solokv$" --output-on-failure`. The test ch
 For the author's Qwen4-35B-A3B weights, download a single tier from the [standalone sidecar repository](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-Caches) and convert it with `--n-layer 40`. The base GGUF may also contain a separate MTP block. The sidecar only contains the 40-layer trunk's global attention projections.
 
 On tensor split, SoloKV caps the physical microbatch at 1024 and disables reuse of the target graph. These restrictions cover CUDA failures observed with the released weights during warmup and the prefill-to-decode transition. MTP has its own graph and KV cache. CUDA prefill reuses reconstructed rotary keys within each score operation when the scratch allocation is at most 32 MiB per GPU. Set `GGML_CUDA_SOLOKV_NO_ROPE_CACHE=1` to compare with per-query reconstruction.
+
+CUDA precomputes the RoPE inverse frequencies per frequency base and rotary width. Sparse INT4 attention with eight query heads per KV head unpacks each value tile once for those heads. For batches of up to eight queries with at least 512 history entries, CUDA splits the history and sums the F32 partials. The partials use temporary compute memory and the packed cache layout stays the same.
+
+For A/B tests, set `GGML_CUDA_SOLOKV_NO_ROPE_FREQ=1`, `GGML_CUDA_SOLOKV_NO_GROUPED_PV=1`, or `GGML_CUDA_SOLOKV_NO_SPLIT_PV=1` before launching llama-server.

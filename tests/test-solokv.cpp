@@ -1195,6 +1195,73 @@ static bool run_fused_backend_case(int qid_rope, int qid_abs, int n_tokens, bool
     return ok;
 }
 
+static bool run_int4_pv_case(ggml_backend_dev_t device, int n_tokens) {
+    constexpr int d_abs = 960;
+    constexpr int n_sel = 515;
+    constexpr int n_kv = 521;
+    constexpr int n_rep = 8;
+    constexpr int n_groups = 2;
+    const ggml_solokv_layout layout = ggml_solokv_get_layout(64, d_abs, 1, 2);
+    std::vector<uint8_t> packed(n_kv * layout.row_bytes);
+    std::vector<float> probs((size_t) n_sel * n_rep * n_tokens * n_groups);
+    std::vector<int32_t> cells((size_t) n_sel * n_tokens);
+
+    for (int c = 0; c < n_kv; ++c) {
+        uint8_t * row = packed.data() + c * layout.row_bytes;
+        for (int d = 0; d < d_abs / 2; ++d) {
+            row[layout.off_ca + d] = (uint8_t) ((d * 13 + c * 9) % 256);
+        }
+        for (int g = 0; g < d_abs / 64; ++g) {
+            const ggml_fp16_t scale = ggml_fp32_to_fp16((float) (1 + (c + g) % 7) / 32);
+            std::memcpy(row + layout.off_cas + g * sizeof(scale), &scale, sizeof(scale));
+        }
+    }
+    for (size_t i = 0; i < probs.size(); ++i) {
+        probs[i] = (float) ((i * 13) % 11) / (n_sel * 5);
+    }
+    for (int t = 0; t < n_tokens; ++t) {
+        for (int i = 0; i < n_sel; ++i) {
+            cells[t * n_sel + i] = i % 7 == 2 ? -1 : (i + 13 * t) % n_kv;
+        }
+    }
+
+    const auto run = [&](ggml_backend_dev_t dev, std::vector<float> & output) {
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        ggml_context * ctx = ggml_init({
+            4 * ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false), nullptr, true
+        });
+        ggml_tensor * kv = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, layout.row_bytes, n_kv);
+        ggml_tensor * p = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_sel, n_rep * n_tokens, n_groups);
+        ggml_tensor * sel = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_sel, n_tokens);
+        ggml_tensor * pv = ggml_solokv_pv(ctx, kv, p, sel, d_abs, 2, layout.off_ca, layout.off_cas, n_rep, n_tokens);
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 8, false);
+        ggml_build_forward_expand(graph, pv);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ggml_backend_tensor_set(kv, packed.data(), 0, ggml_nbytes(kv));
+        ggml_backend_tensor_set(p, probs.data(), 0, ggml_nbytes(p));
+        ggml_backend_tensor_set(sel, cells.data(), 0, ggml_nbytes(sel));
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        output.resize(ggml_nelements(pv));
+        ggml_backend_tensor_get(pv, output.data(), 0, ggml_nbytes(pv));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+    };
+
+    std::vector<float> reference, actual;
+    run(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), reference);
+    run(device, actual);
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const float diff = std::abs(reference[i] - actual[i]);
+        max_diff = std::isfinite(diff) ? std::max(max_diff, diff) : INFINITY;
+    }
+    const bool ok = max_diff <= 3e-6f;
+    printf("test-solokv-int4-pv-%s (n_tok=%d, n_sel=%d): max_abs_diff = %.6e [%s]\n",
+            ggml_backend_dev_name(device), n_tokens, n_sel, max_diff, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
     bool ok = true;
@@ -1223,6 +1290,11 @@ int main() {
             ok &= run_fused_backend_case(0, 0, 1, false, device);
             ok &= run_fused_backend_case(1, 2, 4, true, device);
             ok &= run_fused_backend_case(1, 2, 16, true, device, 192, 1856);
+        }
+        if (std::strncmp(name, "CUDA", 4) == 0) {
+            for (int n_tokens : { 2, 4, 16 }) {
+                ok &= run_int4_pv_case(device, n_tokens);
+            }
         }
     }
     return ok ? 0 : 1;
