@@ -1,5 +1,6 @@
 #include "solokv.cuh"
 #include "common-arch.cuh"
+#include "common-reduce.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -474,6 +475,65 @@ static __device__ __forceinline__ half2 solokv_nib2_to_half2(uint32_t lo, uint32
     return __hmul2(__hsub2(h, h1032), sc2);
 }
 
+static __device__ __forceinline__ void solokv_compute_rope_warp_f16(
+        const uint8_t * kv_buf,
+        const half2     dk_s[64][33],
+        const int32_t * kv_pos,
+        half          * dst_c,
+        int64_t         cell,
+        int64_t         n_kv,
+        int64_t         n_pos_per_embd,
+        size_t          kv_nb1,
+        int32_t         off_cr,
+        int32_t         off_crs,
+        float           inv_freq,
+        int32_t         sector,
+        int32_t         sec0,
+        int32_t         sec1,
+        int32_t         sec2,
+        bool            is_imrope,
+        bool            is_mrope,
+        int             lane) {
+    const uint8_t * row = kv_buf + (size_t) cell * kv_nb1;
+    const float s = solokv_fp16_to_f32(solokv_load_u16(row + off_crs));
+    const float c0 = solokv_fp8e4m3_to_f32(row[off_cr + 2 * lane]) * s;
+    const float c1 = solokv_fp8e4m3_to_f32(row[off_cr + 2 * lane + 1]) * s;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+#pragma unroll 8
+    for (int k2 = 0; k2 < 32; ++k2) {
+        const float cl = __shfl_sync(0xffffffff, c0, k2);
+        const float ch = __shfl_sync(0xffffffff, c1, k2);
+        const float2 w0 = __half22float2(dk_s[lane][k2]);
+        const float2 w1 = __half22float2(dk_s[lane + 32][k2]);
+        acc0 = fmaf(w0.x, cl, fmaf(w0.y, ch, acc0));
+        acc1 = fmaf(w1.x, cl, fmaf(w1.y, ch, acc1));
+    }
+
+    const int32_t pt = kv_pos[cell];
+    int32_t p = pt;
+    if (is_imrope) {
+        if ((sector % 3) == 1 && sector < 3 * sec1) {
+            p = (n_pos_per_embd >= 4) ? kv_pos[n_kv + cell] : pt;
+        } else if ((sector % 3) == 2 && sector < 3 * sec2) {
+            p = (n_pos_per_embd >= 4) ? kv_pos[2 * n_kv + cell] : pt;
+        }
+    } else if (is_mrope) {
+        if (sector < sec0) {
+            p = pt;
+        } else if (sector < sec0 + sec1) {
+            p = (n_pos_per_embd >= 4) ? kv_pos[n_kv + cell] : pt;
+        } else if (sector < sec0 + sec1 + sec2) {
+            p = (n_pos_per_embd >= 4) ? kv_pos[2 * n_kv + cell] : pt;
+        }
+    }
+    float sn, c;
+    sincosf((float) p * inv_freq, &sn, &c);
+    dst_c[lane]      = __float2half_rn(acc0 * c - acc1 * sn);
+    dst_c[lane + 32] = __float2half_rn(acc0 * sn + acc1 * c);
+}
+
 static __global__ void solokv_prepare_rope_f16_kernel(
         const uint8_t * __restrict__ kv_buf,
         const void    * __restrict__ dk_rope,
@@ -513,45 +573,92 @@ static __global__ void solokv_prepare_rope_f16_kernel(
     const float inv_freq = frequencies.values[lane];
 
     for (int64_t cell = (int64_t) blockIdx.x * warps + warp; cell < n_kv; cell += (int64_t) gridDim.x * warps) {
-        const uint8_t * row = kv_buf + (size_t) cell * kv_nb1;
-        const float s = solokv_fp16_to_f32(solokv_load_u16(row + off_crs));
-        const float c0 = solokv_fp8e4m3_to_f32(row[off_cr + 2 * lane]) * s;
-        const float c1 = solokv_fp8e4m3_to_f32(row[off_cr + 2 * lane + 1]) * s;
-
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-#pragma unroll 8
-        for (int k2 = 0; k2 < 32; ++k2) {
-            const float cl = __shfl_sync(0xffffffff, c0, k2);
-            const float ch = __shfl_sync(0xffffffff, c1, k2);
-            const float2 w0 = __half22float2(dk_s[lane][k2]);
-            const float2 w1 = __half22float2(dk_s[lane + 32][k2]);
-            acc0 = fmaf(w0.x, cl, fmaf(w0.y, ch, acc0));
-            acc1 = fmaf(w1.x, cl, fmaf(w1.y, ch, acc1));
-        }
-
-        const int32_t pt = kv_pos[cell];
-        int32_t p = pt;
-        if (is_imrope) {
-            if ((sector % 3) == 1 && sector < 3 * sec1) {
-                p = (n_pos_per_embd >= 4) ? kv_pos[n_kv + cell] : pt;
-            } else if ((sector % 3) == 2 && sector < 3 * sec2) {
-                p = (n_pos_per_embd >= 4) ? kv_pos[2 * n_kv + cell] : pt;
-            }
-        } else if (is_mrope) {
-            if (sector < sec0) {
-                p = pt;
-            } else if (sector < sec0 + sec1) {
-                p = (n_pos_per_embd >= 4) ? kv_pos[n_kv + cell] : pt;
-            } else if (sector < sec0 + sec1 + sec2) {
-                p = (n_pos_per_embd >= 4) ? kv_pos[2 * n_kv + cell] : pt;
-            }
-        }
-        float sn, c;
-        sincosf((float) p * inv_freq, &sn, &c);
         half * dst_c = rope_cache + ((size_t) g * n_kv + cell) * 64;
-        dst_c[lane]      = __float2half_rn(acc0 * c - acc1 * sn);
-        dst_c[lane + 32] = __float2half_rn(acc0 * sn + acc1 * c);
+        solokv_compute_rope_warp_f16(kv_buf, dk_s, kv_pos, dst_c, cell, n_kv, n_pos_per_embd, kv_nb1,
+                off_cr, off_crs, inv_freq, sector, sec0, sec1, sec2, is_imrope, is_mrope, lane);
+    }
+}
+
+static constexpr int SOLOKV_ROPE_HASH_MASK = 16383;
+
+template<bool first_tok>
+static __global__ void solokv_prepare_rope_sel_f16_kernel(
+        const uint8_t * __restrict__ kv_buf,
+        const void    * __restrict__ dk_rope,
+        const int32_t * __restrict__ kv_pos,
+        const int32_t * __restrict__ sel_cells,
+        half          * __restrict__ rope_sel,
+        int32_t       * __restrict__ rope_idx,
+        int32_t       * __restrict__ hash_slot,
+        int64_t n_kv,
+        int64_t n_out,
+        int64_t n_tokens,
+        int64_t n_pos_per_embd,
+        size_t  kv_nb1,
+        size_t  dk_nb1, size_t dk_nb2,
+        int32_t off_cr,
+        int32_t off_crs,
+        solokv_rope_frequencies frequencies,
+        int32_t sec0,
+        int32_t sec1,
+        int32_t sec2,
+        int32_t rope_mode) {
+    constexpr int warps = 8;
+    __shared__ half2 dk_s[64][33];
+
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int64_t tok = first_tok ? 0 : ((int64_t) blockIdx.y + 1);
+    const int64_t g = blockIdx.z;
+    const int64_t slot = (int64_t) blockIdx.x * warps + warp;
+
+    const uint8_t * dk_g = static_cast<const uint8_t *>(dk_rope) + (size_t) g * dk_nb2;
+    for (int idx = threadIdx.x; idx < 64 * 32; idx += warps * WARP_SIZE) {
+        const int d = idx >> 5;
+        const int k2 = idx & 31;
+        dk_s[d][k2] = reinterpret_cast<const half2 *>(dk_g + (size_t) d * dk_nb1)[k2];
+    }
+    __syncthreads();
+
+    if (slot >= n_out) {
+        return;
+    }
+
+    const int64_t out_slot = tok * n_out + slot;
+    const int32_t cell = sel_cells[out_slot];
+    if (cell < 0 || cell >= n_kv) {
+        if (g == 0 && lane == 0) {
+            rope_idx[out_slot] = -1;
+        }
+        return;
+    }
+
+    // Reuse rotary keys computed for token 0 when later verify tokens select the same cell.
+    if constexpr (!first_tok) {
+        const int32_t cand = hash_slot[cell & SOLOKV_ROPE_HASH_MASK];
+        if (cand >= 0 && cand < n_out && sel_cells[cand] == cell) {
+            if (g == 0 && lane == 0) {
+                rope_idx[out_slot] = cand;
+            }
+            return;
+        }
+    }
+
+    const bool is_imrope = (rope_mode == GGML_ROPE_TYPE_IMROPE);
+    const bool is_mrope  = (rope_mode == GGML_ROPE_TYPE_MROPE);
+    const int32_t sect_dims = sec0 + sec1 + sec2;
+    const int32_t sector = (sect_dims > 0) ? (lane % sect_dims) : lane;
+    const float inv_freq = frequencies.values[lane];
+
+    half * dst_c = rope_sel + ((size_t) g * n_tokens * n_out + out_slot) * 64;
+    solokv_compute_rope_warp_f16(kv_buf, dk_s, kv_pos, dst_c, cell, n_kv, n_pos_per_embd, kv_nb1,
+            off_cr, off_crs, inv_freq, sector, sec0, sec1, sec2, is_imrope, is_mrope, lane);
+
+    if (g == 0 && lane == 0) {
+        rope_idx[out_slot] = (int32_t) out_slot;
+        if constexpr (first_tok) {
+            hash_slot[cell & SOLOKV_ROPE_HASH_MASK] = (int32_t) slot;
+        }
     }
 }
 
@@ -588,13 +695,14 @@ static __device__ __forceinline__ void solokv_unpack_nib16_row(
     }
 }
 
-template<bool packed_q, bool half_rope>
+template<bool packed_q, bool half_rope, bool indexed_rope = false>
 static __global__ void solokv_score_int4_tile_kernel(
         const uint8_t * __restrict__ kv_buf,
         const float * __restrict__ q_rot,
         const float * __restrict__ q_tilde,
         const int32_t * __restrict__ sel_cells,
         const void * __restrict__ rope_cache,
+        const int32_t * __restrict__ rope_idx,
         const half * __restrict__ q_half,
         float * __restrict__ dst,
         int64_t n_kv, int64_t n_out,
@@ -644,7 +752,8 @@ static __global__ void solokv_score_int4_tile_kernel(
 
     [[maybe_unused]] const uint8_t * qr = reinterpret_cast<const uint8_t *>(q_rot) + g * qr_nb2 + rt * qr_nb1;
     [[maybe_unused]] const uint8_t * qt = reinterpret_cast<const uint8_t *>(q_tilde) + g * qt_nb2 + rt * qt_nb1;
-    const size_t rope_offset = (size_t) g * n_kv * d_rot;
+    const size_t rope_offset = indexed_rope ? ((size_t) g * gridDim.y * n_out * d_rot) : ((size_t) g * n_kv * d_rot);
+    [[maybe_unused]] const int32_t ridx = (indexed_rope && valid) ? rope_idx[tok * n_out + slot] : my_cell;
     const uint8_t * my_row = valid ? (kv_buf + (size_t) my_cell * kv_nb1) : nullptr;
     [[maybe_unused]] const int width = d_rot + d_abs;
     [[maybe_unused]] const int64_t q_head = (g * gridDim.y + tok) * n_heads;
@@ -666,7 +775,7 @@ static __global__ void solokv_score_int4_tile_kernel(
         if constexpr (half_rope) {
             uint4 * dst4 = reinterpret_cast<uint4 *>(k_tile + lane * tile_k);
             if (valid) {
-                const uint4 * src4 = reinterpret_cast<const uint4 *>(static_cast<const half *>(rope_cache) + rope_offset + (size_t) my_cell * d_rot + d0);
+                const uint4 * src4 = reinterpret_cast<const uint4 *>(static_cast<const half *>(rope_cache) + rope_offset + (size_t) ridx * d_rot + d0);
                 dst4[0] = src4[0];
                 dst4[1] = src4[1];
             } else {
@@ -1261,11 +1370,11 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             constexpr int block_cols = SOLOKV_SCORE_TILE * SOLOKV_SCORE_WARPS;
             const dim3 tiles((n_out + block_cols - 1) / block_cols, n_tokens, g_cnt);
             const auto launch_tile = [&](auto packed, auto half_tag, const half * q_half) {
-                solokv_score_int4_tile_kernel<decltype(packed)::value, decltype(half_tag)::value><<<tiles, SOLOKV_SCORE_WARPS * WARP_SIZE, 0, ctx.stream()>>>(
+                solokv_score_int4_tile_kernel<decltype(packed)::value, decltype(half_tag)::value, false><<<tiles, SOLOKV_SCORE_WARPS * WARP_SIZE, 0, ctx.stream()>>>(
                     static_cast<const uint8_t *>(kv_buf->data),
                     static_cast<const float *>(q_rot->data),
                     static_cast<const float *>(q_tilde->data),
-                    static_cast<const int32_t *>(sel_cells->data), rope_cache.get(), q_half, static_cast<float *>(dst->data),
+                    static_cast<const int32_t *>(sel_cells->data), rope_cache.get(), nullptr, q_half, static_cast<float *>(dst->data),
                     n_kv, n_out, kv_buf->nb[1], q_rot->nb[1], q_rot->nb[2], q_tilde->nb[1], q_tilde->nb[2],
                     dst->nb[1], dst->nb[2], d_abs, off_ca, off_cas, kq_scale);
             };
@@ -1294,6 +1403,61 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         }
 #endif
     }
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    static const bool verify_tile_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_VERIFY_TILE") == nullptr;
+    const bool is_split_rope_v = rope_mode == GGML_ROPE_TYPE_IMROPE ||
+        rope_mode == GGML_ROPE_TYPE_MROPE || (rope_mode & GGML_ROPE_TYPE_NEOX) != 0;
+    if (verify_tile_enabled && use_tiles && half_cache && !cache_rope && n_tokens >= 2 && n_tokens < 16 &&
+            n_out >= 128 && r_dim == 64 && d_rot == 64 && qid_rope == 1 && is_split_rope_v &&
+            frequencies.valid && dk_rope->type == GGML_TYPE_F16 &&
+            reinterpret_cast<uintptr_t>(dk_rope->data) % alignof(half2) == 0 &&
+            dk_rope->nb[1] % alignof(half2) == 0) {
+        const size_t n_sel_tot = (size_t) n_tokens * n_out;
+        const size_t q_elements = (size_t) (d_rot + d_abs) * n_tokens * n_rep * g_cnt;
+        ggml_cuda_pool_alloc<half> rope_sel(ctx.pool(), (size_t) g_cnt * n_sel_tot * d_rot);
+        ggml_cuda_pool_alloc<int32_t> rope_idx(ctx.pool(), n_sel_tot);
+        ggml_cuda_pool_alloc<int32_t> hash_slot(ctx.pool(), SOLOKV_ROPE_HASH_MASK + 1);
+        CUDA_CHECK(cudaMemsetAsync(hash_slot.get(), 0xFF, (SOLOKV_ROPE_HASH_MASK + 1) * sizeof(int32_t), ctx.stream()));
+
+        constexpr int rope_warps = 8;
+        const uint32_t sel_blocks = (uint32_t) ((n_out + rope_warps - 1) / rope_warps);
+        const dim3 g0(sel_blocks, 1, (uint32_t) g_cnt);
+        solokv_prepare_rope_sel_f16_kernel<true><<<g0, rope_warps * WARP_SIZE, 0, ctx.stream()>>>(
+            static_cast<const uint8_t *>(kv_buf->data), dk_rope->data,
+            static_cast<const int32_t *>(kv_pos->data), static_cast<const int32_t *>(sel_cells->data),
+            rope_sel.get(), rope_idx.get(), hash_slot.get(),
+            n_kv, n_out, n_tokens, kv_pos->ne[0] / n_kv, kv_buf->nb[1], dk_rope->nb[1], dk_rope->nb[2],
+            off_cr, off_crs, frequencies, sec0, sec1, sec2, rope_mode);
+        if (n_tokens > 1) {
+            const dim3 g1(sel_blocks, (uint32_t) (n_tokens - 1), (uint32_t) g_cnt);
+            solokv_prepare_rope_sel_f16_kernel<false><<<g1, rope_warps * WARP_SIZE, 0, ctx.stream()>>>(
+                static_cast<const uint8_t *>(kv_buf->data), dk_rope->data,
+                static_cast<const int32_t *>(kv_pos->data), static_cast<const int32_t *>(sel_cells->data),
+                rope_sel.get(), rope_idx.get(), hash_slot.get(),
+                n_kv, n_out, n_tokens, kv_pos->ne[0] / n_kv, kv_buf->nb[1], dk_rope->nb[1], dk_rope->nb[2],
+                off_cr, off_crs, frequencies, sec0, sec1, sec2, rope_mode);
+        }
+
+        constexpr int pack_block = 256;
+        const dim3 pack_grid((d_rot + d_abs + pack_block - 1) / pack_block, n_tokens * n_rep, g_cnt);
+        ggml_cuda_pool_alloc<half> q_half(ctx.pool(), q_elements);
+        solokv_score_pack_q_kernel<<<pack_grid, pack_block, 0, ctx.stream()>>>(
+            static_cast<const uint8_t *>(q_rot->data), static_cast<const uint8_t *>(q_tilde->data), q_half.get(),
+            q_rot->nb[1], q_rot->nb[2], q_tilde->nb[1], q_tilde->nb[2], d_abs, kq_scale);
+
+        constexpr int block_cols = SOLOKV_SCORE_TILE * SOLOKV_SCORE_WARPS;
+        const dim3 tiles((n_out + block_cols - 1) / block_cols, n_tokens, g_cnt);
+        solokv_score_int4_tile_kernel<true, true, true><<<tiles, SOLOKV_SCORE_WARPS * WARP_SIZE, 0, ctx.stream()>>>(
+            static_cast<const uint8_t *>(kv_buf->data),
+            static_cast<const float *>(q_rot->data),
+            static_cast<const float *>(q_tilde->data),
+            static_cast<const int32_t *>(sel_cells->data), rope_sel.get(), rope_idx.get(), q_half.get(),
+            static_cast<float *>(dst->data),
+            n_kv, n_out, kv_buf->nb[1], q_rot->nb[1], q_rot->nb[2], q_tilde->nb[1], q_tilde->nb[2],
+            dst->nb[1], dst->nb[2], d_abs, off_ca, off_cas, kq_scale);
+        return;
+    }
+#endif
     static const bool parallel_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_PARALLEL_ROPE") == nullptr;
     if (parallel_enabled && n_tokens < 16 && d_rot == 64 && r_dim % 16 == 0 &&
             reinterpret_cast<uintptr_t>(dk_rope->data) % alignof(half2) == 0 &&
@@ -1396,6 +1560,217 @@ void ggml_cuda_solokv_pv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         p_hist->nb[1], p_hist->nb[2],
         dst->nb[1], dst->nb[2],
         d_abs, qid_abs, off_ca, off_cas, n_rep);
+}
+
+template<int BLOCK_SIZE, int MAX_PER_THREAD, bool SPLIT_OUT>
+static __global__ void solokv_concat_softmax_f32_kernel(
+        const float * __restrict__ a,
+        const float * __restrict__ b,
+        float       * __restrict__ dst_a,
+        float       * __restrict__ dst_b,
+        int64_t n0,
+        int64_t n1) {
+    __shared__ float buf_iw[WARP_SIZE];
+    const int64_t row = blockIdx.x;
+    const int64_t n = n0 + n1;
+    const int tid = threadIdx.x;
+
+    const float * ra = a + row * n0;
+    const float * rb = b + row * n1;
+    float * oa = dst_a + row * (SPLIT_OUT ? n0 : n);
+    float * ob = SPLIT_OUT ? (dst_b + row * n1) : (oa + n0);
+
+    float max_val = -INFINITY;
+    if constexpr (MAX_PER_THREAD > 0) {
+        float vals[MAX_PER_THREAD];
+#pragma unroll
+        for (int it = 0; it < MAX_PER_THREAD; ++it) {
+            const int64_t col = (int64_t) it * BLOCK_SIZE + tid;
+            if (col < n) {
+                const float v = col < n0 ? ra[col] : rb[col - n0];
+                vals[it] = v;
+                max_val = fmaxf(max_val, v);
+            }
+        }
+        max_val = block_reduce<block_reduce_method::MAX, BLOCK_SIZE>(max_val, buf_iw);
+
+        float sum = 0.0f;
+#pragma unroll
+        for (int it = 0; it < MAX_PER_THREAD; ++it) {
+            const int64_t col = (int64_t) it * BLOCK_SIZE + tid;
+            if (col < n) {
+                const float e = expf(vals[it] - max_val);
+                vals[it] = e;
+                sum += e;
+            }
+        }
+        __syncthreads();
+        sum = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(sum, buf_iw);
+        const float inv_sum = 1.0f / sum;
+
+#pragma unroll
+        for (int it = 0; it < MAX_PER_THREAD; ++it) {
+            const int64_t col = (int64_t) it * BLOCK_SIZE + tid;
+            if (col < n) {
+                const float p = vals[it] * inv_sum;
+                if (col < n0) {
+                    oa[col] = p;
+                } else {
+                    ob[col - n0] = p;
+                }
+            }
+        }
+    } else {
+        float sum = 0.0f;
+        for (int64_t col = tid; col < n; col += BLOCK_SIZE) {
+            const float v = col < n0 ? ra[col] : rb[col - n0];
+            if (v > max_val) {
+                sum = sum * expf(max_val - v) + 1.0f;
+                max_val = v;
+            } else if (v > -INFINITY) {
+                sum += expf(v - max_val);
+            }
+        }
+        const float global_max = block_reduce<block_reduce_method::MAX, BLOCK_SIZE>(max_val, buf_iw);
+        if (max_val > -INFINITY) {
+            sum *= expf(max_val - global_max);
+        }
+        __syncthreads();
+        sum = block_reduce<block_reduce_method::SUM, BLOCK_SIZE>(sum, buf_iw);
+        const float inv_sum = 1.0f / sum;
+
+        for (int64_t col = tid; col < n; col += BLOCK_SIZE) {
+            const float v = col < n0 ? ra[col] : rb[col - n0];
+            const float p = expf(v - global_max) * inv_sum;
+            if (col < n0) {
+                oa[col] = p;
+            } else {
+                ob[col - n0] = p;
+            }
+        }
+    }
+}
+
+void ggml_cuda_solokv_concat_softmax(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * a,
+        const ggml_tensor * b,
+        ggml_tensor * dst_a,
+        ggml_tensor * dst_b) {
+    const int64_t n0 = a->ne[0];
+    const int64_t n1 = b->ne[0];
+    const int64_t n = n0 + n1;
+    const int64_t nrows = a->ne[1] * a->ne[2] * a->ne[3];
+    if (nrows <= 0 || n <= 0) {
+        return;
+    }
+
+    const float * pa = static_cast<const float *>(a->data);
+    const float * pb = static_cast<const float *>(b->data);
+    float * oa = static_cast<float *>(dst_a->data);
+    float * ob = dst_b ? static_cast<float *>(dst_b->data) : nullptr;
+    const bool split_out = (ob != nullptr);
+    const uint32_t grid = (uint32_t) nrows;
+
+    const auto launch = [&](auto split_tag) {
+        constexpr bool split = decltype(split_tag)::value;
+        if (nrows <= 128 && n <= 2560) {
+            solokv_concat_softmax_f32_kernel<512, 5, split><<<grid, 512, 0, ctx.stream()>>>(pa, pb, oa, ob, n0, n1);
+        } else if (n <= 2048) {
+            solokv_concat_softmax_f32_kernel<256, 8, split><<<grid, 256, 0, ctx.stream()>>>(pa, pb, oa, ob, n0, n1);
+        } else if (n <= 3072) {
+            solokv_concat_softmax_f32_kernel<256, 12, split><<<grid, 256, 0, ctx.stream()>>>(pa, pb, oa, ob, n0, n1);
+        } else if (n <= 4096) {
+            solokv_concat_softmax_f32_kernel<256, 16, split><<<grid, 256, 0, ctx.stream()>>>(pa, pb, oa, ob, n0, n1);
+        } else {
+            solokv_concat_softmax_f32_kernel<256, 0, split><<<grid, 256, 0, ctx.stream()>>>(pa, pb, oa, ob, n0, n1);
+        }
+    };
+    if (split_out) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
+}
+
+static __global__ void solokv_sel_cells_kernel(
+        const int32_t * __restrict__ top_k,
+        const float   * __restrict__ score,
+        const int32_t * __restrict__ pool_idxs,
+        const int32_t * __restrict__ tail_idxs,
+        const float   * __restrict__ hist_valid,
+        int32_t       * __restrict__ dst,
+        int64_t kpool,
+        int64_t n_pool,
+        int64_t n_top_pool,
+        int64_t n_sel,
+        int64_t hist_rows,
+        int64_t tk_s1,
+        int64_t sc_s1,
+        int64_t pi_s1,
+        int64_t ti_s1,
+        int64_t hv_s1,
+        int64_t dst_s1,
+        float   n_kv_f) {
+    const int64_t s = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= n_sel) {
+        return;
+    }
+    const int64_t tok = blockIdx.y;
+    const int64_t n_pool_cells = kpool * n_top_pool;
+
+    int32_t cell = 0;
+    float live = 0.0f;
+    if (s < n_pool_cells) {
+        const int64_t p_slot = s / kpool;
+        const int64_t p_off = s - p_slot * kpool;
+        const int32_t pool = top_k[tok * tk_s1 + p_slot];
+        if (pool >= 0 && pool < n_pool) {
+            cell = pool_idxs[(int64_t) pool * pi_s1 + p_off];
+            const float sc = score[tok * sc_s1 + pool];
+            live = fminf(fmaxf(sc + 1.0f, 0.0f), 1.0f);
+        }
+    } else {
+        cell = tail_idxs[tok * ti_s1 + (s - n_pool_cells)];
+        live = fminf(fmaxf(n_kv_f - (float) cell, 0.0f), 1.0f);
+    }
+
+    const float is_hist = (cell >= 0 && cell < hist_rows) ? hist_valid[(int64_t) cell * hv_s1] : 0.0f;
+    live *= is_hist;
+    const float idx_f = (((float) cell + 1.0f) * live) - 1.0f;
+    dst[tok * dst_s1 + s] = (int32_t) idx_f;
+}
+
+void ggml_cuda_solokv_sel_cells(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * top_k,
+        const ggml_tensor * score,
+        const ggml_tensor * pool_idxs,
+        const ggml_tensor * tail_idxs,
+        const ggml_tensor * hist_valid,
+        ggml_tensor * dst,
+        float n_kv_f) {
+    const int64_t n_sel = dst->ne[0];
+    const int64_t n_tokens = dst->ne[1];
+    if (n_sel <= 0 || n_tokens <= 0) {
+        return;
+    }
+    const dim3 grid((uint32_t) ((n_sel + 255) / 256), (uint32_t) n_tokens);
+    solokv_sel_cells_kernel<<<grid, 256, 0, ctx.stream()>>>(
+        static_cast<const int32_t *>(top_k->data),
+        static_cast<const float *>(score->data),
+        static_cast<const int32_t *>(pool_idxs->data),
+        static_cast<const int32_t *>(tail_idxs->data),
+        static_cast<const float *>(hist_valid->data),
+        static_cast<int32_t *>(dst->data),
+        pool_idxs->ne[0], pool_idxs->ne[1], top_k->ne[0], n_sel, hist_valid->ne[1],
+        top_k->nb[1] / sizeof(int32_t),
+        score->nb[1] / sizeof(float),
+        pool_idxs->nb[1] / sizeof(int32_t),
+        tail_idxs->nb[1] / sizeof(int32_t),
+        hist_valid->nb[1] / sizeof(float),
+        dst->nb[1] / sizeof(int32_t),
+        n_kv_f);
 }
 
 bool ggml_cuda_solokv_supported(const ggml_tensor * op) {
