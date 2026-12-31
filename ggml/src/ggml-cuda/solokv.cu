@@ -203,7 +203,7 @@ struct solokv_rope_frequencies {
     bool valid;
 };
 
-template<bool prepare_rope, bool parallel_rope>
+template<bool prepare_rope, bool parallel_rope, bool half_cache>
 static __global__ void solokv_score_f32_kernel(
         const uint8_t * __restrict__ kv_buf,
         const float   * __restrict__ q_rot,
@@ -239,7 +239,7 @@ static __global__ void solokv_score_f32_kernel(
         int32_t sec2,
         int32_t rope_mode,
         bool    dk_f16,
-        float * rope_cache) {
+        void * rope_cache) {
     extern __shared__ float smem[];
     float * c_rope = smem;
     float * k_pre  = c_rope + r_dim;
@@ -263,7 +263,8 @@ static __global__ void solokv_score_f32_kernel(
     }
 
     const uint8_t * row = kv_buf + (size_t) cell * kv_nb1;
-    float * cached = rope_cache ? rope_cache + ((size_t) g * n_kv + cell) * d_rot : nullptr;
+    const size_t cache_offset = ((size_t) g * n_kv + cell) * d_rot;
+    float * cached = rope_cache && !half_cache ? static_cast<float *>(rope_cache) + cache_offset : nullptr;
     if (prepare_rope || cached == nullptr) {
         for (int32_t i = tid; i < r_dim; i += nthreads) {
             c_rope[i] = solokv_load_elem_dev(row + off_cr, row + off_crs, i, qid_rope);
@@ -359,7 +360,11 @@ static __global__ void solokv_score_f32_kernel(
 
     if constexpr (prepare_rope) {
         for (int64_t i = tid; i < d_rot; i += nthreads) {
-            cached[i] = k_rot[i];
+            if constexpr (half_cache) {
+                static_cast<half *>(rope_cache)[cache_offset + i] = __float2half_rn(k_rot[i]);
+            } else {
+                cached[i] = k_rot[i];
+            }
         }
         return;
     }
@@ -443,13 +448,13 @@ static __global__ void solokv_score_pack_q_kernel(
     packed[(g * gridDim.y + head) * width + d] = __float2half_rn(value);
 }
 
-template<bool packed_q>
+template<bool packed_q, bool half_rope>
 static __global__ void solokv_score_int4_tile_kernel(
         const uint8_t * __restrict__ kv_buf,
         const float * __restrict__ q_rot,
         const float * __restrict__ q_tilde,
         const int32_t * __restrict__ sel_cells,
-        const float * __restrict__ rope_cache,
+        const void * __restrict__ rope_cache,
         const half * __restrict__ q_half,
         float * __restrict__ dst,
         int64_t n_kv, int64_t n_out,
@@ -498,7 +503,7 @@ static __global__ void solokv_score_int4_tile_kernel(
 
     [[maybe_unused]] const uint8_t * qr = reinterpret_cast<const uint8_t *>(q_rot) + g * qr_nb2 + rt * qr_nb1;
     [[maybe_unused]] const uint8_t * qt = reinterpret_cast<const uint8_t *>(q_tilde) + g * qt_nb2 + rt * qt_nb1;
-    const float * kr = rope_cache + g * n_kv * d_rot;
+    const size_t rope_offset = (size_t) g * n_kv * d_rot;
     wmma::fragment<wmma::matrix_a, n_heads, tile_n, tile_k, half, wmma::row_major> q_frag;
     wmma::fragment<wmma::matrix_b, n_heads, tile_n, tile_k, half, wmma::col_major> k_frag;
     wmma::fragment<wmma::accumulator, n_heads, tile_n, tile_k, float> acc;
@@ -516,10 +521,17 @@ static __global__ void solokv_score_int4_tile_kernel(
         for (int i = lane; i < tile_n * tile_k; i += WARP_SIZE) {
             const int32_t selected = cells[i / tile_k];
             const int d = d_tile + i % tile_k;
+            if constexpr (half_rope) {
+                if (rotary) {
+                    k_tile[i] = selected >= 0 ? static_cast<const half *>(rope_cache)[rope_offset + (size_t) selected * d_rot + d] :
+                        __float2half_rn(0.0f);
+                    continue;
+                }
+            }
             float value = 0.0f;
             if (selected >= 0) {
                 if (rotary) {
-                    value = kr[(size_t) selected * d_rot + d];
+                    value = static_cast<const float *>(rope_cache)[rope_offset + (size_t) selected * d_rot + d];
                 } else {
                     const uint8_t * row = kv_buf + (size_t) selected * kv_nb1;
                     value = solokv_load_elem_dev(row + off_ca, row + off_cas, d, 2);
@@ -855,11 +867,22 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     // Prefill can reuse the reconstructed rotary keys across queries.
     const size_t rope_elements = (size_t) n_kv * g_cnt * d_rot;
     static const bool cache_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_ROPE_CACHE") == nullptr;
+    constexpr size_t max_rope_cache_bytes = 32 * 1024 * 1024;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    static const bool tiled_score = std::getenv("GGML_CUDA_SOLOKV_NO_TILED_SCORE") == nullptr;
+    static const bool half_cache_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_HALF_ROPE_CACHE") == nullptr;
+    const bool use_tiles = tiled_score && sel_cells && qid_abs == 2 && d_rot == 64 && n_rep == 8 &&
+        ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc);
+    const bool half_cache = use_tiles && half_cache_enabled;
+#else
+    constexpr bool half_cache = false;
+#endif
+    const size_t rope_element_size = half_cache ? sizeof(half) : sizeof(float);
     const bool cache_rope = cache_enabled && n_tokens >= 16 &&
-        n_kv <= n_out * n_tokens / 4 && rope_elements <= 8 * 1024 * 1024;
-    ggml_cuda_pool_alloc<float> rope_cache(ctx.pool());
+        n_kv <= n_out * n_tokens / 4 && rope_elements <= max_rope_cache_bytes / rope_element_size;
+    ggml_cuda_pool_alloc<char> rope_cache(ctx.pool());
     if (cache_rope) {
-        rope_cache.alloc(rope_elements);
+        rope_cache.alloc(rope_elements * rope_element_size);
     }
 
     static const bool precompute_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_ROPE_FREQ") == nullptr;
@@ -877,8 +900,8 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         }
     }
 
-    const auto launch = [&](auto prepare, auto parallel, dim3 launch_grid) {
-        solokv_score_f32_kernel<decltype(prepare)::value, decltype(parallel)::value><<<launch_grid, block_size, smem_bytes, ctx.stream()>>>(
+    const auto launch = [&](auto prepare, auto parallel, auto half_tag, dim3 launch_grid) {
+        solokv_score_f32_kernel<decltype(prepare)::value, decltype(parallel)::value, decltype(half_tag)::value><<<launch_grid, block_size, smem_bytes, ctx.stream()>>>(
             static_cast<const uint8_t *>(kv_buf->data),
             static_cast<const float *>(q_rot->data),
             static_cast<const float *>(q_tilde->data),
@@ -899,15 +922,18 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             dk_rope->type == GGML_TYPE_F16, rope_cache.get());
     };
     if (cache_rope) {
-        launch(std::true_type{}, std::false_type{}, dim3((uint32_t) n_kv, 1, (uint32_t) g_cnt));
+        const dim3 rope_grid((uint32_t) n_kv, 1, (uint32_t) g_cnt);
+        if (half_cache) {
+            launch(std::true_type{}, std::false_type{}, std::true_type{}, rope_grid);
+        } else {
+            launch(std::true_type{}, std::false_type{}, std::false_type{}, rope_grid);
+        }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
-        static const bool tiled_score = std::getenv("GGML_CUDA_SOLOKV_NO_TILED_SCORE") == nullptr;
-        if (tiled_score && sel_cells && qid_abs == 2 && d_rot == 64 && n_rep == 8 &&
-                ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
+        if (use_tiles) {
             constexpr int block_cols = SOLOKV_SCORE_TILE * SOLOKV_SCORE_WARPS;
             const dim3 tiles((n_out + block_cols - 1) / block_cols, n_tokens, g_cnt);
-            const auto launch_tile = [&](auto packed, const half * q_half) {
-                solokv_score_int4_tile_kernel<decltype(packed)::value><<<tiles, SOLOKV_SCORE_WARPS * WARP_SIZE, 0, ctx.stream()>>>(
+            const auto launch_tile = [&](auto packed, auto half_tag, const half * q_half) {
+                solokv_score_int4_tile_kernel<decltype(packed)::value, decltype(half_tag)::value><<<tiles, SOLOKV_SCORE_WARPS * WARP_SIZE, 0, ctx.stream()>>>(
                     static_cast<const uint8_t *>(kv_buf->data),
                     static_cast<const float *>(q_rot->data),
                     static_cast<const float *>(q_tilde->data),
@@ -924,9 +950,17 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                 solokv_score_pack_q_kernel<<<pack_grid, pack_block, 0, ctx.stream()>>>(
                     static_cast<const uint8_t *>(q_rot->data), static_cast<const uint8_t *>(q_tilde->data), q_half.get(),
                     q_rot->nb[1], q_rot->nb[2], q_tilde->nb[1], q_tilde->nb[2], d_abs);
-                launch_tile(std::true_type{}, q_half.get());
+                if (half_cache) {
+                    launch_tile(std::true_type{}, std::true_type{}, q_half.get());
+                } else {
+                    launch_tile(std::true_type{}, std::false_type{}, q_half.get());
+                }
             } else {
-                launch_tile(std::false_type{}, nullptr);
+                if (half_cache) {
+                    launch_tile(std::false_type{}, std::true_type{}, nullptr);
+                } else {
+                    launch_tile(std::false_type{}, std::false_type{}, nullptr);
+                }
             }
             return;
         }
@@ -936,9 +970,9 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     if (parallel_enabled && n_tokens < 16 && d_rot == 64 && r_dim % 16 == 0 &&
             reinterpret_cast<uintptr_t>(dk_rope->data) % alignof(half2) == 0 &&
             dk_rope->type == GGML_TYPE_F16 && GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ctx.device].cc)) {
-        launch(std::false_type{}, std::true_type{}, grid);
+        launch(std::false_type{}, std::true_type{}, std::false_type{}, grid);
     } else {
-        launch(std::false_type{}, std::false_type{}, grid);
+        launch(std::false_type{}, std::false_type{}, std::false_type{}, grid);
     }
 }
 

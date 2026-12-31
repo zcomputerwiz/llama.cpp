@@ -16,6 +16,8 @@ For A/B tests, set `GGML_CUDA_SOLOKV_NO_ROPE_FREQ=1`, `GGML_CUDA_SOLOKV_NO_GROUP
 
 On Ampere and newer NVIDIA GPUs, sparse INT4 scoring with eight query heads per KV head and 64 rotary dimensions uses Tensor Core tiles when the reconstructed rotary keys fit in the prefill cache. The tiles use F16 operands and F32 accumulation. Set `GGML_CUDA_SOLOKV_NO_TILED_SCORE=1` to use F32 scoring for these batches.
 
+The tiled scorer stores reconstructed rotary keys in F16. The 32 MiB per-GPU cache budget covers twice as many rows at this width. Set `GGML_CUDA_SOLOKV_NO_HALF_ROPE_CACHE=1` to use F32 rotary storage for A/B tests.
+
 Eligible prefill tiles can read queries converted to F16 once per score operation. The temporary query buffer is capped at 16 MiB per GPU. Set `GGML_CUDA_SOLOKV_NO_PACKED_SCORE_Q=1` to compare with conversion inside each tile.
 
 CUDA batches single-column row gathers used by the history selector. Set `GGML_CUDA_NO_SCALAR_GET_ROWS=1` to use the general gather kernel for A/B tests.
