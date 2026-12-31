@@ -29,6 +29,9 @@ static __global__ void dsv4_hc_pre_q8(
     const block_q8_0 * wb = wa + 8 * blocks;
     float sums[c_tile::ne] = {};
 
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
 #pragma unroll
     for (int k = 0; k < blocks; ++k) {
         a_tile a;
