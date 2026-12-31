@@ -203,7 +203,7 @@ struct solokv_rope_frequencies {
     bool valid;
 };
 
-template<bool prepare_rope>
+template<bool prepare_rope, bool parallel_rope>
 static __global__ void solokv_score_f32_kernel(
         const uint8_t * __restrict__ kv_buf,
         const float   * __restrict__ q_rot,
@@ -271,20 +271,40 @@ static __global__ void solokv_score_f32_kernel(
         __syncthreads();
 
         const uint8_t * dk_g = static_cast<const uint8_t *>(dk_rope) + (size_t) g * dk_nb2;
-        for (int64_t d = tid; d < d_rot; d += nthreads) {
-            float acc = 0.0f;
-            if (dk_f16) {
-                const uint8_t * dk_row = dk_g + (size_t) d * dk_nb1;
-                for (int32_t i = 0; i < r_dim; ++i) {
-                    acc += solokv_fp16_to_f32(solokv_load_u16(dk_row + (size_t) i * 2)) * c_rope[i];
+        if constexpr (parallel_rope) {
+            constexpr int lanes_per_dim = 8;
+            const int lane = tid % lanes_per_dim;
+            for (int64_t d = tid / lanes_per_dim; d < d_rot; d += nthreads / lanes_per_dim) {
+                const half2 * dk_row = reinterpret_cast<const half2 *>(dk_g + (size_t) d * dk_nb1);
+                float acc = 0.0f;
+                for (int32_t i = 2 * lane; i < r_dim; i += 2 * lanes_per_dim) {
+                    const float2 weights = __half22float2(dk_row[i / 2]);
+                    acc += weights.x * c_rope[i];
+                    acc += weights.y * c_rope[i + 1];
                 }
-            } else {
-                const float * dk_row = reinterpret_cast<const float *>(dk_g + (size_t) d * dk_nb1);
-                for (int32_t i = 0; i < r_dim; ++i) {
-                    acc += dk_row[i] * c_rope[i];
+                for (int offset = lanes_per_dim / 2; offset > 0; offset >>= 1) {
+                    acc += __shfl_down_sync(0xffffffff, acc, offset, lanes_per_dim);
+                }
+                if (lane == 0) {
+                    k_pre[d] = acc;
                 }
             }
-            k_pre[d] = acc;
+        } else {
+            for (int64_t d = tid; d < d_rot; d += nthreads) {
+                float acc = 0.0f;
+                if (dk_f16) {
+                    const uint8_t * dk_row = dk_g + (size_t) d * dk_nb1;
+                    for (int32_t i = 0; i < r_dim; ++i) {
+                        acc += solokv_fp16_to_f32(solokv_load_u16(dk_row + (size_t) i * 2)) * c_rope[i];
+                    }
+                } else {
+                    const float * dk_row = reinterpret_cast<const float *>(dk_g + (size_t) d * dk_nb1);
+                    for (int32_t i = 0; i < r_dim; ++i) {
+                        acc += dk_row[i] * c_rope[i];
+                    }
+                }
+                k_pre[d] = acc;
+            }
         }
         __syncthreads();
 
@@ -558,6 +578,100 @@ static __global__ void solokv_pv_f32_kernel(
     out_row[d] = acc;
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+static constexpr int SOLOKV_PV_WARPS = 4;
+
+static __global__ void solokv_pv_int4_tile_kernel(
+        const uint8_t * __restrict__ kv_buf,
+        const float * __restrict__ p_hist,
+        const int32_t * __restrict__ sel_cells,
+        float * __restrict__ dst,
+        int64_t n_kv, int64_t n_sel, size_t kv_nb1,
+        size_t p_nb1, size_t p_nb2, size_t dst_nb1, size_t dst_nb2,
+        int32_t d_abs, int32_t off_ca, int32_t off_cas) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    namespace wmma = nvcuda::wmma;
+    constexpr int n_heads = 8;
+    constexpr int tile_k = 16;
+    constexpr int tile_n = 32;
+    // Keep small probabilities representable in F16.
+    constexpr float prob_scale = 1024.0f;
+    union alignas(32) value_tile {
+        half input[2][tile_k * tile_n];
+        float output[n_heads][2 * tile_n];
+    };
+    __shared__ value_tile value_tiles[SOLOKV_PV_WARPS];
+    __shared__ __align__(32) half prob_tiles[SOLOKV_PV_WARPS][n_heads * tile_k];
+
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int group = blockIdx.x * SOLOKV_PV_WARPS + warp;
+    if (group >= d_abs / 64) {
+        return;
+    }
+    const int64_t rt = (int64_t) blockIdx.y * n_heads;
+    const int64_t g = blockIdx.z;
+    const uint8_t * probs = reinterpret_cast<const uint8_t *>(p_hist) + g * p_nb2 + rt * p_nb1;
+    const int32_t * cells = sel_cells + (size_t) blockIdx.y * n_sel;
+    half * p_tile = prob_tiles[warp];
+    value_tile & values = value_tiles[warp];
+    wmma::fragment<wmma::matrix_a, n_heads, tile_n, tile_k, half, wmma::row_major> p_frag;
+    wmma::fragment<wmma::matrix_b, n_heads, tile_n, tile_k, half, wmma::row_major> v_frag;
+    wmma::fragment<wmma::accumulator, n_heads, tile_n, tile_k, float> lo, hi;
+    wmma::fill_fragment(lo, 0.0f);
+    wmma::fill_fragment(hi, 0.0f);
+
+    for (int64_t s = 0; s < n_sel; s += tile_k) {
+        const int32_t cell = lane < tile_k && s + lane < n_sel ? cells[s + lane] : -1;
+        const unsigned valid = __ballot_sync(0xffffffff, cell >= 0 && cell < n_kv);
+        if (valid == 0) {
+            continue;
+        }
+        for (int i = lane; i < n_heads * tile_k; i += WARP_SIZE) {
+            const int k = i % tile_k;
+            const float p = (valid & (1u << k)) ? reinterpret_cast<const float *>(probs + (i / tile_k) * p_nb1)[s + k] : 0.0f;
+            p_tile[i] = __float2half_rn(p * prob_scale);
+        }
+        for (int k = 0; k < tile_k; ++k) {
+            const int32_t selected = __shfl_sync(0xffffffff, cell, k);
+            half v_lo = __float2half_rn(0.0f);
+            half v_hi = __float2half_rn(0.0f);
+            if (valid & (1u << k)) {
+                const uint8_t * row = kv_buf + (size_t) selected * kv_nb1;
+                const float scale = solokv_fp16_to_f32(solokv_load_u16(row + off_cas + group * 2));
+                const uint8_t value = row[off_ca + group * 32 + lane];
+                v_lo = __float2half_rn((float) ((value & 15) - 8) * scale);
+                v_hi = __float2half_rn((float) ((value >> 4) - 8) * scale);
+            }
+            values.input[0][k * tile_n + lane] = v_lo;
+            values.input[1][k * tile_n + lane] = v_hi;
+        }
+        __syncwarp();
+        wmma::load_matrix_sync(p_frag, p_tile, tile_k);
+        wmma::load_matrix_sync(v_frag, values.input[0], tile_n);
+        wmma::mma_sync(lo, p_frag, v_frag, lo);
+        wmma::load_matrix_sync(v_frag, values.input[1], tile_n);
+        wmma::mma_sync(hi, p_frag, v_frag, hi);
+        __syncwarp();
+    }
+
+    wmma::store_matrix_sync(&values.output[0][0], lo, 2 * tile_n, wmma::mem_row_major);
+    wmma::store_matrix_sync(&values.output[0][tile_n], hi, 2 * tile_n, wmma::mem_row_major);
+    __syncwarp();
+
+    uint8_t * out = reinterpret_cast<uint8_t *>(dst) + g * dst_nb2 + rt * dst_nb1;
+#pragma unroll
+    for (int head = 0; head < n_heads; ++head) {
+        float * row = reinterpret_cast<float *>(out + head * dst_nb1) + group * 64;
+        row[lane] = values.output[head][lane] / prob_scale;
+        row[lane + tile_n] = values.output[head][lane + tile_n] / prob_scale;
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+#endif
+
 template<int n_splits>
 static __global__ void solokv_pv_int4_grouped_kernel(
         const uint8_t * __restrict__ kv_buf,
@@ -735,8 +849,8 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         }
     }
 
-    const auto launch = [&](auto prepare, dim3 launch_grid) {
-        solokv_score_f32_kernel<decltype(prepare)::value><<<launch_grid, block_size, smem_bytes, ctx.stream()>>>(
+    const auto launch = [&](auto prepare, auto parallel, dim3 launch_grid) {
+        solokv_score_f32_kernel<decltype(prepare)::value, decltype(parallel)::value><<<launch_grid, block_size, smem_bytes, ctx.stream()>>>(
             static_cast<const uint8_t *>(kv_buf->data),
             static_cast<const float *>(q_rot->data),
             static_cast<const float *>(q_tilde->data),
@@ -757,7 +871,7 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             dk_rope->type == GGML_TYPE_F16, rope_cache.get());
     };
     if (cache_rope) {
-        launch(std::true_type{}, dim3((uint32_t) n_kv, 1, (uint32_t) g_cnt));
+        launch(std::true_type{}, std::false_type{}, dim3((uint32_t) n_kv, 1, (uint32_t) g_cnt));
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
         static const bool tiled_score = std::getenv("GGML_CUDA_SOLOKV_NO_TILED_SCORE") == nullptr;
         if (tiled_score && sel_cells && qid_abs == 2 && d_rot == 64 && n_rep == 8 &&
@@ -775,7 +889,14 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         }
 #endif
     }
-    launch(std::false_type{}, grid);
+    static const bool parallel_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_PARALLEL_ROPE") == nullptr;
+    if (parallel_enabled && n_tokens < 16 && d_rot == 64 && r_dim % 16 == 0 &&
+            reinterpret_cast<uintptr_t>(dk_rope->data) % alignof(half2) == 0 &&
+            dk_rope->type == GGML_TYPE_F16 && GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ctx.device].cc)) {
+        launch(std::false_type{}, std::true_type{}, grid);
+    } else {
+        launch(std::false_type{}, std::false_type{}, grid);
+    }
 }
 
 void ggml_cuda_solokv_pv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -805,6 +926,19 @@ void ggml_cuda_solokv_pv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t n_tokens = ggml_get_op_params_i32(dst, 5);
     const bool long_history = n_sel >= 512 && n_kv >= 512;
     if (grouped_enabled && qid_abs == 2 && n_rep == 8 && sel_cells && (n_tokens > 8 || long_history)) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+        static const bool tiled_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_TILED_PV") == nullptr;
+        if (tiled_enabled && n_tokens >= 16 && long_history &&
+                ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
+            const dim3 tiles((d_abs / 64 + SOLOKV_PV_WARPS - 1) / SOLOKV_PV_WARPS, n_tokens, g_cnt);
+            solokv_pv_int4_tile_kernel<<<tiles, SOLOKV_PV_WARPS * WARP_SIZE, 0, ctx.stream()>>>(
+                static_cast<const uint8_t *>(kv_buf->data), static_cast<const float *>(p_hist->data),
+                static_cast<const int32_t *>(sel_cells->data), static_cast<float *>(dst->data),
+                n_kv, n_sel, kv_buf->nb[1], p_hist->nb[1], p_hist->nb[2],
+                dst->nb[1], dst->nb[2], d_abs, off_ca, off_cas);
+            return;
+        }
+#endif
         constexpr int grouped_block_size = 64;
         const int tiles = (d_abs / 2 + grouped_block_size - 1) / grouped_block_size;
         const auto launch = [&](auto splits, float * output, size_t split_stride) {
