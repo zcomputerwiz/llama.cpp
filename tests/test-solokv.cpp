@@ -1262,6 +1262,91 @@ static bool run_int4_pv_case(ggml_backend_dev_t device, int n_tokens) {
     return ok;
 }
 
+static bool run_int4_score_case(ggml_backend_dev_t device) {
+    constexpr int n_kv = 37;
+    constexpr int n_sel = 35;
+    constexpr int n_tokens = 16;
+    constexpr int n_rep = 8;
+    constexpr int n_groups = 2;
+    constexpr int d_rot = 64;
+    constexpr int r_dim = 64;
+    constexpr int d_abs = 960;
+    const ggml_solokv_layout layout = ggml_solokv_get_layout(r_dim, d_abs, 1, 2);
+    const auto run = [&](ggml_backend_dev_t dev, std::vector<float> & output) {
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        ggml_context * ctx = ggml_init({
+            7 * ggml_tensor_overhead() + ggml_graph_overhead_custom(8, false), nullptr, true
+        });
+        ggml_tensor * kv = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, layout.row_bytes, n_kv);
+        ggml_tensor * qr = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_rot, n_rep * n_tokens, n_groups);
+        ggml_tensor * qt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d_abs, n_rep * n_tokens, n_groups);
+        ggml_tensor * dk = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, r_dim, d_rot, n_groups);
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_kv);
+        ggml_tensor * sel = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_sel, n_tokens);
+        ggml_tensor * score = ggml_solokv_score(ctx, kv, qr, qt, dk, pos, sel,
+            r_dim, d_abs, 1, 2, n_rep, 0.125f, 10000.0f, nullptr, GGML_ROPE_TYPE_NEOX);
+        ggml_cgraph * graph = ggml_new_graph_custom(ctx, 8, false);
+        ggml_build_forward_expand(graph, score);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+
+        std::vector<uint8_t> packed(n_kv * layout.row_bytes);
+        std::mt19937 rng(1837);
+        const ggml_fp16_t scale = ggml_fp32_to_fp16(0.025f);
+        for (int c = 0; c < n_kv; ++c) {
+            uint8_t * row = packed.data() + c * layout.row_bytes;
+            for (int d = 0; d < r_dim; ++d) {
+                row[layout.off_cr + d] = (uint8_t) (rng() % 100);
+            }
+            for (int d = 0; d < d_abs / 2; ++d) {
+                row[layout.off_ca + d] = (uint8_t) rng();
+            }
+            std::memcpy(row + layout.off_crs, &scale, sizeof(scale));
+            for (int g = 0; g < d_abs / 64; ++g) {
+                std::memcpy(row + layout.off_cas + g * sizeof(scale), &scale, sizeof(scale));
+            }
+        }
+        ggml_backend_tensor_set(kv, packed.data(), 0, ggml_nbytes(kv));
+        for (ggml_tensor * t : { qr, qt, dk }) {
+            const auto values = rand_vec(rng, ggml_nelements(t), 0.25);
+            std::vector<float> data(values.size());
+            std::transform(values.begin(), values.end(), data.begin(), [](double v) { return (float) v; });
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+        std::vector<int32_t> positions(n_kv);
+        for (int i = 0; i < n_kv; ++i) {
+            positions[i] = 32768 + i;
+        }
+        std::vector<int32_t> cells(n_sel * n_tokens);
+        for (int i = 0; i < n_sel * n_tokens; ++i) {
+            cells[i] = i < n_sel || i % 9 == 0 ? -1 : (i * 7) % n_kv;
+        }
+        ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
+        ggml_backend_tensor_set(sel, cells.data(), 0, ggml_nbytes(sel));
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        output.resize(ggml_nelements(score));
+        ggml_backend_tensor_get(score, output.data(), 0, ggml_nbytes(score));
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+    };
+
+    std::vector<float> reference, actual;
+    run(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), reference);
+    run(device, actual);
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        if (reference[i] == -INFINITY && actual[i] == -INFINITY) {
+            continue;
+        }
+        const float diff = std::abs(reference[i] - actual[i]);
+        max_diff = std::isfinite(diff) ? std::max(max_diff, diff) : INFINITY;
+    }
+    const bool ok = max_diff <= 0.002f;
+    printf("test-solokv-int4-score-%s: max_abs_diff = %.6e [%s]\n",
+            ggml_backend_dev_name(device), max_diff, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     ggml_backend_load_all();
     bool ok = true;
@@ -1292,6 +1377,7 @@ int main() {
             ok &= run_fused_backend_case(1, 2, 16, true, device, 192, 1856);
         }
         if (std::strncmp(name, "CUDA", 4) == 0) {
+            ok &= run_int4_score_case(device);
             for (int n_tokens : { 2, 4, 16 }) {
                 ok &= run_int4_pv_case(device, n_tokens);
             }

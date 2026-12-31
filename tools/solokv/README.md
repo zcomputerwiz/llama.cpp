@@ -13,3 +13,5 @@ On tensor split, SoloKV caps the physical microbatch at 1024 and disables reuse 
 CUDA precomputes the RoPE inverse frequencies per frequency base and rotary width. Sparse INT4 attention with eight query heads per KV head unpacks each value tile once for those heads. For batches of up to eight queries with at least 512 history entries, CUDA splits the history and sums the F32 partials. The partials use temporary compute memory and the packed cache layout stays the same.
 
 For A/B tests, set `GGML_CUDA_SOLOKV_NO_ROPE_FREQ=1`, `GGML_CUDA_SOLOKV_NO_GROUPED_PV=1`, or `GGML_CUDA_SOLOKV_NO_SPLIT_PV=1` before launching llama-server.
+
+On Ampere and newer NVIDIA GPUs, sparse INT4 scoring with eight query heads per KV head and 64 rotary dimensions uses Tensor Core tiles when the reconstructed rotary keys fit in the prefill cache. The tiles use F16 operands and F32 accumulation. Set `GGML_CUDA_SOLOKV_NO_TILED_SCORE=1` to use F32 scoring for these batches.
