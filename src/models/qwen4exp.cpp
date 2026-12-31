@@ -1792,10 +1792,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_solokv(
 
     ggml_tensor * k_cur_g = ggml_cont(ctx0, ggml_permute(ctx0, k_cur, 0, 2, 1, 3)); // [hd, n_tokens, g]
     ggml_tensor * sc_curr = ggml_scale(ctx0, ggml_mul_mat(ctx0, k_cur_g, to_g3d(q_cur, hd)), kq_scale);
-    ggml_tensor * cmask_rep = ggml_reshape_3d(ctx0,
-            ggml_repeat_4d(ctx0, inp_solokv->curr_mask, n_tokens, n_rep, n_tokens, 1),
-            n_tokens, n_rep * n_tokens, 1);
-    sc_curr = ggml_add(ctx0, sc_curr, cmask_rep);
+    sc_curr = ggml_reshape_3d(ctx0,
+            ggml_add(ctx0, ggml_reshape_4d(ctx0, sc_curr, n_tokens, n_rep, n_tokens, g), inp_solokv->curr_mask),
+            n_tokens, n_rep * n_tokens, g);
 
     ggml_tensor * sc_all = ggml_concat(ctx0, sc_hist, sc_curr, 0); // [n_hist + n_tokens, n_rep * n_tokens, g]
     ggml_tensor * p_all  = ggml_soft_max(ctx0, sc_all);
