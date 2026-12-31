@@ -1,0 +1,211 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#if defined(FLOAT16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+layout(constant_id = 0) const uint N_GROUPS = 3u;
+layout(constant_id = 1) const uint SG_COUNT = 4u;
+
+layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer KvBuf  { uint kv_u32[]; };
+layout(binding = 1) readonly buffer PBuf   { float p_hist[]; };
+layout(binding = 2) readonly buffer SelBuf { int sel_cells[]; };
+layout(binding = 3) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_sel;
+    uint kv_nb1_w;
+    uint d_abs;
+    uint off_ca_w;
+    uint off_cas_w;
+    uint n_tokens;
+    uint has_sel;
+};
+
+shared float s_out[SG_COUNT][8][64];
+
+void main() {
+    // Wave32 mapping: 32 lanes cover 32 packed bytes (lo + hi = 64 dims) of one scale group.
+    // Keeping both nibbles in one wave avoids duplicating p_hist, sel_cells, and kv_u32 loads.
+    uint sg         = gl_SubgroupID;
+    uint lane       = gl_SubgroupInvocationID;
+    uint group0     = gl_WorkGroupID.x * N_GROUPS;
+    uint tok        = gl_WorkGroupID.y;
+    uint g          = gl_WorkGroupID.z;
+
+    uint rt_total   = n_tokens * 8u;
+    uint p_tok      = (g * rt_total + tok * 8u) * n_sel;
+    uint c_idx      = lane & 3u;
+    uint h_idx      = lane >> 2u;
+    uint byte_word  = lane >> 2u;
+    uint byte_shift = (lane & 3u) * 8u;
+    uint sc_base0   = group0 >> 1u;
+    uint sc_odd     = group0 & 1u;
+
+    float lo[N_GROUPS][8];
+    float hi[N_GROUPS][8];
+    [[unroll]] for (uint gi = 0u; gi < N_GROUPS; ++gi) {
+        [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+            lo[gi][h] = 0.0;
+            hi[gi][h] = 0.0;
+        }
+    }
+#if defined(FLOAT16)
+    const f16vec2 h1032 = f16vec2(1032.0);
+#endif
+
+    for (uint s0 = sg * 4u; s0 < n_sel; s0 += SG_COUNT * 4u) {
+        uint s = s0 + c_idx;
+        int cell = -1;
+        float p_local = 0.0;
+        if (s < n_sel) {
+            cell = (has_sel != 0u) ? sel_cells[tok * n_sel + s] : int(s);
+            if (cell >= 0 && uint(cell) < n_kv) {
+                p_local = p_hist[p_tok + h_idx * n_sel + s];
+            }
+        }
+        bool nz = (cell >= 0 && uint(cell) < n_kv && p_local != 0.0);
+        uint mask_nz = subgroupBallot(nz).x;
+        if (mask_nz == 0u) {
+            continue;
+        }
+
+#if defined(FLOAT16)
+        // Pair two live cells for RDNA2 v_dot2_f32_f16 with FP32 accumulation (no overflow/swamping).
+        [[unroll]] for (uint cp = 0u; cp < 4u; cp += 2u) {
+            bool live0 = (mask_nz & (0x11111111u << cp)) != 0u;
+            bool live1 = (mask_nz & (0x11111111u << (cp + 1u))) != 0u;
+            if (!live0 && !live1) {
+                continue;
+            }
+            if (live0 && live1) {
+                uint row0 = uint(subgroupShuffle(cell, cp)) * kv_nb1_w;
+                uint row1 = uint(subgroupShuffle(cell, cp + 1u)) * kv_nb1_w;
+                f16vec2 p01[8];
+                [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+                    p01[h] = f16vec2(subgroupShuffle(p_local, h * 4u + cp),
+                                     subgroupShuffle(p_local, h * 4u + cp + 1u));
+                }
+                uint sw0_a = kv_u32[row0 + off_cas_w + sc_base0];
+                uint sw1_a = kv_u32[row1 + off_cas_w + sc_base0];
+                uint sw0_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row0 + off_cas_w + sc_base0 + 1u] : 0u;
+                uint sw1_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row1 + off_cas_w + sc_base0 + 1u] : 0u;
+                uint sw0_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row0 + off_cas_w + sc_base0 + 2u] : 0u;
+                uint sw1_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row1 + off_cas_w + sc_base0 + 2u] : 0u;
+
+                [[unroll]] for (uint gi = 0u; gi < N_GROUPS; ++gi) {
+                    uint grp = group0 + gi;
+                    uint rel = sc_odd + gi;
+                    uint wi  = rel >> 1u;
+                    uint scw0 = (wi == 0u) ? sw0_a : ((wi == 1u) ? sw0_b : sw0_c);
+                    uint scw1 = (wi == 0u) ? sw1_a : ((wi == 1u) ? sw1_b : sw1_c);
+                    uint sc16_0 = ((rel & 1u) != 0u) ? (scw0 >> 16u) : (scw0 & 0xFFFFu);
+                    uint sc16_1 = ((rel & 1u) != 0u) ? (scw1 >> 16u) : (scw1 & 0xFFFFu);
+                    f16vec2 sc01 = unpackFloat2x16(sc16_0 | (sc16_1 << 16u));
+                    uint b0 = (kv_u32[row0 + off_ca_w + grp * 8u + byte_word] >> byte_shift) & 0xFFu;
+                    uint b1 = (kv_u32[row1 + off_ca_w + grp * 8u + byte_word] >> byte_shift) & 0xFFu;
+                    f16vec2 v0 = (unpackFloat2x16((b0 & 0x0Fu) | ((b0 << 12u) & 0x000F0000u) | 0x64006400u) - h1032) * sc01.x;
+                    f16vec2 v1 = (unpackFloat2x16((b1 & 0x0Fu) | ((b1 << 12u) & 0x000F0000u) | 0x64006400u) - h1032) * sc01.y;
+                    f16vec2 vl = f16vec2(v0.x, v1.x);
+                    f16vec2 vh = f16vec2(v0.y, v1.y);
+                    [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+                        f16vec2 pr = p01[h];
+                        lo[gi][h] = fma(float(pr.x), float(vl.x), fma(float(pr.y), float(vl.y), lo[gi][h]));
+                        hi[gi][h] = fma(float(pr.x), float(vh.x), fma(float(pr.y), float(vh.y), hi[gi][h]));
+                    }
+                }
+            } else {
+                uint c = live0 ? cp : (cp + 1u);
+                uint row_w = uint(subgroupShuffle(cell, c)) * kv_nb1_w;
+                float p_h[8];
+                [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+                    p_h[h] = subgroupShuffle(p_local, h * 4u + c);
+                }
+                uint sw_a = kv_u32[row_w + off_cas_w + sc_base0];
+                uint sw_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row_w + off_cas_w + sc_base0 + 1u] : 0u;
+                uint sw_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row_w + off_cas_w + sc_base0 + 2u] : 0u;
+
+                [[unroll]] for (uint gi = 0u; gi < N_GROUPS; ++gi) {
+                    uint grp = group0 + gi;
+                    uint rel = sc_odd + gi;
+                    uint wi  = rel >> 1u;
+                    uint scw = (wi == 0u) ? sw_a : ((wi == 1u) ? sw_b : sw_c);
+                    uint sc16 = ((rel & 1u) != 0u) ? (scw >> 16u) : (scw & 0xFFFFu);
+                    uint b = (kv_u32[row_w + off_ca_w + grp * 8u + byte_word] >> byte_shift) & 0xFFu;
+                    uint packed = (b & 0x0Fu) | ((b << 12u) & 0x000F0000u) | 0x64006400u;
+                    float sc = unpackHalf2x16(sc16).x;
+                    vec2 v = (unpackHalf2x16(packed) - vec2(1032.0)) * sc;
+                    [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+                        float pr = p_h[h];
+                        lo[gi][h] = fma(pr, v.x, lo[gi][h]);
+                        hi[gi][h] = fma(pr, v.y, hi[gi][h]);
+                    }
+                }
+            }
+        }
+#else
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            if ((mask_nz & (0x11111111u << c)) == 0u) {
+                continue;
+            }
+            uint row_w = uint(subgroupShuffle(cell, c)) * kv_nb1_w;
+            float p_h[8];
+            [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+                p_h[h] = subgroupShuffle(p_local, h * 4u + c);
+            }
+            uint sw_a = kv_u32[row_w + off_cas_w + sc_base0];
+            uint sw_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row_w + off_cas_w + sc_base0 + 1u] : 0u;
+            uint sw_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row_w + off_cas_w + sc_base0 + 2u] : 0u;
+
+            [[unroll]] for (uint gi = 0u; gi < N_GROUPS; ++gi) {
+                uint grp = group0 + gi;
+                uint rel = sc_odd + gi;
+                uint wi  = rel >> 1u;
+                uint scw = (wi == 0u) ? sw_a : ((wi == 1u) ? sw_b : sw_c);
+                uint sc16 = ((rel & 1u) != 0u) ? (scw >> 16u) : (scw & 0xFFFFu);
+                uint b = (kv_u32[row_w + off_ca_w + grp * 8u + byte_word] >> byte_shift) & 0xFFu;
+                uint packed = (b & 0x0Fu) | ((b << 12u) & 0x000F0000u) | 0x64006400u;
+                float sc = unpackHalf2x16(sc16).x;
+                vec2 v = (unpackHalf2x16(packed) - vec2(1032.0)) * sc;
+                [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+                    float pr = p_h[h];
+                    lo[gi][h] = fma(pr, v.x, lo[gi][h]);
+                    hi[gi][h] = fma(pr, v.y, hi[gi][h]);
+                }
+            }
+        }
+#endif
+    }
+
+    uint out_base = (g * rt_total + tok * 8u) * d_abs;
+    [[unroll]] for (uint gi = 0u; gi < N_GROUPS; ++gi) {
+        [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+            s_out[sg][h][lane] = lo[gi][h];
+            s_out[sg][h][lane + 32u] = hi[gi][h];
+        }
+        barrier();
+        if (sg == 0u) {
+            uint d_base = (group0 + gi) * 64u;
+            [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+                float sl = 0.0;
+                float sh = 0.0;
+                [[unroll]] for (uint w = 0u; w < SG_COUNT; ++w) {
+                    sl += s_out[w][h][lane];
+                    sh += s_out[w][h][lane + 32u];
+                }
+                dst[out_base + h * d_abs + d_base + lane] = sl;
+                dst[out_base + h * d_abs + d_base + lane + 32u] = sh;
+            }
+        }
+        if (gi + 1u < N_GROUPS) {
+            barrier();
+        }
+    }
+}

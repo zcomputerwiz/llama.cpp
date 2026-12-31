@@ -1030,9 +1030,17 @@ void process_shaders() {
         string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict, fp16);
     }
 
-    string_to_spv("solokv_pack_f32",  "solokv_pack.comp",  base_dict);
-    string_to_spv("solokv_score_f32", "solokv_score.comp", base_dict);
-    string_to_spv("solokv_pv_f32",    "solokv_pv.comp",    base_dict);
+    string_to_spv("solokv_pack_f32",         "solokv_pack.comp",             base_dict);
+    string_to_spv("solokv_score_f32",        "solokv_score.comp",            base_dict);
+    string_to_spv("solokv_pv_f32",           "solokv_pv.comp",               base_dict);
+    string_to_spv("solokv_prepare_rope",     "solokv_prepare_rope.comp",     base_dict);
+    string_to_spv("solokv_prepare_rope_sel", "solokv_prepare_rope_sel.comp", base_dict);
+    string_to_spv("solokv_pack_q",           "solokv_pack_q.comp",           base_dict);
+    string_to_spv("solokv_score_fast",       "solokv_score_fast.comp",       base_dict);
+    string_to_spv("solokv_score_fast_f16",   "solokv_score_fast.comp",       merge_maps(base_dict, {{"FLOAT16", "1"}}), true);
+    string_to_spv("solokv_score_fast_f16a",  "solokv_score_fast.comp",       merge_maps(base_dict, {{"FLOAT16", "1"}, {"FLOAT16_ACC", "1"}}), true);
+    string_to_spv("solokv_pv_fast",          "solokv_pv_fast.comp",          base_dict);
+    string_to_spv("solokv_pv_fast_f16",      "solokv_pv_fast.comp",          merge_maps(base_dict, {{"FLOAT16", "1"}}), true);
 
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 

@@ -1,0 +1,293 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#if defined(FLOAT16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+layout(constant_id = 0) const uint INDEXED_ROPE = 0u;
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer KvBuf      { uvec4 kv_u4[]; };
+layout(binding = 1) readonly buffer RopeBuf    { uvec4 rope_u4[]; };
+layout(binding = 2) readonly buffer QHalfBuf   { uvec4 q_u4[]; };
+layout(binding = 3) readonly buffer SelBuf     { int sel_cells[]; };
+layout(binding = 4) writeonly buffer DstBuf    { float dst[]; };
+layout(binding = 5) readonly buffer RopeIdxBuf { int rope_idx[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_out;
+    uint n_tokens;
+    uint kv_nb1_u4;
+    uint d_abs;
+    uint off_ca_u4;
+    uint off_cas_u4;
+    uint has_sel;
+};
+
+#if defined(FLOAT16)
+float dot2_acc(f16vec2 k, uint qp, float acc) {
+    f16vec2 q = unpackFloat2x16(qp);
+    return fma(float(k.x), float(q.x), fma(float(k.y), float(q.y), acc));
+}
+
+float dot_u4_q(uvec4 kv, uvec4 qv) {
+    float a = dot2_acc(unpackFloat2x16(kv.x), qv.x, 0.0);
+    a = dot2_acc(unpackFloat2x16(kv.y), qv.y, a);
+    a = dot2_acc(unpackFloat2x16(kv.z), qv.z, a);
+    return dot2_acc(unpackFloat2x16(kv.w), qv.w, a);
+}
+#else
+float dot_u4_q(uvec4 kv, uvec4 qv) {
+    vec2 a0 = unpackHalf2x16(kv.x);
+    vec2 a1 = unpackHalf2x16(kv.y);
+    vec2 a2 = unpackHalf2x16(kv.z);
+    vec2 a3 = unpackHalf2x16(kv.w);
+    vec2 b0 = unpackHalf2x16(qv.x);
+    vec2 b1 = unpackHalf2x16(qv.y);
+    vec2 b2 = unpackHalf2x16(qv.z);
+    vec2 b3 = unpackHalf2x16(qv.w);
+    return fma(a0.x, b0.x, fma(a0.y, b0.y,
+           fma(a1.x, b1.x, fma(a1.y, b1.y,
+           fma(a2.x, b2.x, fma(a2.y, b2.y,
+           fma(a3.x, b3.x, a3.y * b3.y)))))));
+}
+#endif
+
+void main() {
+    // Wave32 mapping: 16 cells per subgroup, 2 lanes per cell (coalesced 32-byte INT4 group).
+    uint sg     = gl_SubgroupID;
+    uint lane   = gl_SubgroupInvocationID;
+    uint lane_c = lane >> 1u;
+    uint lane_d = lane & 1u;
+    uint s      = (gl_WorkGroupID.x * 4u + sg) * 16u + lane_c;
+    uint tok    = gl_WorkGroupID.y;
+    uint g      = gl_WorkGroupID.z;
+
+    if (s >= n_out) {
+        return;
+    }
+
+    uint rt_total = n_tokens * 8u;
+    uint dst_g    = g * n_out * rt_total;
+    int cell = (has_sel != 0u) ? sel_cells[tok * n_out + s] : int(s);
+    if (cell < 0 || uint(cell) >= n_kv) {
+        if (lane_d == 0u) {
+            float ninf = uintBitsToFloat(0xFF800000u);
+            [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+                dst[dst_g + (tok * 8u + h) * n_out + s] = ninf;
+            }
+        }
+        return;
+    }
+
+    uint row_u4   = uint(cell) * kv_nb1_u4;
+    uint rope_u4b = (INDEXED_ROPE != 0u)
+        ? ((g * n_tokens * n_out + uint(rope_idx[tok * n_out + s])) * 8u)
+        : ((g * n_kv + uint(cell)) * 8u);
+    uint width_u4 = (64u + d_abs) >> 3u;
+    uint q_tok_u4 = (g * n_tokens + tok) * 8u * width_u4;
+    uint n_grp    = d_abs >> 6u;
+
+    // Prefetch grp=0 and bulk FP16 scales during rotary loop to overlap cache/DRAM latency.
+    uvec4 sc_v0 = kv_u4[row_u4 + off_cas_u4];
+    uvec4 sc_v1 = (n_grp > 8u) ? kv_u4[row_u4 + off_cas_u4 + 1u] : uvec4(0u);
+    uvec4 b_cur = (n_grp > 0u) ? kv_u4[row_u4 + off_ca_u4 + lane_d] : uvec4(0u);
+
+    float acc[8];
+    [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+        acc[h] = 0.0;
+    }
+
+    [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+        uvec4 kv = rope_u4[rope_u4b + t * 2u + lane_d];
+        uint q_off = q_tok_u4 + t * 2u + lane_d;
+#if defined(FLOAT16)
+        f16vec2 k0 = unpackFloat2x16(kv.x);
+        f16vec2 k1 = unpackFloat2x16(kv.y);
+        f16vec2 k2 = unpackFloat2x16(kv.z);
+        f16vec2 k3 = unpackFloat2x16(kv.w);
+#if defined(FLOAT16_ACC)
+        [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+            uvec4 qv = q_u4[q_off + h * width_u4];
+            f16vec2 r0 = k0 * unpackFloat2x16(qv.x);
+            f16vec2 r1 = k1 * unpackFloat2x16(qv.y);
+            r0 = fma(k2, unpackFloat2x16(qv.z), r0);
+            r1 = fma(k3, unpackFloat2x16(qv.w), r1);
+            f16vec2 rs = r0 + r1;
+            acc[h] += float(rs.x) + float(rs.y);
+        }
+#else
+        [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+            uvec4 qv = q_u4[q_off + h * width_u4];
+            float r0 = dot2_acc(k0, qv.x, 0.0);
+            float r1 = dot2_acc(k1, qv.y, 0.0);
+            r0 = dot2_acc(k2, qv.z, r0);
+            r1 = dot2_acc(k3, qv.w, r1);
+            acc[h] += r0 + r1;
+        }
+#endif
+#else
+        [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+            acc[h] += dot_u4_q(kv, q_u4[q_off + h * width_u4]);
+        }
+#endif
+    }
+
+    uint q_rot_u4 = 8u;
+    for (uint grp = 0u; grp < n_grp; ++grp) {
+        uvec4 b_nxt = (grp + 1u < n_grp) ? kv_u4[row_u4 + off_ca_u4 + (grp + 1u) * 2u + lane_d] : uvec4(0u);
+        uint wi = grp >> 1u;
+        uint sc_word;
+        if (n_grp <= 16u) {
+            if (wi < 4u) {
+                sc_word = (wi == 0u) ? sc_v0.x : ((wi == 1u) ? sc_v0.y : ((wi == 2u) ? sc_v0.z : sc_v0.w));
+            } else {
+                uint wi2 = wi - 4u;
+                sc_word = (wi2 == 0u) ? sc_v1.x : ((wi2 == 1u) ? sc_v1.y : ((wi2 == 2u) ? sc_v1.z : sc_v1.w));
+            }
+        } else {
+            uvec4 tmp = kv_u4[row_u4 + off_cas_u4 + (grp >> 3u)];
+            uint wj = (grp >> 1u) & 3u;
+            sc_word = (wj == 0u) ? tmp.x : ((wj == 1u) ? tmp.y : ((wj == 2u) ? tmp.z : tmp.w));
+        }
+        float sc = unpackHalf2x16(((grp & 1u) != 0u) ? (sc_word >> 16u) : (sc_word & 0xFFFFu)).x;
+
+        uint ql_base = q_tok_u4 + q_rot_u4 + grp * 8u + lane_d * 2u;
+        uint qh_base = ql_base + 4u;
+
+#if defined(FLOAT16)
+        const f16vec2 h1032 = f16vec2(1032.0);
+        f16vec2 kl0, kl1, kl2, kl3, kl4, kl5, kl6, kl7;
+        f16vec2 kh0, kh1, kh2, kh3, kh4, kh5, kh6, kh7;
+        {
+            uint w = b_cur.x;
+            kl0 = unpackFloat2x16((w & 0x000F000Fu) | 0x64006400u) - h1032;
+            kl1 = unpackFloat2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            kh0 = unpackFloat2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            kh1 = unpackFloat2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            w = b_cur.y;
+            kl2 = unpackFloat2x16((w & 0x000F000Fu) | 0x64006400u) - h1032;
+            kl3 = unpackFloat2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            kh2 = unpackFloat2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            kh3 = unpackFloat2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            w = b_cur.z;
+            kl4 = unpackFloat2x16((w & 0x000F000Fu) | 0x64006400u) - h1032;
+            kl5 = unpackFloat2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            kh4 = unpackFloat2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            kh5 = unpackFloat2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            w = b_cur.w;
+            kl6 = unpackFloat2x16((w & 0x000F000Fu) | 0x64006400u) - h1032;
+            kl7 = unpackFloat2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            kh6 = unpackFloat2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - h1032;
+            kh7 = unpackFloat2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - h1032;
+        }
+
+#if defined(FLOAT16_ACC)
+        // Packed f16vec2 accumulation per 64-dim group targets RDNA2 v_pk_fma_f16 (2x FP32 rate).
+        [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+            uint h_off = h * width_u4;
+            uvec4 qv = q_u4[ql_base + h_off];
+            f16vec2 g0 = kl0 * unpackFloat2x16(qv.x);
+            f16vec2 g1 = kl1 * unpackFloat2x16(qv.y);
+            g0 = fma(kl2, unpackFloat2x16(qv.z), g0);
+            g1 = fma(kl3, unpackFloat2x16(qv.w), g1);
+            qv = q_u4[ql_base + h_off + 1u];
+            g0 = fma(kl4, unpackFloat2x16(qv.x), g0);
+            g1 = fma(kl5, unpackFloat2x16(qv.y), g1);
+            g0 = fma(kl6, unpackFloat2x16(qv.z), g0);
+            g1 = fma(kl7, unpackFloat2x16(qv.w), g1);
+            qv = q_u4[qh_base + h_off];
+            g0 = fma(kh0, unpackFloat2x16(qv.x), g0);
+            g1 = fma(kh1, unpackFloat2x16(qv.y), g1);
+            g0 = fma(kh2, unpackFloat2x16(qv.z), g0);
+            g1 = fma(kh3, unpackFloat2x16(qv.w), g1);
+            qv = q_u4[qh_base + h_off + 1u];
+            g0 = fma(kh4, unpackFloat2x16(qv.x), g0);
+            g1 = fma(kh5, unpackFloat2x16(qv.y), g1);
+            g0 = fma(kh6, unpackFloat2x16(qv.z), g0);
+            g1 = fma(kh7, unpackFloat2x16(qv.w), g1);
+            f16vec2 gs = g0 + g1;
+            acc[h] = fma(float(gs.x) + float(gs.y), sc, acc[h]);
+        }
+#else
+        // Stream one uvec4 of Q at a time and split accumulators to shorten dependency chains.
+        [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+            uint h_off = h * width_u4;
+            float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+            uvec4 qv = q_u4[ql_base + h_off];
+            g0 = dot2_acc(kl0, qv.x, g0); g1 = dot2_acc(kl1, qv.y, g1);
+            g2 = dot2_acc(kl2, qv.z, g2); g3 = dot2_acc(kl3, qv.w, g3);
+            qv = q_u4[ql_base + h_off + 1u];
+            g0 = dot2_acc(kl4, qv.x, g0); g1 = dot2_acc(kl5, qv.y, g1);
+            g2 = dot2_acc(kl6, qv.z, g2); g3 = dot2_acc(kl7, qv.w, g3);
+            qv = q_u4[qh_base + h_off];
+            g0 = dot2_acc(kh0, qv.x, g0); g1 = dot2_acc(kh1, qv.y, g1);
+            g2 = dot2_acc(kh2, qv.z, g2); g3 = dot2_acc(kh3, qv.w, g3);
+            qv = q_u4[qh_base + h_off + 1u];
+            g0 = dot2_acc(kh4, qv.x, g0); g1 = dot2_acc(kh5, qv.y, g1);
+            g2 = dot2_acc(kh6, qv.z, g2); g3 = dot2_acc(kh7, qv.w, g3);
+            acc[h] = fma((g0 + g1) + (g2 + g3), sc, acc[h]);
+        }
+#endif
+#else
+        vec2 kl0, kl1, kl2, kl3, kl4, kl5, kl6, kl7;
+        vec2 kh0, kh1, kh2, kh3, kh4, kh5, kh6, kh7;
+        {
+            uint w = b_cur.x;
+            kl0 = unpackHalf2x16((w & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kl1 = unpackHalf2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kh0 = unpackHalf2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kh1 = unpackHalf2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            w = b_cur.y;
+            kl2 = unpackHalf2x16((w & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kl3 = unpackHalf2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kh2 = unpackHalf2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kh3 = unpackHalf2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            w = b_cur.z;
+            kl4 = unpackHalf2x16((w & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kl5 = unpackHalf2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kh4 = unpackHalf2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kh5 = unpackHalf2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            w = b_cur.w;
+            kl6 = unpackHalf2x16((w & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kl7 = unpackHalf2x16(((w >> 8u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kh6 = unpackHalf2x16(((w >> 4u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+            kh7 = unpackHalf2x16(((w >> 12u) & 0x000F000Fu) | 0x64006400u) - vec2(1032.0);
+        }
+
+        [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+            uint h_off = h * width_u4;
+            uvec4 qv = q_u4[ql_base + h_off];
+            float gdot =
+                dot(kl0, unpackHalf2x16(qv.x)) + dot(kl1, unpackHalf2x16(qv.y)) +
+                dot(kl2, unpackHalf2x16(qv.z)) + dot(kl3, unpackHalf2x16(qv.w));
+            qv = q_u4[ql_base + h_off + 1u];
+            gdot +=
+                dot(kl4, unpackHalf2x16(qv.x)) + dot(kl5, unpackHalf2x16(qv.y)) +
+                dot(kl6, unpackHalf2x16(qv.z)) + dot(kl7, unpackHalf2x16(qv.w));
+            qv = q_u4[qh_base + h_off];
+            gdot +=
+                dot(kh0, unpackHalf2x16(qv.x)) + dot(kh1, unpackHalf2x16(qv.y)) +
+                dot(kh2, unpackHalf2x16(qv.z)) + dot(kh3, unpackHalf2x16(qv.w));
+            qv = q_u4[qh_base + h_off + 1u];
+            gdot +=
+                dot(kh4, unpackHalf2x16(qv.x)) + dot(kh5, unpackHalf2x16(qv.y)) +
+                dot(kh6, unpackHalf2x16(qv.z)) + dot(kh7, unpackHalf2x16(qv.w));
+            acc[h] = fma(gdot, sc, acc[h]);
+        }
+#endif
+        b_cur = b_nxt;
+    }
+
+    [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+        acc[h] += subgroupShuffleXor(acc[h], 1u);
+        if (lane_d == 0u) {
+            dst[dst_g + (tok * 8u + h) * n_out + s] = acc[h];
+        }
+    }
+}

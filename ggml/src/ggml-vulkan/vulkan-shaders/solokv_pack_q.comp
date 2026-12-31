@@ -1,0 +1,44 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QRotBuf   { float q_rot[]; };
+layout(binding = 1) readonly buffer QTildeBuf { float q_tilde[]; };
+layout(binding = 2) writeonly buffer QHalfOut { uint q_half_u32[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint d_rot;
+    uint d_abs;
+    uint n_heads;
+    float kq_scale;
+};
+
+void main() {
+    uint width_w = (d_rot + d_abs) >> 1u;
+    uint d2 = gl_GlobalInvocationID.x;
+    if (d2 >= width_w) {
+        return;
+    }
+    uint head = gl_WorkGroupID.y;
+    uint g    = gl_WorkGroupID.z;
+    uint d    = d2 * 2u;
+
+    float v0, v1;
+    if (d < d_rot) {
+        uint base = (g * n_heads + head) * d_rot + d;
+        v0 = q_rot[base] * kq_scale;
+        v1 = q_rot[base + 1u] * kq_scale;
+    } else {
+        // Interleave [b0, b2, b1, b3] in each 4-element chunk so score_fast unpacks with 2 masks.
+        uint da = d - d_rot;
+        uint base = (g * n_heads + head) * d_abs;
+        if ((da & 2u) == 0u) {
+            v0 = q_tilde[base + da];
+            v1 = q_tilde[base + da + 2u];
+        } else {
+            v0 = q_tilde[base + da - 1u];
+            v1 = q_tilde[base + da + 1u];
+        }
+    }
+    q_half_u32[(g * n_heads + head) * width_w + d2] = packHalf2x16(vec2(v0, v1));
+}

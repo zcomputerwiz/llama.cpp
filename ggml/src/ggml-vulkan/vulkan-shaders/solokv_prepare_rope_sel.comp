@@ -1,0 +1,159 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(constant_id = 0) const uint FIRST_TOK = 1u;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer KvBuf    { uint kv_u32[]; };
+layout(binding = 1) readonly buffer DkBuf    { uint dk_u32[]; };
+layout(binding = 2) readonly buffer PosBuf   { int kv_pos[]; };
+layout(binding = 3) readonly buffer SelBuf   { int sel_cells[]; };
+layout(binding = 4) writeonly buffer RopeOut { uint rope_u32[]; };
+layout(binding = 5) writeonly buffer IdxOut  { int rope_idx[]; };
+layout(binding = 6) coherent buffer HashBuf  { int hash_slot[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_out;
+    uint n_tokens;
+    uint n_pos_per_embd;
+    uint kv_nb1_w;
+    uint off_cr_w;
+    uint off_crs_w;
+    uint dk_nb1_w;
+    uint dk_nb2_w;
+    float freq_base;
+    uint sec0;
+    uint sec1;
+    uint sec2;
+    uint rope_mode;
+};
+
+shared uint dk_s[64][33];
+shared float inv_freq_s[32];
+
+float solokv_fp8e4m3_to_f32(uint u) {
+    uint sign = (u & 0x80u) << 24u;
+    uint exp  = (u >> 3u) & 0x0Fu;
+    uint mant = u & 0x07u;
+    if (exp == 0u) {
+        float sub = float(mant) * (1.0 / 512.0);
+        return ((u & 0x80u) != 0u) ? -sub : sub;
+    }
+    return uintBitsToFloat(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint sg   = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint tok  = (FIRST_TOK != 0u) ? 0u : (gl_WorkGroupID.y + 1u);
+    uint g    = gl_WorkGroupID.z;
+    uint slot = gl_WorkGroupID.x * 8u + sg;
+
+    uint dk_g = g * dk_nb2_w;
+    for (uint idx = tid; idx < 64u * 32u; idx += 256u) {
+        uint d  = idx >> 5u;
+        uint k2 = idx & 31u;
+        dk_s[d][k2] = dk_u32[dk_g + d * dk_nb1_w + k2];
+    }
+    if (tid < 32u) {
+        inv_freq_s[tid] = pow(freq_base, -2.0 * float(tid) / 64.0);
+    }
+    barrier();
+
+    if (slot >= n_out) {
+        return;
+    }
+
+    uint out_slot = tok * n_out + slot;
+    int cell = sel_cells[out_slot];
+    if (cell < 0 || uint(cell) >= n_kv) {
+        if (g == 0u && lane == 0u) {
+            rope_idx[out_slot] = -1;
+        }
+        return;
+    }
+
+    if (FIRST_TOK == 0u) {
+        int cand = hash_slot[uint(cell) & 0x3FFFu];
+        if (cand >= 0 && uint(cand) < n_out && sel_cells[uint(cand)] == cell) {
+            if (g == 0u && lane == 0u) {
+                rope_idx[out_slot] = cand;
+            }
+            return;
+        }
+    }
+
+    uint row_w = uint(cell) * kv_nb1_w;
+    float sc = unpackHalf2x16(kv_u32[row_w + off_crs_w] & 0xFFFFu).x;
+    uint w_lo = kv_u32[row_w + off_cr_w + (lane >> 2u)];
+    uint w_hi = kv_u32[row_w + off_cr_w + ((lane + 32u) >> 2u)];
+    float c_lo = solokv_fp8e4m3_to_f32((w_lo >> ((lane & 3u) * 8u)) & 0xFFu) * sc;
+    float c_hi = solokv_fp8e4m3_to_f32((w_hi >> ((lane & 3u) * 8u)) & 0xFFu) * sc;
+
+    float k0 = 0.0;
+    float k1 = 0.0;
+    [[unroll]] for (uint i2 = 0u; i2 < 16u; ++i2) {
+        float cl0 = subgroupShuffle(c_lo, 2u * i2);
+        float cl1 = subgroupShuffle(c_lo, 2u * i2 + 1u);
+        vec2 dl = unpackHalf2x16(dk_s[lane][i2]);
+        vec2 dh = unpackHalf2x16(dk_s[lane + 32u][i2]);
+        k0 = fma(dl.x, cl0, fma(dl.y, cl1, k0));
+        k1 = fma(dh.x, cl0, fma(dh.y, cl1, k1));
+    }
+    [[unroll]] for (uint i2 = 0u; i2 < 16u; ++i2) {
+        float ch0 = subgroupShuffle(c_hi, 2u * i2);
+        float ch1 = subgroupShuffle(c_hi, 2u * i2 + 1u);
+        vec2 dl = unpackHalf2x16(dk_s[lane][16u + i2]);
+        vec2 dh = unpackHalf2x16(dk_s[lane + 32u][16u + i2]);
+        k0 = fma(dl.x, ch0, fma(dl.y, ch1, k0));
+        k1 = fma(dh.x, ch0, fma(dh.y, ch1, k1));
+    }
+
+    bool is_imrope = (rope_mode == 40u);
+    bool is_mrope  = (rope_mode == 8u);
+    uint sect_dims = sec0 + sec1 + sec2;
+    uint sector = (sect_dims > 0u) ? (lane % sect_dims) : lane;
+    int p = kv_pos[uint(cell)];
+    if (n_pos_per_embd >= 4u) {
+        if (is_imrope) {
+            if ((sector % 3u) == 1u && sector < 3u * sec1) {
+                p = kv_pos[n_kv + uint(cell)];
+            } else if ((sector % 3u) == 2u && sector < 3u * sec2) {
+                p = kv_pos[2u * n_kv + uint(cell)];
+            }
+        } else if (is_mrope) {
+            if (sector >= sec0 && sector < sec0 + sec1) {
+                p = kv_pos[n_kv + uint(cell)];
+            } else if (sector >= sec0 + sec1 && sector < sec0 + sec1 + sec2) {
+                p = kv_pos[2u * n_kv + uint(cell)];
+            }
+        }
+    }
+
+    float theta = float(p) * inv_freq_s[lane];
+    float cs = cos(theta);
+    float sn = sin(theta);
+    float y0 = k0 * cs - k1 * sn;
+    float y1 = k0 * sn + k1 * cs;
+
+    float y0_peer = subgroupShuffleXor(y0, 1u);
+    float y1_peer = subgroupShuffleXor(y1, 1u);
+    if ((lane & 1u) == 0u) {
+        uint out_w = (g * n_tokens * n_out + out_slot) * 32u;
+        rope_u32[out_w + (lane >> 1u)] = packHalf2x16(vec2(y0, y0_peer));
+        rope_u32[out_w + 16u + (lane >> 1u)] = packHalf2x16(vec2(y1, y1_peer));
+    }
+
+    if (g == 0u && lane == 0u) {
+        rope_idx[out_slot] = int(out_slot);
+        if (FIRST_TOK != 0u) {
+            hash_slot[uint(cell) & 0x3FFFu] = int(slot);
+        }
+    }
+}

@@ -1186,6 +1186,21 @@ struct vk_device_struct {
     vk_pipeline pipeline_solokv_pack_f32;
     vk_pipeline pipeline_solokv_score_f32;
     vk_pipeline pipeline_solokv_pv_f32;
+    vk_pipeline pipeline_solokv_prepare_rope;
+    vk_pipeline pipeline_solokv_prepare_rope_sel[2];
+    vk_pipeline pipeline_solokv_pack_q;
+    vk_pipeline pipeline_solokv_score_fast;
+    vk_pipeline pipeline_solokv_score_fast_f16;
+    vk_pipeline pipeline_solokv_score_fast_f16a;
+    vk_pipeline pipeline_solokv_score_fast_idx;
+    vk_pipeline pipeline_solokv_score_fast_idx_f16;
+    vk_pipeline pipeline_solokv_score_fast_idx_f16a;
+    vk_pipeline pipeline_solokv_pv_fast_g1;
+    vk_pipeline pipeline_solokv_pv_fast_g3;
+    vk_pipeline pipeline_solokv_pv_fast_g5;
+    vk_pipeline pipeline_solokv_pv_fast_g1_f16;
+    vk_pipeline pipeline_solokv_pv_fast_g3_f16;
+    vk_pipeline pipeline_solokv_pv_fast_g5_f16;
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
     vk_pipeline pipeline_gated_delta_net_cm[2];

@@ -959,6 +959,77 @@ struct vk_op_solokv_pv_push_constants {
 
 static_assert(sizeof(vk_op_solokv_pv_push_constants) <= 128);
 
+struct vk_op_solokv_prepare_rope_push_constants {
+    uint32_t n_kv;
+    uint32_t n_pos_per_embd;
+    uint32_t kv_nb1_w;
+    uint32_t off_cr_w;
+    uint32_t off_crs_w;
+    uint32_t dk_nb1_w;
+    uint32_t dk_nb2_w;
+    float    freq_base;
+    uint32_t sec0;
+    uint32_t sec1;
+    uint32_t sec2;
+    uint32_t rope_mode;
+};
+
+static_assert(sizeof(vk_op_solokv_prepare_rope_push_constants) <= 128);
+
+struct vk_op_solokv_prepare_rope_sel_push_constants {
+    uint32_t n_kv;
+    uint32_t n_out;
+    uint32_t n_tokens;
+    uint32_t n_pos_per_embd;
+    uint32_t kv_nb1_w;
+    uint32_t off_cr_w;
+    uint32_t off_crs_w;
+    uint32_t dk_nb1_w;
+    uint32_t dk_nb2_w;
+    float    freq_base;
+    uint32_t sec0;
+    uint32_t sec1;
+    uint32_t sec2;
+    uint32_t rope_mode;
+};
+
+static_assert(sizeof(vk_op_solokv_prepare_rope_sel_push_constants) <= 128);
+
+struct vk_op_solokv_pack_q_push_constants {
+    uint32_t d_rot;
+    uint32_t d_abs;
+    uint32_t n_heads;
+    float    kq_scale;
+};
+
+static_assert(sizeof(vk_op_solokv_pack_q_push_constants) <= 128);
+
+struct vk_op_solokv_score_fast_push_constants {
+    uint32_t n_kv;
+    uint32_t n_out;
+    uint32_t n_tokens;
+    uint32_t kv_nb1_u4;
+    uint32_t d_abs;
+    uint32_t off_ca_u4;
+    uint32_t off_cas_u4;
+    uint32_t has_sel;
+};
+
+static_assert(sizeof(vk_op_solokv_score_fast_push_constants) <= 128);
+
+struct vk_op_solokv_pv_fast_push_constants {
+    uint32_t n_kv;
+    uint32_t n_sel;
+    uint32_t kv_nb1_w;
+    uint32_t d_abs;
+    uint32_t off_ca_w;
+    uint32_t off_cas_w;
+    uint32_t n_tokens;
+    uint32_t has_sel;
+};
+
+static_assert(sizeof(vk_op_solokv_pv_fast_push_constants) <= 128);
+
 struct vk_op_gated_delta_net_push_constants {
     uint32_t H;
     uint32_t n_tokens;
