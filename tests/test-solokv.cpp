@@ -1025,7 +1025,7 @@ static bool run_fused_case(int r_dim, int d_abs, int qid_rope, int qid_abs, int 
     return ok;
 }
 
-static bool run_fused_backend_case(int qid_rope, int qid_abs, int n_tokens, bool sparse, ggml_backend_dev_t device = nullptr) {
+static bool run_fused_backend_case(int qid_rope, int qid_abs, int n_tokens, bool sparse, ggml_backend_dev_t device = nullptr, int r_dim = 64, int d_abs = 128) {
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
         return false;
@@ -1042,8 +1042,6 @@ static bool run_fused_backend_case(int qid_rope, int qid_abs, int n_tokens, bool
     constexpr int g      = 2;
     constexpr int n_rep  = 2;
     constexpr int n_head = g * n_rep;
-    constexpr int r_dim  = 64;
-    constexpr int d_abs  = 128;
     constexpr int n_past = 4;
     constexpr int n_kv   = 6;
     constexpr int n_sel  = 4;
@@ -1224,6 +1222,7 @@ int main() {
         if (std::strncmp(name, "CUDA", 4) == 0 || std::strncmp(name, "Vulkan", 6) == 0) {
             ok &= run_fused_backend_case(0, 0, 1, false, device);
             ok &= run_fused_backend_case(1, 2, 4, true, device);
+            ok &= run_fused_backend_case(1, 2, 16, true, device, 192, 1856);
         }
     }
     return ok ? 0 : 1;

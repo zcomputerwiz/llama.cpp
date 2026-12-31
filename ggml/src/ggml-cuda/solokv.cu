@@ -192,6 +192,7 @@ static __global__ void solokv_pack_f32_kernel(
     solokv_pack_slice_dev(sa, row + off_ca, row + off_cas, d_abs, qid_abs, smem);
 }
 
+template<bool prepare_rope>
 static __global__ void solokv_score_f32_kernel(
         const uint8_t * __restrict__ kv_buf,
         const float   * __restrict__ q_rot,
@@ -225,7 +226,8 @@ static __global__ void solokv_score_f32_kernel(
         int32_t sec1,
         int32_t sec2,
         int32_t rope_mode,
-        bool    dk_f16) {
+        bool    dk_f16,
+        float * rope_cache) {
     extern __shared__ float smem[];
     float * c_rope = smem;
     float * k_pre  = c_rope + r_dim;
@@ -238,7 +240,7 @@ static __global__ void solokv_score_f32_kernel(
     const int64_t tok = blockIdx.y;
     const int64_t g   = blockIdx.z;
 
-    const int32_t cell = sel_cells ? sel_cells[tok * n_out + s] : (int32_t) s;
+    const int32_t cell = !prepare_rope && sel_cells ? sel_cells[tok * n_out + s] : (int32_t) s;
     if (cell < 0 || cell >= n_kv) {
         for (int32_t r = tid; r < n_rep; r += nthreads) {
             float * out_ptr = reinterpret_cast<float *>(
@@ -249,72 +251,84 @@ static __global__ void solokv_score_f32_kernel(
     }
 
     const uint8_t * row = kv_buf + (size_t) cell * kv_nb1;
-    for (int32_t i = tid; i < r_dim; i += nthreads) {
-        c_rope[i] = solokv_load_elem_dev(row + off_cr, row + off_crs, i, qid_rope);
-    }
-    __syncthreads();
+    float * cached = rope_cache ? rope_cache + ((size_t) g * n_kv + cell) * d_rot : nullptr;
+    if (prepare_rope || cached == nullptr) {
+        for (int32_t i = tid; i < r_dim; i += nthreads) {
+            c_rope[i] = solokv_load_elem_dev(row + off_cr, row + off_crs, i, qid_rope);
+        }
+        __syncthreads();
 
-    const uint8_t * dk_g = static_cast<const uint8_t *>(dk_rope) + (size_t) g * dk_nb2;
-    for (int64_t d = tid; d < d_rot; d += nthreads) {
-        float acc = 0.0f;
-        if (dk_f16) {
-            const uint8_t * dk_row = dk_g + (size_t) d * dk_nb1;
-            for (int32_t i = 0; i < r_dim; ++i) {
-                acc += solokv_fp16_to_f32(solokv_load_u16(dk_row + (size_t) i * 2)) * c_rope[i];
+        const uint8_t * dk_g = static_cast<const uint8_t *>(dk_rope) + (size_t) g * dk_nb2;
+        for (int64_t d = tid; d < d_rot; d += nthreads) {
+            float acc = 0.0f;
+            if (dk_f16) {
+                const uint8_t * dk_row = dk_g + (size_t) d * dk_nb1;
+                for (int32_t i = 0; i < r_dim; ++i) {
+                    acc += solokv_fp16_to_f32(solokv_load_u16(dk_row + (size_t) i * 2)) * c_rope[i];
+                }
+            } else {
+                const float * dk_row = reinterpret_cast<const float *>(dk_g + (size_t) d * dk_nb1);
+                for (int32_t i = 0; i < r_dim; ++i) {
+                    acc += dk_row[i] * c_rope[i];
+                }
             }
-        } else {
-            const float * dk_row = reinterpret_cast<const float *>(dk_g + (size_t) d * dk_nb1);
-            for (int32_t i = 0; i < r_dim; ++i) {
-                acc += dk_row[i] * c_rope[i];
+            k_pre[d] = acc;
+        }
+        __syncthreads();
+
+        const int32_t half = (int32_t) (d_rot / 2);
+        const int32_t pt = kv_pos[cell];
+        const int32_t py = (n_pos_per_embd >= 4) ? kv_pos[n_kv + cell] : pt;
+        const int32_t px = (n_pos_per_embd >= 4) ? kv_pos[2 * n_kv + cell] : pt;
+        const bool is_imrope = (rope_mode == GGML_ROPE_TYPE_IMROPE);
+        const bool is_mrope  = (rope_mode == GGML_ROPE_TYPE_MROPE);
+        const bool is_neox   = (rope_mode & GGML_ROPE_TYPE_NEOX) != 0;
+        const int32_t sect_dims = sec0 + sec1 + sec2;
+
+        for (int32_t i = tid; i < half; i += nthreads) {
+            const int32_t sector = (sect_dims > 0) ? (i % sect_dims) : i;
+            int32_t p = pt;
+            if (is_imrope) {
+                if ((sector % 3) == 1 && sector < 3 * sec1) {
+                    p = py;
+                } else if ((sector % 3) == 2 && sector < 3 * sec2) {
+                    p = px;
+                }
+            } else if (is_mrope) {
+                if (sector < sec0) {
+                    p = pt;
+                } else if (sector < sec0 + sec1) {
+                    p = py;
+                } else if (sector < sec0 + sec1 + sec2) {
+                    p = px;
+                }
+            }
+            const float theta = (float) p * powf(freq_base, -2.0f * (float) i / (float) d_rot);
+            const float c = cosf(theta);
+            const float sn = sinf(theta);
+            if (is_neox || is_imrope || is_mrope) {
+                const float x0 = k_pre[i];
+                const float x1 = k_pre[i + half];
+                k_rot[i]        = x0 * c - x1 * sn;
+                k_rot[i + half] = x0 * sn + x1 * c;
+            } else {
+                const float x0 = k_pre[2 * i];
+                const float x1 = k_pre[2 * i + 1];
+                k_rot[2 * i]     = x0 * c - x1 * sn;
+                k_rot[2 * i + 1] = x0 * sn + x1 * c;
             }
         }
-        k_pre[d] = acc;
+        __syncthreads();
+    } else {
+        k_rot = cached;
     }
-    __syncthreads();
 
-    const int32_t half = (int32_t) (d_rot / 2);
-    const int32_t pt = kv_pos[cell];
-    const int32_t py = (n_pos_per_embd >= 4) ? kv_pos[n_kv + cell] : pt;
-    const int32_t px = (n_pos_per_embd >= 4) ? kv_pos[2 * n_kv + cell] : pt;
-    const bool is_imrope = (rope_mode == GGML_ROPE_TYPE_IMROPE);
-    const bool is_mrope  = (rope_mode == GGML_ROPE_TYPE_MROPE);
-    const bool is_neox   = (rope_mode & GGML_ROPE_TYPE_NEOX) != 0;
-    const int32_t sect_dims = sec0 + sec1 + sec2;
-
-    for (int32_t i = tid; i < half; i += nthreads) {
-        const int32_t sector = (sect_dims > 0) ? (i % sect_dims) : i;
-        int32_t p = pt;
-        if (is_imrope) {
-            if ((sector % 3) == 1 && sector < 3 * sec1) {
-                p = py;
-            } else if ((sector % 3) == 2 && sector < 3 * sec2) {
-                p = px;
-            }
-        } else if (is_mrope) {
-            if (sector < sec0) {
-                p = pt;
-            } else if (sector < sec0 + sec1) {
-                p = py;
-            } else if (sector < sec0 + sec1 + sec2) {
-                p = px;
-            }
+    if constexpr (prepare_rope) {
+        for (int64_t i = tid; i < d_rot; i += nthreads) {
+            cached[i] = k_rot[i];
         }
-        const float theta = (float) p * powf(freq_base, -2.0f * (float) i / (float) d_rot);
-        const float c = cosf(theta);
-        const float sn = sinf(theta);
-        if (is_neox || is_imrope || is_mrope) {
-            const float x0 = k_pre[i];
-            const float x1 = k_pre[i + half];
-            k_rot[i]        = x0 * c - x1 * sn;
-            k_rot[i + half] = x0 * sn + x1 * c;
-        } else {
-            const float x0 = k_pre[2 * i];
-            const float x1 = k_pre[2 * i + 1];
-            k_rot[2 * i]     = x0 * c - x1 * sn;
-            k_rot[2 * i + 1] = x0 * sn + x1 * c;
-        }
+        return;
     }
-    __syncthreads();
 
     // process up to 8 rep heads per pass so C_abs[cell] is decoded only once for typical GQA
     constexpr int MAX_CHUNK = 8;
@@ -349,18 +363,25 @@ static __global__ void solokv_score_f32_kernel(
         }
 
         for (int k = 0; k < r_cnt; ++k) {
-            s_red[tid] = acc_r[k] * kq_scale + acc_a[k];
-            __syncthreads();
-            for (int offset = nthreads / 2; offset > 0; offset >>= 1) {
-                if (tid < offset) {
-                    s_red[tid] += s_red[tid + offset];
+            s_red[k * nthreads + tid] = acc_r[k] * kq_scale + acc_a[k];
+        }
+        __syncthreads();
+
+        if (tid < 32) {
+            for (int k = 0; k < r_cnt; ++k) {
+                const float * partial = s_red + k * nthreads + tid;
+                // Match the original reduction order across the four warps.
+                float sum = (partial[0] + partial[64]) + (partial[32] + partial[96]);
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    sum += __shfl_down_sync(0xffffffff, sum, offset);
                 }
-                __syncthreads();
+                if (tid == 0) {
+                    float * out_ptr = reinterpret_cast<float *>(dst_g + (size_t) (tok * n_rep + r0 + k) * dst_nb1);
+                    out_ptr[s] = sum;
+                }
             }
-            if (tid == 0) {
-                float * out_ptr = reinterpret_cast<float *>(dst_g + (size_t) (tok * n_rep + r0 + k) * dst_nb1);
-                out_ptr[s] = s_red[0];
-            }
+        }
+        if (r0 + MAX_CHUNK < n_rep) {
             __syncthreads();
         }
     }
@@ -479,28 +500,44 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     }
 
     const int block_size = 128;
-    const size_t smem_bytes = (size_t) (r_dim + 2 * d_rot + block_size) * sizeof(float);
+    const size_t smem_bytes = (size_t) (r_dim + 2 * d_rot + 8 * block_size) * sizeof(float);
     const dim3 grid((uint32_t) n_out, (uint32_t) n_tokens, (uint32_t) g_cnt);
 
-    solokv_score_f32_kernel<<<grid, block_size, smem_bytes, ctx.stream()>>>(
-        static_cast<const uint8_t *>(kv_buf->data),
-        static_cast<const float *>(q_rot->data),
-        static_cast<const float *>(q_tilde->data),
-        dk_rope->data,
-        static_cast<const int32_t *>(kv_pos->data),
-        sel_cells ? static_cast<const int32_t *>(sel_cells->data) : nullptr,
-        static_cast<float *>(dst->data),
-        d_rot, n_kv, n_out, kv_pos->ne[0] / n_kv,
-        kv_buf->nb[1],
-        q_rot->nb[1], q_rot->nb[2],
-        q_tilde->nb[1], q_tilde->nb[2],
-        dk_rope->nb[1], dk_rope->nb[2],
-        dst->nb[1], dst->nb[2],
-        r_dim, d_abs, qid_rope, qid_abs,
-        off_cr, off_ca, off_crs, off_cas,
-        n_rep, n_tokens, kq_scale, freq_base,
-        sec0, sec1, sec2, rope_mode,
-        dk_rope->type == GGML_TYPE_F16);
+    // Prefill can reuse the reconstructed rotary keys across queries.
+    const size_t rope_elements = (size_t) n_kv * g_cnt * d_rot;
+    static const bool cache_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_ROPE_CACHE") == nullptr;
+    const bool cache_rope = cache_enabled && n_tokens >= 16 &&
+        n_kv <= n_out * n_tokens / 4 && rope_elements <= 8 * 1024 * 1024;
+    ggml_cuda_pool_alloc<float> rope_cache(ctx.pool());
+    if (cache_rope) {
+        rope_cache.alloc(rope_elements);
+    }
+
+    const auto launch = [&](auto prepare, dim3 launch_grid) {
+        solokv_score_f32_kernel<decltype(prepare)::value><<<launch_grid, block_size, smem_bytes, ctx.stream()>>>(
+            static_cast<const uint8_t *>(kv_buf->data),
+            static_cast<const float *>(q_rot->data),
+            static_cast<const float *>(q_tilde->data),
+            dk_rope->data,
+            static_cast<const int32_t *>(kv_pos->data),
+            sel_cells ? static_cast<const int32_t *>(sel_cells->data) : nullptr,
+            static_cast<float *>(dst->data),
+            d_rot, n_kv, n_out, kv_pos->ne[0] / n_kv,
+            kv_buf->nb[1],
+            q_rot->nb[1], q_rot->nb[2],
+            q_tilde->nb[1], q_tilde->nb[2],
+            dk_rope->nb[1], dk_rope->nb[2],
+            dst->nb[1], dst->nb[2],
+            r_dim, d_abs, qid_rope, qid_abs,
+            off_cr, off_ca, off_crs, off_cas,
+            n_rep, n_tokens, kq_scale, freq_base,
+            sec0, sec1, sec2, rope_mode,
+            dk_rope->type == GGML_TYPE_F16, rope_cache.get());
+    };
+    if (cache_rope) {
+        launch(std::true_type{}, dim3((uint32_t) n_kv, 1, (uint32_t) g_cnt));
+    }
+    launch(std::false_type{}, grid);
 }
 
 void ggml_cuda_solokv_pv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

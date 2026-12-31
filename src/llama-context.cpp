@@ -392,6 +392,10 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    if (hparams.is_solokv() && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && cparams.n_ubatch > 1024) {
+        LLAMA_LOG_WARN("%s: capping SoloKV tensor-split microbatch at 1024 (requested %u)\n", __func__, cparams.n_ubatch);
+        cparams.n_ubatch = 1024;
+    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -474,6 +478,12 @@ llama_context::llama_context(
     {
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
+
+        if (hparams.is_solokv() && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+                cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
+            // A reused SoloKV target graph can access stale tensor-split buffers.
+            graph_reuse_disable = true;
+        }
 
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);

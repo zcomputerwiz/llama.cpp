@@ -5,3 +5,7 @@ SoloKV uses a trained sidecar to share one packed attention KV cache across the 
 Convert the trained weights with `python tools/solokv/convert_solokv_to_gguf.py --help`. Load the resulting GGUF with `--solokv-file PATH -np 1` in llama-server. SoloKV requires unscaled RoPE and a single sequence. Context shifting and repeated model loops are unsupported. The sidecar selects its own cache formats through the exported quantization IDs.
 
 Run `ctest --test-dir BUILD -R "^test-solokv$" --output-on-failure`. The test checks the CPU reference, Meta graph splitting, and the available CUDA and Vulkan devices. A synthetic sidecar can test graph construction and finite logits. Use a trained sidecar for quality or throughput comparisons.
+
+For the author's Qwen4-35B-A3B weights, download a single tier from the [standalone sidecar repository](https://huggingface.co/solokv/Qwen4-35B-A3B-SoloKV-Caches) and convert it with `--n-layer 40`. The base GGUF may also contain a separate MTP block. The sidecar only contains the 40-layer trunk's global attention projections.
+
+On tensor split, SoloKV caps the physical microbatch at 1024 and disables reuse of the target graph. These restrictions cover CUDA failures observed with the released weights during warmup and the prefill-to-decode transition. MTP has its own graph and KV cache. CUDA prefill reuses reconstructed rotary keys within each score operation when the scratch allocation is at most 32 MiB per GPU. Set `GGML_CUDA_SOLOKV_NO_ROPE_CACHE=1` to compare with per-query reconstruction.
