@@ -15,3 +15,5 @@ CUDA precomputes the RoPE inverse frequencies per frequency base and rotary widt
 For A/B tests, set `GGML_CUDA_SOLOKV_NO_ROPE_FREQ=1`, `GGML_CUDA_SOLOKV_NO_GROUPED_PV=1`, or `GGML_CUDA_SOLOKV_NO_SPLIT_PV=1` before launching llama-server.
 
 On Ampere and newer NVIDIA GPUs, sparse INT4 scoring with eight query heads per KV head and 64 rotary dimensions uses Tensor Core tiles when the reconstructed rotary keys fit in the prefill cache. The tiles use F16 operands and F32 accumulation. Set `GGML_CUDA_SOLOKV_NO_TILED_SCORE=1` to use F32 scoring for these batches.
+
+CUDA batches single-column row gathers used by the history selector. Set `GGML_CUDA_NO_SCALAR_GET_ROWS=1` to use the general gather kernel for A/B tests.

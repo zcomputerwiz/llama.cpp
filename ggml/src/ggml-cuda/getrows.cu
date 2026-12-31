@@ -104,6 +104,26 @@ static __global__ void k_get_rows_float(
     }
 }
 
+template<typename src0_t, typename dst_t>
+static __global__ void k_get_rows_scalar(
+        const src0_t * __restrict__ src0, const int32_t * __restrict__ indices,
+        dst_t * __restrict__ dst, int64_t ne10, int64_t ne11, uint3 ne12_fdv,
+        size_t nb01, size_t nb02, size_t nb03, size_t s11, size_t s12, size_t s2, size_t s3) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    const int64_t row = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= ne10) {
+        return;
+    }
+    for (int64_t z = blockIdx.z; z < ne11 * (int64_t) ne12_fdv.z; z += gridDim.z) {
+        const uint2 batch = fast_div_modulo((uint32_t) z, ne12_fdv);
+        const int32_t selected = indices[row + batch.x * s11 + batch.y * s12];
+        const uint8_t * value = reinterpret_cast<const uint8_t *>(src0) +
+            selected * nb01 + batch.x * nb02 + batch.y * nb03;
+        dst[row + batch.x * s2 + batch.y * s3] = ggml_cuda_cast<dst_t>(*reinterpret_cast<const src0_t *>(value));
+    }
+}
+
 template<typename dst_t>
 static __global__ void k_get_rows_float_vec(
         const dst_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
@@ -256,6 +276,15 @@ static void get_rows_cuda_float(
     GGML_ASSERT(ne12 > 0);
     GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
     const uint3 ne12_fdv = init_fastdiv_values(ne12);
+
+    static const bool scalar_enabled = std::getenv("GGML_CUDA_NO_SCALAR_GET_ROWS") == nullptr;
+    if (scalar_enabled && ne00 == 1 && ne10 >= WARP_SIZE && s10 == 1 && s1 == 1) {
+        const dim3 blocks((ne10 + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE, 1, MIN(ne11 * ne12, UINT16_MAX));
+        const ggml_cuda_kernel_launch_params launch_params{blocks, block_dims, 0, stream};
+        ggml_cuda_kernel_launch(k_get_rows_scalar<src0_t, dst_t>, launch_params,
+            src0_d, src1_d, dst_d, ne10, ne11, ne12_fdv, nb01, nb02, nb03, s11, s12, s2, s3);
+        return;
+    }
 
     if constexpr (std::is_same<src0_t, dst_t>::value) {
         constexpr int VEC = 16 / sizeof(dst_t);
