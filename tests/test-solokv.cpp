@@ -1266,7 +1266,7 @@ static bool run_int4_pv_case(ggml_backend_dev_t device, int n_tokens) {
 
 static bool run_int4_score_case(ggml_backend_dev_t device, int n_tokens) {
     constexpr int n_kv = 37;
-    constexpr int n_sel = 35;
+    constexpr int n_sel = 131;
     constexpr int n_rep = 8;
     constexpr int n_groups = 2;
     constexpr int d_rot = 64;

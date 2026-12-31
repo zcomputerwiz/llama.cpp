@@ -425,12 +425,32 @@ static __global__ void solokv_score_f32_kernel(
 static constexpr int SOLOKV_SCORE_TILE = 32;
 static constexpr int SOLOKV_SCORE_WARPS = 4;
 
+static __global__ void solokv_score_pack_q_kernel(
+        const uint8_t * __restrict__ q_rot, const uint8_t * __restrict__ q_tilde,
+        half * __restrict__ packed,
+        size_t qr_nb1, size_t qr_nb2, size_t qt_nb1, size_t qt_nb2, int32_t d_abs) {
+    constexpr int d_rot = 64;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int width = d_rot + d_abs;
+    if (d >= width) {
+        return;
+    }
+    const int64_t head = blockIdx.y;
+    const int64_t g = blockIdx.z;
+    const float value = d < d_rot ?
+        reinterpret_cast<const float *>(q_rot + g * qr_nb2 + head * qr_nb1)[d] :
+        reinterpret_cast<const float *>(q_tilde + g * qt_nb2 + head * qt_nb1)[d - d_rot];
+    packed[(g * gridDim.y + head) * width + d] = __float2half_rn(value);
+}
+
+template<bool packed_q>
 static __global__ void solokv_score_int4_tile_kernel(
         const uint8_t * __restrict__ kv_buf,
         const float * __restrict__ q_rot,
         const float * __restrict__ q_tilde,
         const int32_t * __restrict__ sel_cells,
         const float * __restrict__ rope_cache,
+        const half * __restrict__ q_half,
         float * __restrict__ dst,
         int64_t n_kv, int64_t n_out,
         size_t kv_nb1, size_t qr_nb1, size_t qr_nb2,
@@ -442,7 +462,7 @@ static __global__ void solokv_score_int4_tile_kernel(
     constexpr int d_rot = 64;
     constexpr int tile_k = 16;
     constexpr int tile_n = SOLOKV_SCORE_TILE;
-    __shared__ __align__(32) half q_tiles[SOLOKV_SCORE_WARPS][n_heads * tile_k];
+    __shared__ __align__(32) half q_tiles[SOLOKV_SCORE_WARPS][packed_q ? 1 : n_heads * tile_k];
     __shared__ __align__(32) half k_tiles[SOLOKV_SCORE_WARPS][tile_n * tile_k];
     __shared__ __align__(32) float score_tiles[SOLOKV_SCORE_WARPS][n_heads * tile_n];
     __shared__ int32_t cell_tiles[SOLOKV_SCORE_WARPS][tile_n];
@@ -454,7 +474,7 @@ static __global__ void solokv_score_int4_tile_kernel(
         return;
     }
     const int64_t slot = first + lane;
-    half * q_tile = q_tiles[warp];
+    [[maybe_unused]] half * q_tile = q_tiles[warp];
     half * k_tile = k_tiles[warp];
     float * scores = score_tiles[warp];
     int32_t * cells = cell_tiles[warp];
@@ -476,8 +496,8 @@ static __global__ void solokv_score_int4_tile_kernel(
     }
     __syncwarp();
 
-    const uint8_t * qr = reinterpret_cast<const uint8_t *>(q_rot) + g * qr_nb2 + rt * qr_nb1;
-    const uint8_t * qt = reinterpret_cast<const uint8_t *>(q_tilde) + g * qt_nb2 + rt * qt_nb1;
+    [[maybe_unused]] const uint8_t * qr = reinterpret_cast<const uint8_t *>(q_rot) + g * qr_nb2 + rt * qr_nb1;
+    [[maybe_unused]] const uint8_t * qt = reinterpret_cast<const uint8_t *>(q_tilde) + g * qt_nb2 + rt * qt_nb1;
     const float * kr = rope_cache + g * n_kv * d_rot;
     wmma::fragment<wmma::matrix_a, n_heads, tile_n, tile_k, half, wmma::row_major> q_frag;
     wmma::fragment<wmma::matrix_b, n_heads, tile_n, tile_k, half, wmma::col_major> k_frag;
@@ -486,10 +506,12 @@ static __global__ void solokv_score_int4_tile_kernel(
     for (int d0 = 0; d0 < d_rot + d_abs; d0 += tile_k) {
         const bool rotary = d0 < d_rot;
         const int d_tile = rotary ? d0 : d0 - d_rot;
-        const uint8_t * q = rotary ? qr : qt;
-        const size_t q_stride = rotary ? qr_nb1 : qt_nb1;
-        for (int i = lane; i < n_heads * tile_k; i += WARP_SIZE) {
-            q_tile[i] = __float2half_rn(reinterpret_cast<const float *>(q + (i / tile_k) * q_stride)[d_tile + i % tile_k]);
+        if constexpr (!packed_q) {
+            const uint8_t * q = rotary ? qr : qt;
+            const size_t q_stride = rotary ? qr_nb1 : qt_nb1;
+            for (int i = lane; i < n_heads * tile_k; i += WARP_SIZE) {
+                q_tile[i] = __float2half_rn(reinterpret_cast<const float *>(q + (i / tile_k) * q_stride)[d_tile + i % tile_k]);
+            }
         }
         for (int i = lane; i < tile_n * tile_k; i += WARP_SIZE) {
             const int32_t selected = cells[i / tile_k];
@@ -506,7 +528,13 @@ static __global__ void solokv_score_int4_tile_kernel(
             k_tile[i] = __float2half_rn(value);
         }
         __syncwarp();
-        wmma::load_matrix_sync(q_frag, q_tile, tile_k);
+        if constexpr (packed_q) {
+            const int width = d_rot + d_abs;
+            const int64_t head = (g * gridDim.y + tok) * n_heads;
+            wmma::load_matrix_sync(q_frag, q_half + head * width + d0, width);
+        } else {
+            wmma::load_matrix_sync(q_frag, q_tile, tile_k);
+        }
         wmma::load_matrix_sync(k_frag, k_tile, tile_k);
         wmma::mma_sync(acc, q_frag, k_frag, acc);
         if (d0 == d_rot - tile_k) {
@@ -878,13 +906,28 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                 ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
             constexpr int block_cols = SOLOKV_SCORE_TILE * SOLOKV_SCORE_WARPS;
             const dim3 tiles((n_out + block_cols - 1) / block_cols, n_tokens, g_cnt);
-            solokv_score_int4_tile_kernel<<<tiles, SOLOKV_SCORE_WARPS * WARP_SIZE, 0, ctx.stream()>>>(
-                static_cast<const uint8_t *>(kv_buf->data),
-                static_cast<const float *>(q_rot->data),
-                static_cast<const float *>(q_tilde->data),
-                static_cast<const int32_t *>(sel_cells->data), rope_cache.get(), static_cast<float *>(dst->data),
-                n_kv, n_out, kv_buf->nb[1], q_rot->nb[1], q_rot->nb[2], q_tilde->nb[1], q_tilde->nb[2],
-                dst->nb[1], dst->nb[2], d_abs, off_ca, off_cas, kq_scale);
+            const auto launch_tile = [&](auto packed, const half * q_half) {
+                solokv_score_int4_tile_kernel<decltype(packed)::value><<<tiles, SOLOKV_SCORE_WARPS * WARP_SIZE, 0, ctx.stream()>>>(
+                    static_cast<const uint8_t *>(kv_buf->data),
+                    static_cast<const float *>(q_rot->data),
+                    static_cast<const float *>(q_tilde->data),
+                    static_cast<const int32_t *>(sel_cells->data), rope_cache.get(), q_half, static_cast<float *>(dst->data),
+                    n_kv, n_out, kv_buf->nb[1], q_rot->nb[1], q_rot->nb[2], q_tilde->nb[1], q_tilde->nb[2],
+                    dst->nb[1], dst->nb[2], d_abs, off_ca, off_cas, kq_scale);
+            };
+            static const bool pack_q = std::getenv("GGML_CUDA_SOLOKV_NO_PACKED_SCORE_Q") == nullptr;
+            const size_t q_elements = (size_t) (d_rot + d_abs) * n_tokens * n_rep * g_cnt;
+            if (pack_q && n_out >= 128 && q_elements <= 8 * 1024 * 1024) {
+                constexpr int pack_block = 256;
+                const dim3 pack_grid((d_rot + d_abs + pack_block - 1) / pack_block, n_tokens * n_rep, g_cnt);
+                ggml_cuda_pool_alloc<half> q_half(ctx.pool(), q_elements);
+                solokv_score_pack_q_kernel<<<pack_grid, pack_block, 0, ctx.stream()>>>(
+                    static_cast<const uint8_t *>(q_rot->data), static_cast<const uint8_t *>(q_tilde->data), q_half.get(),
+                    q_rot->nb[1], q_rot->nb[2], q_tilde->nb[1], q_tilde->nb[2], d_abs);
+                launch_tile(std::true_type{}, q_half.get());
+            } else {
+                launch_tile(std::false_type{}, nullptr);
+            }
             return;
         }
 #endif
