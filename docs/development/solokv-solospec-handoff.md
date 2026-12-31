@@ -2,14 +2,15 @@
 
 ## Branch and Commit State
 
-- Base: `origin/development` (`e8daa97`)
-- Branch `solokv` (branched off `development`):
-  - `0eef0e0` - SoloKV Phase 1+2: sidecar converter, GGUF loader, single-slot shared KV cache, graph-op MVP
-  - `f4a6a9d` - SoloKV Phase 3: fused `GGML_OP_SOLOKV_{PACK,SCORE,PV}` ops across CPU, CUDA, Vulkan, and meta-backend
-- Branch `solospec` (branched off `solokv` at `f4a6a9d`):
-  - `4a817b9` - SoloSpec Phase 1: two-pass LoRA self-speculation MVP (`draft-solospec`)
-  - `72fe2ec` - SoloKV + SoloSpec joint optimizations #1-#4 (bidirectional `curr_mask`, draft write skip, `loras_reserved` toggle fix, token-tiled `solokv_score` and multi-head `solokv_pv`)
-  - `b909b07` - SoloSpec Phase 2: verifier prediction carry, GGUF adapter metadata auto-detection, and PEFT converter updates
+- Base: `origin/development` (`54f0ef9`, includes merged SoloKV `0eef0e0` and `f4a6a9d` plus subsequent Qwen4/SoloKV/top-k updates)
+- Branch `solospec` (rebased onto `origin/development` at `54f0ef9`):
+  - `a2bc85a` - SoloSpec Phase 1: two-pass LoRA self-speculation MVP (`draft-solospec`)
+  - `90ed1e6` - SoloKV + SoloSpec joint optimizations #1-#4 (bidirectional `curr_mask`, draft write skip, `loras_reserved` toggle fix, Vulkan block-decode `solokv_score`/`solokv_pv`; CUDA `solokv.cu` kept `origin/development` version)
+  - `01aaa3f` - SoloSpec Phase 2: verifier prediction carry, GGUF adapter metadata auto-detection, and PEFT converter updates
+  - `e66abac` - Initial SoloKV and SoloSpec handoff notes
+  - `0cc5c2a` - CUDA PDL launch and `ggml_cuda_pdl_sync` / `ggml_cuda_pdl_lc` on all SoloKV kernels (`solokv.cu`) and `dsv4_hc_pre_q8` (`dsv4-hc.cu`)
+  - `068a6a4` - Explicit-rounding FMA (`__fmul_rn`/`__fmaf_rn`) in `gated_delta_net.cu` replay and recurrence loops
+  - `ec1c205` - Single-CTA deterministic radix top-k (`top_k_radix_single_cta`, opt-out via `GGML_CUDA_TOP_K_NO_SINGLE_CTA=1`) and PDL in `top-k.cu`
 
 ## What Was Implemented
 
@@ -19,15 +20,20 @@
 - Fused ops `GGML_OP_SOLOKV_PACK`, `GGML_OP_SOLOKV_SCORE`, and `GGML_OP_SOLOKV_PV` across:
   - `ggml/src/ggml.c`, `ggml/include/ggml.h`, `ggml/src/ggml-backend-meta.cpp` (tensor split)
   - CPU: `ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cpu/ops.cpp`
-  - CUDA: `ggml/src/ggml-cuda/solokv.cu`, `ggml/src/ggml-cuda/solokv.cuh`, `ggml/src/ggml-cuda/ggml-cuda.cu`
+  - CUDA: `ggml/src/ggml-cuda/solokv.cu`, `ggml/src/ggml-cuda/solokv.cuh`, `ggml/src/ggml-cuda/ggml-cuda.cu` (uses `origin/development`'s F16 rotary cache, prepacked F16 score queries, Tensor Core INT4 score/PV, and split-K grouped PV, now launched via `ggml_cuda_kernel_launch` with PDL enabled)
   - Vulkan: `ggml/src/ggml-vulkan/vulkan-shaders/solokv_{pack,score,pv}.comp`, `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h`, `ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp`
-- Block-decode kernel optimizations in CUDA and Vulkan:
+- Block-decode kernel optimizations in Vulkan:
   - `solokv_score`: `tok_tile = 8` for dense and `1` for sparse (`sel_cells`), sharing each decoded `C_abs[cell]` load across up to `MAX_CHUNK = 16` `(tok, rep)` query vectors.
   - `solokv_pv`: dispatches `grid.y = n_tokens` and chunks `HEAD_CHUNK = 8` rep heads per `C_abs[cell]` decode (skipping cells where all chunk weights are `0.0`).
 - Joint SoloKV + SoloSpec graph integration in `src/llama-kv-cache.{h,cpp}` and `src/models/qwen4exp.cpp`:
-  - `set_input_solokv(..., bool causal_attn)` writes `curr_mask = 0.0f` for bidirectional draft passes (`!causal_attn`).
+  - `set_input_solokv(..., bool causal_attn)` writes `curr_mask = 0.0f` for bidirectional draft passes (`!causal_attn`) while preserving `origin/development` tree mask checks.
   - `llm_graph_input_solokv` tracks `causal_attn` and checks it in `can_reuse`.
   - `solokv_write = use_solokv && cparams.causal_attn` skips the 10-layer `ek_rope`/`ek_nope`/`ev` encode GEMMs and `ggml_solokv_pack` commit during bidirectional draft passes.
+
+### CUDA Ports (inspired by chi2liu/gguflash)
+- PDL discipline (`ggml/src/ggml-cuda/solokv.cu`, `ggml/src/ggml-cuda/dsv4-hc.cu`): switched all SoloKV kernel launches to `ggml_cuda_kernel_launch` and added `ggml_cuda_pdl_lc()` / `ggml_cuda_pdl_sync()` to all 8 SoloKV kernels and `dsv4_hc_pre_q8`.
+- Explicit-FMA determinism (`ggml/src/ggml-cuda/gated_delta_net.cu`): added `gdn_mul` (`__fmul_rn`) and `gdn_fma` (`__fmaf_rn`) across both `replay` and main `!KDA`/`KDA` recurrence loops so `ptxas` cannot contract them differently.
+- Single-CTA deterministic radix top-k (`ggml/src/ggml-cuda/top-k.cu`): added `top_k_radix_single_cta` (4-pass 8-bit radix + single-pass warp-ballot ascending gather with no global scratch, active for `ncols <= 16384`, opt-out via `GGML_CUDA_TOP_K_NO_SINGLE_CTA=1`) and enabled PDL across all radix top-k kernels.
 
 ### SoloSpec
 - `draft-solospec` speculative decoding type running on `ctx_tgt` (no `--model-draft` required; `manages_draft_kv() == true`, rollback budget accounted in `need_n_rs_seq()`).
@@ -35,6 +41,7 @@
   - Draft pass: enables LoRA adapter and sets `causal_attn = false`, runs `llama_process` on `[id_last, slot_1..slot_n]`, reads draft argmax with mask token suppressed, rolls back tentative state via `llama_memory_seq_rm`, and restores `causal_attn` and LoRA-off state.
   - Verify pass: runs causally with LoRA disabled on `ctx_tgt`.
 - `loras_reserved` / `loras_reserved_max` tracking in `src/llama-context.{h,cpp}` so toggling an already-reserved LoRA adapter on/off no longer forces `sched_need_reserve = true` and device `synchronize()`.
+- `solokv_lora` graph cache in `src/llama-context.cpp`: when SoloKV and LoRA are both present (`!loras_reserved.empty() || !loras->empty()`), allows `ubatch.n_tokens <= 32` (vs `8` without LoRA) and reserves `max_cache_slots = 2` (vs `1`).
 - Hard-token verifier prediction carry:
   - `common_speculative_record_verify_logits` (`common/speculative.{h,cpp}`), called right before `common_speculative_accept` in `tools/server/server-context.cpp` and `examples/speculative-simple/speculative-simple.cpp`.
   - Captures masked-suppressed argmax verifier tokens for rejected rows `j = n_accepted + 1 .. n_batch - 2` (matching `NVlabs/SoloSpec` `arms.py` slot indexing) and seeds the next draft block's slots `1..` when `carry_pos0 == dp.pos0`.
@@ -94,7 +101,12 @@ python3 convert_lora_to_gguf.py path/to/peft_adapter \
 - `./build/bin/llama-cli --help` confirms all SoloSpec flags and `draft-solospec`
 
 ### Not Yet Verified (requires GPU and Python ML packages)
-1. CUDA build (`-DGGML_CUDA=ON`): compile `ggml/src/ggml-cuda/solokv.cu`, run `test-solokv`, and test live multi-GPU `-sm tensor` inference.
+1. CUDA build (`-DGGML_CUDA=ON`):
+   - Compile `ggml/src/ggml-cuda/solokv.cu`, `dsv4-hc.cu`, `gated_delta_net.cu`, and `top-k.cu`.
+   - Run `test-solokv` and `test-solospec` (with default PDL and with `GGML_CUDA_PDL=0`).
+   - Run `test-backend-ops -o TOP_K` (both default single-CTA path and `GGML_CUDA_TOP_K_NO_SINGLE_CTA=1`).
+   - Run `test-backend-ops -o GATED_DELTA_NET` (verify replay vs recurrence parity).
+   - Test live multi-GPU `-sm tensor` inference.
 2. Vulkan build (`-DGGML_VULKAN=ON`): compile `solokv_{pack,score,pv}.comp` with `glslc`, run `test-solokv`, and test live single-GPU RTX 3090 inference.
 3. End-to-end converter runs for `tools/solokv/convert_solokv_to_gguf.py` and `convert_lora_to_gguf.py` with `numpy`/`torch`/`safetensors` and real checkpoints.
 4. Live greedy AR vs two-pass SoloSpec token-ID equivalence check (`--temp 0`) on a real target model + SoloSpec LoRA adapter, plus combined SoloKV + SoloSpec run.
