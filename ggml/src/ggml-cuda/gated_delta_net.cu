@@ -11,6 +11,23 @@
 
 constexpr int gdn_cols_per_warp = 4;
 
+// explicit rounding stops ptxas from contracting replay and recurrence loops differently
+static __device__ __forceinline__ float gdn_mul(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fmul_rn(a, b);
+#else
+    return a * b;
+#endif
+}
+
+static __device__ __forceinline__ float gdn_fma(float a, float b, float c) {
+#if defined(__CUDA_ARCH__)
+    return __fmaf_rn(a, b, c);
+#else
+    return fmaf(a, b, c);
+#endif
+}
+
 // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
 struct gdn_replay_args {
     const float *   pk;    // [S_v, H_k, n_pend, n_seqs]
@@ -133,24 +150,37 @@ gated_delta_net_cuda(const T *     q,
                 k_reg[r] = k_t[r * lanes_per_col + lane_in_col];
             }
 
-            float g_reg[rows_per_lane];
+            // same update and rounding as the main loop, without the attention output
+            if constexpr (!KDA) {
+                const float g_val = expf(g_t[0]);
+                float kv_shard = 0.0f;
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                g_reg[r] = expf(KDA ? g_t[r * lanes_per_col + lane_in_col] : g_t[0]);
-            }
-
-            // same update as below, without the attention output
-            float kv_shard = 0.0f;
+                for (int r = 0; r < rows_per_lane; r++) {
+                    kv_shard = gdn_fma(s_shard[r], k_reg[r], kv_shard);
+                }
+                const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+                const float delta_col = gdn_mul(gdn_fma(-g_val, kv_col, v_col), beta_val);
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                kv_shard += (KDA ? g_reg[r] : 1.0f) * s_shard[r] * k_reg[r];
-            }
-            const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
-            const float delta_col = (v_col - (KDA ? 1.0f : g_reg[0]) * kv_col) * beta_val;
-
+                for (int r = 0; r < rows_per_lane; r++) {
+                    s_shard[r] = gdn_fma(k_reg[r], delta_col, gdn_mul(g_val, s_shard[r]));
+                }
+            } else {
+                float g_reg[rows_per_lane];
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                s_shard[r] = g_reg[r] * s_shard[r] + k_reg[r] * delta_col;
+                for (int r = 0; r < rows_per_lane; r++) {
+                    g_reg[r] = expf(g_t[r * lanes_per_col + lane_in_col]);
+                }
+                float kv_shard = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    kv_shard = gdn_fma(gdn_mul(g_reg[r], s_shard[r]), k_reg[r], kv_shard);
+                }
+                const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+                const float delta_col = gdn_mul(v_col - kv_col, beta_val);
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    s_shard[r] = gdn_fma(k_reg[r], delta_col, gdn_mul(g_reg[r], s_shard[r]));
+                }
             }
         }
 
@@ -235,20 +265,21 @@ gated_delta_net_cuda(const T *     q,
             float kv_shard = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                kv_shard += s_shard[r] * k_reg[r];
+                kv_shard = gdn_fma(s_shard[r], k_reg[r], kv_shard);
             }
             float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
 
             // delta[col] = (v[col] - g * kv[col]) * beta
-            float delta_col = (ggml_cuda_cast<float>(v_t[col]) - g_val * kv_col) * beta_val;
+            const float v_col = ggml_cuda_cast<float>(v_t[col]);
+            float delta_col = gdn_mul(gdn_fma(-g_val, kv_col, v_col), beta_val);
 
             // fused: S[i][col] = g * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
             float attn_partial = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                s_shard[r]  = g_val * s_shard[r] + k_reg[r] * delta_col;
-                attn_partial += s_shard[r] * q_reg[r];
+                s_shard[r]   = gdn_fma(k_reg[r], delta_col, gdn_mul(g_val, s_shard[r]));
+                attn_partial = gdn_fma(s_shard[r], q_reg[r], attn_partial);
             }
 
             float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
@@ -268,21 +299,21 @@ gated_delta_net_cuda(const T *     q,
             float kv_shard = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                kv_shard += g_reg[r] * s_shard[r] * k_reg[r];
+                kv_shard = gdn_fma(gdn_mul(g_reg[r], s_shard[r]), k_reg[r], kv_shard);
             }
 
             float kv_col = warp_reduce_sum<lanes_per_col>(kv_shard);
 
             // delta[col] = (v[col] - kv[col]) * beta
-            float delta_col = (ggml_cuda_cast<float>(v_t[col]) - kv_col) * beta_val;
+            float delta_col = gdn_mul(ggml_cuda_cast<float>(v_t[col]) - kv_col, beta_val);
 
             // fused: S[i][col] = g[i] * S[i][col] + k[i] * delta[col]
             // attn[col] = (S^T @ q)[col] = sum_i S[i][col] * q[i]
             float attn_partial = 0.0f;
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                s_shard[r]  = g_reg[r] * s_shard[r] + k_reg[r] * delta_col;
-                attn_partial += s_shard[r] * q_reg[r];
+                s_shard[r]   = gdn_fma(k_reg[r], delta_col, gdn_mul(g_reg[r], s_shard[r]));
+                attn_partial = gdn_fma(s_shard[r], q_reg[r], attn_partial);
             }
 
             float attn_col = warp_reduce_sum<lanes_per_col, true>(attn_partial);
