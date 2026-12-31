@@ -479,12 +479,6 @@ llama_context::llama_context(
         const char * LLAMA_GRAPH_REUSE_DISABLE = getenv("LLAMA_GRAPH_REUSE_DISABLE");
         graph_reuse_disable = LLAMA_GRAPH_REUSE_DISABLE ? (atoi(LLAMA_GRAPH_REUSE_DISABLE) != 0) : graph_reuse_disable;
 
-        if (hparams.is_solokv() && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
-                cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
-            // A reused SoloKV target graph can access stale tensor-split buffers.
-            graph_reuse_disable = true;
-        }
-
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
         }
@@ -1332,10 +1326,12 @@ void llama_context::sched_reserve() {
                             std::all_of(sampling.samplers.begin(), sampling.samplers.end(), [](const auto & entry) {
                                 return llama_sampler_backend_can_cache_graph(entry.second);
                             });
+        const bool solokv = has_meta && model.hparams.is_solokv() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                            cparams.n_seq_max == 1;
         // other split modes use graph_slots
         gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel && tensor_split &&
-                           (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp || gf_cache_muse) &&
-                           (gf_cache_meta_mtp || gf_cache_muse || total_compute_bytes <= (size_t) 96 * 1024 * 1024);
+                           (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp || gf_cache_muse || solokv) &&
+                           (gf_cache_meta_mtp || gf_cache_muse || solokv || total_compute_bytes <= (size_t) 96 * 1024 * 1024);
         gf_cache_meta = gf_cache_enabled && has_meta;
     }
 
@@ -2459,8 +2455,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     llm_graph_result * res = nullptr;
 
-    // Keep prompt batches and short tails on the primary scheduler.
-    const bool cache_shape = gf_cache_muse ? (ubatch.n_tokens == 8 || ubatch.n_tokens == 16) && n_outputs == ubatch.n_tokens :
+    const bool solokv = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+                        model.hparams.is_solokv() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+    // Keep prompt batches on the primary scheduler.
+    const bool cache_shape = solokv ? ubatch.n_tokens <= 8 && n_outputs == ubatch.n_tokens :
+                             gf_cache_muse ? (ubatch.n_tokens == 8 || ubatch.n_tokens == 16) && n_outputs == ubatch.n_tokens :
                              !gf_cache_meta_mtp || ubatch.n_tokens <= 16;
     if (gf_cache_enabled && !graph_reuse_disable && cache_shape) {
         const auto gparams_key = graph_params(nullptr, ubatch, mctx, gtype, skip_loop_pp);
@@ -2479,7 +2478,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             n_reused++;
         } else {
             // DFlash injects any number of accepted rows, and each count is a graph of its own
-            size_t max_cache_slots = gf_cache_muse ? 2 : gf_cache_meta_mtp ? 12 : model.arch == LLM_ARCH_DFLASH ? 20 : 6;
+            size_t max_cache_slots = solokv ? 1 : gf_cache_muse ? 2 : gf_cache_meta_mtp ? 12 : model.arch == LLM_ARCH_DFLASH ? 20 : 6;
             if (gf_cache_meta_mtp && !gf_cache.empty() && gf_cache.size() < max_cache_slots) {
                 static const size_t budget = []() -> size_t {
                     const char * mib = std::getenv("LLAMA_META_MTP_CACHE_MIB");
@@ -2509,7 +2508,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             graph_cache_slot * target = nullptr;
             if (gf_cache.size() < max_cache_slots) {
-                const bool need_own_sched = gf_cache_muse || gf_cache_meta_mtp || !gf_cache.empty();
+                // The SoloKV verifier owns its split tensors and scratch independently of prefill.
+                const bool need_own_sched = solokv || gf_cache_muse || gf_cache_meta_mtp || !gf_cache.empty();
                 gf_cache.emplace_back();
                 target = &gf_cache.back();
                 target->res = std::make_unique<llm_graph_result>(graph_max_nodes());
@@ -2556,10 +2556,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             target->meta_storage.reset(gf_cache_meta ? ggml_backend_meta_graph_storage_new() : nullptr);
             const bool alloc_ok = target->meta_storage ? ggml_backend_meta_sched_alloc_graph(target_sched, gf, target->meta_storage.get()) :
                                                         ggml_backend_sched_alloc_graph(target_sched, gf);
-            if (!alloc_ok && gf_cache_muse) {
-                LLAMA_LOG_WARN("%s: disabling Muse graph cache after allocation failure\n", __func__);
+            if (!alloc_ok && (gf_cache_muse || solokv)) {
+                LLAMA_LOG_WARN("%s: disabling %s graph cache after allocation failure\n", __func__, solokv ? "SoloKV" : "Muse");
                 gf_cache_reset();
-                gf_cache_muse_failed = true;
+                gf_cache_muse_failed |= gf_cache_muse;
                 gf_cache_muse = gf_cache_enabled = gf_cache_meta = false;
                 gf_res_prev_active = nullptr;
             } else if (!alloc_ok) {
@@ -2592,7 +2592,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const auto gparams = graph_params(res, ubatch, mctx, gtype, skip_loop_pp);
 
         // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-        if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+        if (!solokv && !graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
             //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
             n_reused++;
         } else {
