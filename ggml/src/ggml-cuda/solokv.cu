@@ -575,7 +575,7 @@ static __global__ void solokv_prepare_rope_f16_kernel(
 
 static constexpr int SOLOKV_ROPE_HASH_MASK = 16383;
 
-template<bool use_lookup, bool first_tok = false>
+template<bool use_lookup, bool first_tok = false, bool pack_q = false>
 static __global__ void solokv_prepare_rope_sel_f16_kernel(
         const uint8_t * __restrict__ kv_buf,
         const void    * __restrict__ dk_rope,
@@ -596,7 +596,38 @@ static __global__ void solokv_prepare_rope_sel_f16_kernel(
         int32_t sec0,
         int32_t sec1,
         int32_t sec2,
-        int32_t rope_mode) {
+        int32_t rope_mode,
+        const uint8_t * __restrict__ q_rot = nullptr,
+        const uint8_t * __restrict__ q_tilde = nullptr,
+        half          * __restrict__ q_half = nullptr,
+        size_t  qr_nb1 = 0, size_t qr_nb2 = 0,
+        size_t  qt_nb1 = 0, size_t qt_nb2 = 0,
+        int32_t d_abs = 0,
+        float   kq_scale = 0.0f,
+        uint32_t sel_blocks = 0,
+        int32_t n_rep = 0) {
+    if constexpr (pack_q) {
+        // Pack queries in separate thread blocks alongside rotary preparation to drop one launch boundary.
+        if (blockIdx.x >= sel_blocks) {
+            constexpr int d_rot = 64;
+            const int width = d_rot + d_abs;
+            const uint32_t pack_x = (uint32_t) ((width + blockDim.x - 1) / blockDim.x);
+            const uint32_t pi = blockIdx.x - sel_blocks;
+            const int64_t head = first_tok
+                ? (int64_t) (pi / pack_x)
+                : (int64_t) blockIdx.y * n_rep + (int64_t) (pi / pack_x);
+            const int d = (int) (pi % pack_x) * blockDim.x + threadIdx.x;
+            const int64_t n_heads = n_tokens * n_rep;
+            if (head < n_heads && d < width) {
+                const int64_t g = blockIdx.z;
+                const float value = d < d_rot ?
+                    reinterpret_cast<const float *>(q_rot + g * qr_nb2 + head * qr_nb1)[d] * kq_scale :
+                    reinterpret_cast<const float *>(q_tilde + g * qt_nb2 + head * qt_nb1)[d - d_rot];
+                q_half[(g * n_heads + head) * width + d] = __float2half_rn(value);
+            }
+            return;
+        }
+    }
     constexpr int warps = 8;
     __shared__ half2 dk_s[64][33];
 
@@ -1985,40 +2016,61 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         ggml_cuda_pool_alloc<half> rope_sel(ctx.pool(), (size_t) g_cnt * n_sel_tot * d_rot);
         ggml_cuda_pool_alloc<int32_t> rope_idx(ctx.pool());
         ggml_cuda_pool_alloc<uint32_t> hash_slot(ctx.pool());
+        ggml_cuda_pool_alloc<half> q_half(ctx.pool());
         static const int lookup_override = [] {
             const char * value = std::getenv("GGML_CUDA_SOLOKV_VERIFY_ROPE_LOOKUP");
             return value ? int(std::atoi(value) != 0) : -1;
         }();
         const bool use_lookup = lookup_override < 0 ? n_tokens > 2 : lookup_override != 0;
 
+        static const bool fuse_pack_q = std::getenv("GGML_CUDA_SOLOKV_NO_FUSE_PACK_Q") == nullptr;
+        constexpr int pack_block = 256;
+        const uint32_t pack_x = (uint32_t) ((d_rot + d_abs + pack_block - 1) / pack_block);
+
         constexpr int rope_warps = 8;
         const uint32_t sel_blocks = (uint32_t) ((n_out + rope_warps - 1) / rope_warps);
-        const auto prepare = [&](auto lookup, auto first, uint32_t tokens) {
-            const dim3 grid(sel_blocks, tokens, (uint32_t) g_cnt);
-            solokv_prepare_rope_sel_f16_kernel<decltype(lookup)::value, decltype(first)::value>
+        const auto prepare = [&](auto lookup, auto first, auto do_pack, uint32_t tokens) {
+            const uint32_t extra_x = decltype(do_pack)::value
+                ? (decltype(first)::value ? pack_x * (uint32_t) (n_tokens * n_rep) : pack_x * (uint32_t) n_rep)
+                : 0u;
+            const dim3 grid(sel_blocks + extra_x, tokens, (uint32_t) g_cnt);
+            solokv_prepare_rope_sel_f16_kernel<decltype(lookup)::value, decltype(first)::value, decltype(do_pack)::value>
                 <<<grid, rope_warps * WARP_SIZE, 0, ctx.stream()>>>(
                     static_cast<const uint8_t *>(kv_buf->data), dk_rope->data,
                     static_cast<const int32_t *>(kv_pos->data), static_cast<const int32_t *>(sel_cells->data),
                     rope_sel.get(), rope_idx.get(), hash_slot.get(),
                     n_kv, n_out, n_tokens, kv_pos->ne[0] / n_kv, kv_buf->nb[1], dk_rope->nb[1], dk_rope->nb[2],
-                    off_cr, off_crs, frequencies, sec0, sec1, sec2, rope_mode);
+                    off_cr, off_crs, frequencies, sec0, sec1, sec2, rope_mode,
+                    static_cast<const uint8_t *>(q_rot->data), static_cast<const uint8_t *>(q_tilde->data), q_half.get(),
+                    q_rot->nb[1], q_rot->nb[2], q_tilde->nb[1], q_tilde->nb[2], d_abs, kq_scale, sel_blocks, n_rep);
         };
         if (use_lookup) {
             rope_idx.alloc(n_sel_tot);
             hash_slot.alloc(SOLOKV_ROPE_HASH_MASK + 1);
+            // Allocate q_half last to match reverse destruction order in ggml_cuda_pool.
+            q_half.alloc(q_elements);
             CUDA_CHECK(cudaMemsetAsync(hash_slot.get(), 0xFF, (SOLOKV_ROPE_HASH_MASK + 1) * sizeof(uint32_t), ctx.stream()));
-            prepare(std::true_type{}, std::true_type{}, 1);
-            prepare(std::true_type{}, std::false_type{}, (uint32_t) (n_tokens - 1));
+            if (fuse_pack_q) {
+                prepare(std::true_type{}, std::true_type{}, std::true_type{}, 1);
+            } else {
+                prepare(std::true_type{}, std::true_type{}, std::false_type{}, 1);
+            }
+            prepare(std::true_type{}, std::false_type{}, std::false_type{}, (uint32_t) (n_tokens - 1));
         } else {
-            prepare(std::false_type{}, std::false_type{}, (uint32_t) n_tokens);
+            q_half.alloc(q_elements);
+            if (fuse_pack_q) {
+                prepare(std::false_type{}, std::false_type{}, std::true_type{}, (uint32_t) n_tokens);
+            } else {
+                prepare(std::false_type{}, std::false_type{}, std::false_type{}, (uint32_t) n_tokens);
+            }
         }
 
-        constexpr int pack_block = 256;
-        const dim3 pack_grid((d_rot + d_abs + pack_block - 1) / pack_block, n_tokens * n_rep, g_cnt);
-        ggml_cuda_pool_alloc<half> q_half(ctx.pool(), q_elements);
-        solokv_score_pack_q_kernel<<<pack_grid, pack_block, 0, ctx.stream()>>>(
-            static_cast<const uint8_t *>(q_rot->data), static_cast<const uint8_t *>(q_tilde->data), q_half.get(),
-            q_rot->nb[1], q_rot->nb[2], q_tilde->nb[1], q_tilde->nb[2], d_abs, kq_scale);
+        if (!fuse_pack_q) {
+            const dim3 pack_grid(pack_x, n_tokens * n_rep, g_cnt);
+            solokv_score_pack_q_kernel<<<pack_grid, pack_block, 0, ctx.stream()>>>(
+                static_cast<const uint8_t *>(q_rot->data), static_cast<const uint8_t *>(q_tilde->data), q_half.get(),
+                q_rot->nb[1], q_rot->nb[2], q_tilde->nb[1], q_tilde->nb[2], d_abs, kq_scale);
+        }
 
         constexpr int block_cols = SOLOKV_SCORE_TILE * SOLOKV_SCORE_WARPS;
         const dim3 tiles((n_out + block_cols - 1) / block_cols, n_tokens, g_cnt);
