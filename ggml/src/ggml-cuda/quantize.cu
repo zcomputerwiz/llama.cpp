@@ -964,6 +964,101 @@ static __global__ void quantize_mmq_few_id_q8_1(
     quantize_mmq_few_store<ds_layout, false>(xi, yg, i0 % QK_K, r % MMQ_FEW_NCOLS);
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+// Direct counter table for n_experts <= 256 and <= 64 entries: replaces hash/atomicCAS probing with one atomicAdd per entry.
+template <typename src_t, mmq_q8_1_ds_layout ds_layout, ggml_type type_dst>
+static __global__ void quantize_mmq_few_id_q8_1_cnt256(
+        const src_t * x_ptr, const int32_t * ids, void * vy_ptr, int * pairs, const int64_t ne00, const int64_t s11, const int64_t s12,
+        const int ne11, const int n_experts, const uint3 n_expert_used, const int64_t si1, const int npairs_max,
+        ggml_cuda_float_type_t<type_dst> * dst, const int nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
+    constexpr int nwarps = CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE;
+    __shared__ uint32_t cnt[256];
+    __shared__ int2 partial[nwarps];
+
+    ggml_cuda_pdl_lc();
+    const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
+    int4        * GGML_CUDA_RESTRICT vy = (int4 *) vy_ptr;
+    ggml_cuda_pdl_sync();
+
+    const int nentries = gridDim.x;
+    const uint2 ts = fast_div_modulo(blockIdx.x, n_expert_used);
+    const int it = ts.x;
+    const int is = ts.y;
+    const int e_raw = ids[it*si1 + is];
+    const int e = e_raw >= 0 && e_raw < n_experts ? e_raw : -1;
+    const int64_t i0 = ((int64_t) blockDim.x*blockIdx.y + threadIdx.x)*4;
+    const float4 xi = e >= 0 && i0 < ne00 ? quantize_load4(x + it*s12 + (is % ne11)*s11 + i0, 0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    int ej = -1;
+    if ((int) threadIdx.x < nentries) {
+        const uint2 jts = fast_div_modulo(threadIdx.x, n_expert_used);
+        const int ex = ids[jts.x*si1 + jts.y];
+        ej = ex >= 0 && ex < n_experts ? ex : -1;
+    }
+
+    cnt[threadIdx.x] = 0u;
+    cnt[threadIdx.x + CUDA_QUANTIZE_BLOCK_SIZE_MMQ] = 0u;
+    __syncthreads();
+
+    int rank_count = 0;
+    if (ej >= 0) {
+        atomicAdd(&cnt[ej], 1u);
+        rank_count = ej == e ? (1 << 16) + (threadIdx.x < blockIdx.x) : 0;
+    }
+    __syncthreads();
+
+    const int v0 = (int) cnt[threadIdx.x];
+    const int v1 = (int) cnt[threadIdx.x + CUDA_QUANTIZE_BLOCK_SIZE_MMQ];
+    const int np0 = v0 > 0 ? (v0 + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS : 0;
+    const int np1 = v1 > 0 ? (v1 + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS : 0;
+    const int below_all = ((np0 + np1) << 16) + ((int) threadIdx.x < e ? np0 : 0) + ((int) threadIdx.x + CUDA_QUANTIZE_BLOCK_SIZE_MMQ < e ? np1 : 0);
+
+    int2 sums = make_int2(warp_reduce_sum(below_all), warp_reduce_sum(rank_count));
+    if (threadIdx.x % WARP_SIZE == 0) {
+        partial[threadIdx.x / WARP_SIZE] = sums;
+    }
+    __syncthreads();
+    sums = partial[0];
+#pragma unroll
+    for (int w = 1; w < nwarps; ++w) {
+        sums.x += partial[w].x;
+        sums.y += partial[w].y;
+    }
+    const int below    = sums.x & 0xFFFF;
+    const int npairs   = sums.x >> 16;
+    const int r        = sums.y & 0xFFFF;
+    const int count    = sums.y >> 16;
+    const int pair_idx = below + r/MMQ_FEW_NCOLS;
+
+    if (blockIdx.y == 0 && threadIdx.x == 0) {
+        if (e >= 0) {
+            int * pair = pairs + pair_idx*MMQ_FEW_PAIR_INTS;
+            pair[2 + r % MMQ_FEW_NCOLS] = blockIdx.x;
+            if (r % MMQ_FEW_NCOLS == 0) {
+                pair[0] = e;
+                pair[1] = min(count - r, MMQ_FEW_NCOLS);
+            }
+        }
+        if (npairs + (int) blockIdx.x < npairs_max) {
+            pairs[(npairs + blockIdx.x)*MMQ_FEW_PAIR_INTS + 1] = 0;
+        }
+    }
+
+    if (e < 0 && blockIdx.y == 0 && dst) {
+        dst_t * dst_row = dst + it*stride_col_dst + is*stride_channel_dst;
+        for (int i = threadIdx.x; i < nrows_dst; i += blockDim.x) {
+            dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
+        }
+    }
+    if (e < 0 || i0 >= ne00) {
+        return;
+    }
+    int4 * yg = vy + (int64_t(pair_idx)*(ne00/QK_K) + i0/QK_K)*MMQ_FEW_Q8_1_INT4;
+    quantize_mmq_few_store<ds_layout, false>(xi, yg, i0 % QK_K, r % MMQ_FEW_NCOLS);
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+
 // MUL_MAT_ID with the layout of quantize_mmq_few_id_q8_1, but the rank r of an entry is the number of earlier entries with the same expert, so repeated ids in a token are allowed.
 // Each block counts the entries per expert in a hash table in shared memory, its size does not depend on n_experts. Block (x, 0) writes the pair data of entry x.
 template <typename src_t, mmq_q8_1_ds_layout ds_layout, ggml_type type_dst>
@@ -1314,6 +1409,30 @@ static void quantize_mmq_few_id_q8_1_cuda(
     const dim3 block_size(reuse ? QK_K/4 : CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
 
     if (!reuse && quantize_mmq_few_id_use_hash(n_experts, n_expert_used, n_tokens)) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+        static const bool cnt256_enabled = std::getenv("GGML_CUDA_MOE_NO_CNT256") == nullptr;
+        if (cnt256_enabled && n_experts <= 256 && nentries <= 64 &&
+                ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_AMPERE_GA10X) {
+            static_assert(CUDA_QUANTIZE_BLOCK_SIZE_MMQ == 128, "cnt256 clears 256 slots with 128 threads");
+            const uint3 n_expert_used_fd = init_fastdiv_values(n_expert_used);
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
+            switch (ds_layout) {
+                case MMQ_Q8_1_DS_LAYOUT_D4:
+                    ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1_cnt256<src_t, MMQ_Q8_1_DS_LAYOUT_D4, type_dst>, launch_params,
+                        x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, n_expert_used_fd, si1, (int) npairs_max,
+                        dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
+                    break;
+                case MMQ_Q8_1_DS_LAYOUT_DS4:
+                    ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1_cnt256<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, type_dst>, launch_params,
+                        x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, n_expert_used_fd, si1, (int) npairs_max,
+                        dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
+                    break;
+                default:
+                    GGML_ABORT("fatal error");
+            }
+            return;
+        }
+#endif
         // at least 2 hash table slots per entry
         int table_bits = 1;
         while ((int64_t(1) << table_bits) < 2*nentries) {
