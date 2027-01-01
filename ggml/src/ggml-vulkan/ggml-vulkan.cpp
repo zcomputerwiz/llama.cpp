@@ -5314,6 +5314,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline2(device, device->pipeline_solokv_prepare_rope,        "solokv_prepare_rope",        solokv_prepare_rope_len,     solokv_prepare_rope_data,     "main", 4, sizeof(vk_op_solokv_prepare_rope_push_constants),     {1, 1, 1}, {},   1, true, true, req_sg);
             ggml_vk_create_pipeline2(device, device->pipeline_solokv_prepare_rope_sel[0], "solokv_prepare_rope_sel_0",  solokv_prepare_rope_sel_len, solokv_prepare_rope_sel_data, "main", 7, sizeof(vk_op_solokv_prepare_rope_sel_push_constants), {1, 1, 1}, {0u}, 1, true, true, req_sg);
             ggml_vk_create_pipeline2(device, device->pipeline_solokv_prepare_rope_sel[1], "solokv_prepare_rope_sel_1",  solokv_prepare_rope_sel_len, solokv_prepare_rope_sel_data, "main", 7, sizeof(vk_op_solokv_prepare_rope_sel_push_constants), {1, 1, 1}, {1u}, 1, true, true, req_sg);
+            if (device->properties.limits.maxComputeSharedMemorySize >= 26624u) {
+                ggml_vk_create_pipeline2(device, device->pipeline_solokv_prepare_rope_r192,        "solokv_prepare_rope_r192",       solokv_prepare_rope_r192_len,     solokv_prepare_rope_r192_data,     "main", 4, sizeof(vk_op_solokv_prepare_rope_push_constants),     {1, 1, 1}, {},   1, true, true, req_sg);
+                ggml_vk_create_pipeline2(device, device->pipeline_solokv_prepare_rope_sel_r192[0], "solokv_prepare_rope_sel_r192_0", solokv_prepare_rope_sel_r192_len, solokv_prepare_rope_sel_r192_data, "main", 7, sizeof(vk_op_solokv_prepare_rope_sel_push_constants), {1, 1, 1}, {0u}, 1, true, true, req_sg);
+                ggml_vk_create_pipeline2(device, device->pipeline_solokv_prepare_rope_sel_r192[1], "solokv_prepare_rope_sel_r192_1", solokv_prepare_rope_sel_r192_len, solokv_prepare_rope_sel_r192_data, "main", 7, sizeof(vk_op_solokv_prepare_rope_sel_push_constants), {1, 1, 1}, {1u}, 1, true, true, req_sg);
+            }
             ggml_vk_create_pipeline(device,  device->pipeline_solokv_pack_q,              "solokv_pack_q",              solokv_pack_q_len,           solokv_pack_q_data,           "main", 3, sizeof(vk_op_solokv_pack_q_push_constants),           {1, 1, 1}, {},   1);
             ggml_vk_create_pipeline2(device, device->pipeline_solokv_score_fast,          "solokv_score_fast",          solokv_score_fast_len,       solokv_score_fast_data,       "main", 6, sizeof(vk_op_solokv_score_fast_push_constants),       {1, 1, 1}, {0u}, 1, true, true, req_sg);
             ggml_vk_create_pipeline2(device, device->pipeline_solokv_score_fast_idx,      "solokv_score_fast_idx",      solokv_score_fast_len,       solokv_score_fast_data,       "main", 6, sizeof(vk_op_solokv_score_fast_push_constants),       {1, 1, 1}, {1u}, 1, true, true, req_sg);
@@ -15369,7 +15374,7 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
     const bool base_fast_ok = fast_score_en &&
         ctx->device->pipeline_solokv_pack_q != nullptr &&
         ctx->device->pipeline_solokv_score_fast != nullptr &&
-        r_dim == 64u && d_rot == 64u && qid_rope == 1u && qid_abs == 2u &&
+        (r_dim == 64u || r_dim == 192u) && d_rot == 64u && qid_rope == 1u && qid_abs == 2u &&
         n_rep == 8u && dk_f16 != 0u && is_split_rope && d_abs >= 64u && (d_abs % 64u) == 0u &&
         ((kv_buf->nb[1] | off_ca | off_cas) & 15u) == 0u &&
         ((off_cr | off_crs | dk_rope->nb[1] | dk_rope->nb[2]) & 3u) == 0u &&
@@ -15383,8 +15388,9 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
         CEIL_DIV(n_out, 64u) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
         (uint64_t) n_tokens * 8u <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
         g_cnt <= ctx->device->properties.limits.maxComputeWorkGroupCount[2];
+    vk_pipeline rope_pipe = (r_dim == 192u) ? ctx->device->pipeline_solokv_prepare_rope_r192 : ctx->device->pipeline_solokv_prepare_rope;
     const bool can_fast_prefill = base_fast_ok &&
-        ctx->device->pipeline_solokv_prepare_rope != nullptr &&
+        rope_pipe != nullptr &&
         n_tokens >= 16u &&
         n_kv <= (uint64_t) n_out * n_tokens / 4u &&
         rope_bytes <= 32u * 1024u * 1024u;
@@ -15407,7 +15413,7 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
                 ? ctx->device->pipeline_solokv_score_fast_f16
                 : ctx->device->pipeline_solokv_score_fast);
 
-        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_solokv_prepare_rope, 1);
+        ggml_pipeline_request_descriptor_sets(ctx, rope_pipe, 1);
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_solokv_pack_q, 1);
         ggml_pipeline_request_descriptor_sets(ctx, sc_pipe, 1);
 
@@ -15421,7 +15427,7 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
             freq_base, sec0, sec1, sec2, rope_mode,
         };
         const uint32_t rope_blocks = std::min<uint32_t>(CEIL_DIV(n_kv, 8u), 512u);
-        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_solokv_prepare_rope,
+        ggml_vk_dispatch_pipeline(ctx, subctx, rope_pipe,
             {kv_sb, ggml_vk_tensor_subbuffer(ctx, dk_rope), ggml_vk_tensor_subbuffer(ctx, kv_pos), rope_sb},
             rope_pc, {rope_blocks, 1u, g_cnt});
 
@@ -15447,10 +15453,12 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
         return;
     }
 
+    vk_pipeline rope_sel_0 = (r_dim == 192u) ? ctx->device->pipeline_solokv_prepare_rope_sel_r192[0] : ctx->device->pipeline_solokv_prepare_rope_sel[0];
+    vk_pipeline rope_sel_1 = (r_dim == 192u) ? ctx->device->pipeline_solokv_prepare_rope_sel_r192[1] : ctx->device->pipeline_solokv_prepare_rope_sel[1];
     const bool can_fast_verify = base_fast_ok &&
         has_sel != 0u &&
-        ctx->device->pipeline_solokv_prepare_rope_sel[0] != nullptr &&
-        ctx->device->pipeline_solokv_prepare_rope_sel[1] != nullptr &&
+        rope_sel_0 != nullptr &&
+        rope_sel_1 != nullptr &&
         ctx->device->pipeline_solokv_score_fast_idx != nullptr &&
         CEIL_DIV(n_out, 8u) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
         n_tokens >= 1u && n_tokens < 16u && n_out >= 128u;
@@ -15483,9 +15491,9 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
                     ? ctx->device->pipeline_solokv_score_fast_idx_f16
                     : ctx->device->pipeline_solokv_score_fast_idx);
 
-            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_solokv_prepare_rope_sel[1], 1);
+            ggml_pipeline_request_descriptor_sets(ctx, rope_sel_1, 1);
             if (n_tokens > 1u) {
-                ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_solokv_prepare_rope_sel[0], 1);
+                ggml_pipeline_request_descriptor_sets(ctx, rope_sel_0, 1);
             }
             ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_solokv_pack_q, 1);
             ggml_pipeline_request_descriptor_sets(ctx, sc_pipe, 1);
@@ -15503,7 +15511,7 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
                 freq_base, sec0, sec1, sec2, rope_mode,
             };
             const uint32_t sel_blocks = CEIL_DIV(n_out, 8u);
-            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_solokv_prepare_rope_sel[1],
+            ggml_vk_dispatch_pipeline(ctx, subctx, rope_sel_1,
                 {kv_sb, ggml_vk_tensor_subbuffer(ctx, dk_rope), ggml_vk_tensor_subbuffer(ctx, kv_pos), sel_sb, rsel_sb, ridx_sb, hash_sb},
                 rpc, {sel_blocks, 1u, g_cnt});
 
@@ -15518,7 +15526,7 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
             ggml_vk_sync_buffers(ctx, subctx);
 
             if (n_tokens > 1u) {
-                ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_solokv_prepare_rope_sel[0],
+                ggml_vk_dispatch_pipeline(ctx, subctx, rope_sel_0,
                     {kv_sb, ggml_vk_tensor_subbuffer(ctx, dk_rope), ggml_vk_tensor_subbuffer(ctx, kv_pos), sel_sb, rsel_sb, ridx_sb, hash_sb},
                     rpc, {sel_blocks, n_tokens - 1u, g_cnt});
                 ggml_vk_sync_buffers(ctx, subctx);

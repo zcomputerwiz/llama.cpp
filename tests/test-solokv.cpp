@@ -1263,13 +1263,12 @@ static bool run_int4_pv_case(ggml_backend_dev_t device, int n_tokens, int d_abs 
     return ok;
 }
 
-static bool run_int4_score_case(ggml_backend_dev_t device, int n_tokens, int d_abs = 960) {
+static bool run_int4_score_case(ggml_backend_dev_t device, int n_tokens, int d_abs = 960, int r_dim = 64) {
     constexpr int n_kv = 37;
     constexpr int n_sel = 131;
     constexpr int n_rep = 8;
     constexpr int n_groups = 2;
     constexpr int d_rot = 64;
-    constexpr int r_dim = 64;
     const ggml_solokv_layout layout = ggml_solokv_get_layout(r_dim, d_abs, 1, 2);
     const auto run = [&](ggml_backend_dev_t dev, std::vector<float> & output) {
         ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
@@ -1347,8 +1346,8 @@ static bool run_int4_score_case(ggml_backend_dev_t device, int n_tokens, int d_a
         max_diff = std::isfinite(diff) ? std::max(max_diff, diff) : INFINITY;
     }
     const bool ok = max_diff <= 0.002f;
-    printf("test-solokv-int4-score-%s (n_tok=%d, d_abs=%d): max_abs_diff = %.6e [%s]\n",
-            ggml_backend_dev_name(device), n_tokens, d_abs, max_diff, ok ? "PASS" : "FAIL");
+    printf("test-solokv-int4-score-%s (n_tok=%d, r_dim=%d, d_abs=%d): max_abs_diff = %.6e [%s]\n",
+            ggml_backend_dev_name(device), n_tokens, r_dim, d_abs, max_diff, ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -1387,6 +1386,9 @@ int main() {
             }
             for (int d_abs : { 256, 640, 1856 }) {
                 ok &= run_int4_score_case(device, 8, d_abs);
+            }
+            for (int n_tokens : { 2, 8, 16 }) {
+                ok &= run_int4_score_case(device, n_tokens, 1856, 192);
             }
             for (int n_tokens : { 2, 4, 16 }) {
                 ok &= run_int4_pv_case(device, n_tokens);

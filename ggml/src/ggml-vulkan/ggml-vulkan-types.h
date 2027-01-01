@@ -1187,7 +1187,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_solokv_score_f32;
     vk_pipeline pipeline_solokv_pv_f32;
     vk_pipeline pipeline_solokv_prepare_rope;
+    vk_pipeline pipeline_solokv_prepare_rope_r192;
     vk_pipeline pipeline_solokv_prepare_rope_sel[2];
+    vk_pipeline pipeline_solokv_prepare_rope_sel_r192[2];
     vk_pipeline pipeline_solokv_pack_q;
     vk_pipeline pipeline_solokv_score_fast;
     vk_pipeline pipeline_solokv_score_fast_f16;

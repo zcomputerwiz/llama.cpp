@@ -33,7 +33,15 @@ layout(push_constant) uniform PushConstants {
     uint rope_mode;
 };
 
-shared uint dk_s[64][33];
+#if defined(SOLOKV_R_DIM_192)
+const uint R_WORDS = 96u;
+const uint R_CHUNKS = 3u;
+#else
+const uint R_WORDS = 32u;
+const uint R_CHUNKS = 1u;
+#endif
+
+shared uint dk_s[64][R_WORDS + 1u];
 shared float inv_freq_s[32];
 shared uint need_miss;
 
@@ -91,9 +99,9 @@ void main() {
     }
 
     uint dk_g = g * dk_nb2_w;
-    for (uint idx = tid; idx < 64u * 32u; idx += 256u) {
-        uint d  = idx >> 5u;
-        uint k2 = idx & 31u;
+    for (uint idx = tid; idx < 64u * R_WORDS; idx += 256u) {
+        uint d  = idx / R_WORDS;
+        uint k2 = idx - d * R_WORDS;
         dk_s[d][k2] = dk_u32[dk_g + d * dk_nb1_w + k2];
     }
     if (tid < 32u) {
@@ -117,28 +125,32 @@ void main() {
 
     uint row_w = uint(cell) * kv_nb1_w;
     float sc = unpackHalf2x16(kv_u32[row_w + off_crs_w] & 0xFFFFu).x;
-    uint w_lo = kv_u32[row_w + off_cr_w + (lane >> 2u)];
-    uint w_hi = kv_u32[row_w + off_cr_w + ((lane + 32u) >> 2u)];
-    float c_lo = solokv_fp8e4m3_to_f32((w_lo >> ((lane & 3u) * 8u)) & 0xFFu) * sc;
-    float c_hi = solokv_fp8e4m3_to_f32((w_hi >> ((lane & 3u) * 8u)) & 0xFFu) * sc;
-
     float k0 = 0.0;
     float k1 = 0.0;
-    [[unroll]] for (uint i2 = 0u; i2 < 16u; ++i2) {
-        float cl0 = subgroupShuffle(c_lo, 2u * i2);
-        float cl1 = subgroupShuffle(c_lo, 2u * i2 + 1u);
-        vec2 dl = unpackHalf2x16(dk_s[lane][i2]);
-        vec2 dh = unpackHalf2x16(dk_s[lane + 32u][i2]);
-        k0 = fma(dl.x, cl0, fma(dl.y, cl1, k0));
-        k1 = fma(dh.x, cl0, fma(dh.y, cl1, k1));
-    }
-    [[unroll]] for (uint i2 = 0u; i2 < 16u; ++i2) {
-        float ch0 = subgroupShuffle(c_hi, 2u * i2);
-        float ch1 = subgroupShuffle(c_hi, 2u * i2 + 1u);
-        vec2 dl = unpackHalf2x16(dk_s[lane][16u + i2]);
-        vec2 dh = unpackHalf2x16(dk_s[lane + 32u][16u + i2]);
-        k0 = fma(dl.x, ch0, fma(dl.y, ch1, k0));
-        k1 = fma(dh.x, ch0, fma(dh.y, ch1, k1));
+    [[unroll]] for (uint ch = 0u; ch < R_CHUNKS; ++ch) {
+        uint base_w = ch * 16u;
+        uint dk_base = ch * 32u;
+        uint w_lo = kv_u32[row_w + off_cr_w + base_w + (lane >> 2u)];
+        uint w_hi = kv_u32[row_w + off_cr_w + base_w + ((lane + 32u) >> 2u)];
+        float c_lo = solokv_fp8e4m3_to_f32((w_lo >> ((lane & 3u) * 8u)) & 0xFFu) * sc;
+        float c_hi = solokv_fp8e4m3_to_f32((w_hi >> ((lane & 3u) * 8u)) & 0xFFu) * sc;
+
+        [[unroll]] for (uint i2 = 0u; i2 < 16u; ++i2) {
+            float cl0 = subgroupShuffle(c_lo, 2u * i2);
+            float cl1 = subgroupShuffle(c_lo, 2u * i2 + 1u);
+            vec2 dl = unpackHalf2x16(dk_s[lane][dk_base + i2]);
+            vec2 dh = unpackHalf2x16(dk_s[lane + 32u][dk_base + i2]);
+            k0 = fma(dl.x, cl0, fma(dl.y, cl1, k0));
+            k1 = fma(dh.x, cl0, fma(dh.y, cl1, k1));
+        }
+        [[unroll]] for (uint i2 = 0u; i2 < 16u; ++i2) {
+            float ch0 = subgroupShuffle(c_hi, 2u * i2);
+            float ch1 = subgroupShuffle(c_hi, 2u * i2 + 1u);
+            vec2 dl = unpackHalf2x16(dk_s[lane][dk_base + 16u + i2]);
+            vec2 dh = unpackHalf2x16(dk_s[lane + 32u][dk_base + 16u + i2]);
+            k0 = fma(dl.x, ch0, fma(dl.y, ch1, k0));
+            k1 = fma(dh.x, ch0, fma(dh.y, ch1, k1));
+        }
     }
 
     bool is_imrope = (rope_mode == 40u);
