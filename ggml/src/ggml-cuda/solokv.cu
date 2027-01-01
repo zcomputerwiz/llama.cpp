@@ -1881,7 +1881,7 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             static const bool score_t2 = std::getenv("GGML_CUDA_SOLOKV_NO_SCORE_T2") == nullptr;
             const auto launch_tile = [&](auto packed, auto half_tag, const half * q_half) {
                 if constexpr (decltype(packed)::value && decltype(half_tag)::value) {
-                    if (score_pair && n_tokens >= 16 && (n_tokens % 2 == 0) && (d_abs % 64 == 0) &&
+                    if (score_pair && n_tokens >= 128 && (n_tokens % 2 == 0) && (d_abs % 64 == 0) &&
                             (n_out / 4) <= 1024 && (n_out - (n_out / 4) * 4) <= 32) {
                         const int64_t n_pairs = n_tokens / 2;
                         const int64_t n_pools = n_out / 4;
@@ -2067,6 +2067,8 @@ void ggml_cuda_solokv_pv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     static const bool grouped_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_GROUPED_PV") == nullptr;
     static const bool split_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_SPLIT_PV") == nullptr;
+    static const char * pv_splits_env = std::getenv("GGML_CUDA_SOLOKV_PV_SPLITS");
+    static const int pv_splits_override = pv_splits_env ? std::atoi(pv_splits_env) : 0;
     const int64_t n_tokens = ggml_get_op_params_i32(dst, 5);
     const bool long_history = n_sel >= 512 && n_kv >= 512;
     if (grouped_enabled && qid_abs == 2 && n_rep == 8 && sel_cells && (n_tokens > 8 || long_history)) {
@@ -2075,7 +2077,11 @@ void ggml_cuda_solokv_pv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         static const bool mg_pv_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_MG_PV") == nullptr;
         static const bool pv_g3_enabled = std::getenv("GGML_CUDA_SOLOKV_NO_PV_G3") == nullptr;
         static const bool verify_pv_tile = std::getenv("GGML_CUDA_SOLOKV_NO_VERIFY_PV_TILE") == nullptr;
-        const bool can_pv_tile = tiled_enabled && long_history &&
+        // For 1-4 queries on long histories, split grouped PV beats verify WMMA by hiding random KV latency.
+        const bool prefer_split_pv = split_enabled && pv_splits_override != 1 &&
+            n_sel >= 1024 && n_tokens <= 4 && (d_abs % 64 == 0) &&
+            (n_tokens * g_cnt <= 8);
+        const bool can_pv_tile = tiled_enabled && long_history && !prefer_split_pv &&
             (n_tokens >= 16 || (verify_pv_tile && n_tokens >= 2)) &&
             ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc);
         if (can_pv_tile) {
@@ -2143,8 +2149,25 @@ void ggml_cuda_solokv_pv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                 partials.get(), static_cast<float *>(dst->data), d_abs, dst->nb[1] / sizeof(float),
                 dst->nb[2] / sizeof(float), split_stride / sizeof(float));
         };
-        if (split_enabled && n_tokens <= 8) {
-            launch_split(std::integral_constant<int, 16>{});
+        if (split_enabled && n_tokens <= 8 && pv_splits_override != 1) {
+            int want_splits = pv_splits_override;
+            if (want_splits <= 0) {
+                // Target ~128 active (split * token * kv_head) slices to fill SMs while keeping partials inside L2.
+                const int64_t target = 128 / std::max<int64_t>(1, n_tokens * g_cnt);
+                want_splits = target >= 128 ? 128 : (target >= 64 ? 64 : (target >= 32 ? 32 : 16));
+            }
+            while (want_splits > 16 && n_sel / want_splits < 16) {
+                want_splits /= 2;
+            }
+            if (want_splits >= 128) {
+                launch_split(std::integral_constant<int, 128>{});
+            } else if (want_splits >= 64) {
+                launch_split(std::integral_constant<int, 64>{});
+            } else if (want_splits >= 32) {
+                launch_split(std::integral_constant<int, 32>{});
+            } else {
+                launch_split(std::integral_constant<int, 16>{});
+            }
         } else {
             launch(std::integral_constant<int, 1>{}, static_cast<float *>(dst->data), 0);
         }
