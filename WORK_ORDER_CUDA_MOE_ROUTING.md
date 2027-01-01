@@ -42,3 +42,27 @@ Use distinct tags per arm and repetition so the harness preserves every run.
 ## Deliverable
 
 Report the shapes that hit the target path, the chosen crossover, the override and exact benchmark commands, the parity results, and paths to the raw logs or traces. Prefer the smallest change that reduces measured verifier delay without hurting sustained throughput. If a prototype loses to the existing hash path, document the measurement and keep the proven default.
+
+## Device routing map experiment
+
+`GGML_CUDA_MOE_ROUTE_MAP=1` builds the pair descriptors and stable token/slot map in one CUDA block per eligible dispatch. The activation pack then reads the map. `=2` also lets compatible projections on the same stream consume the same descriptors. It uses 4 KiB of additional scratch per CUDA backend context with the existing few-row cache enabled. The map is rebuilt during each graph replay. Reuse requires the same graph ID tensor and expert count, and overlapping graph writes invalidate it. Remapped expert-cache IDs and concurrent graph streams use private maps.
+
+Both modes are experimental and target SM86 with at most 256 experts and 64 route entries. Leave the option unset or set it to `0` to use the existing dispatch. `GGML_CUDA_MOE_NO_CNT256=1` forces the hash fallback for the usual small routed shapes when the experiment is off. With the null destination guard, skipped slots in its partial hot/cold expert dispatches preserve the existing output.
+
+### Long DMTP results
+
+Qwen4-35B-A3B with SoloKV Extreme, 131,230 prompt tokens, 1,024 generated tokens, and grouped MoE and grouped GLU thresholds of 4. Ran modes in order 0, 1, 2, 2, 1, 0 with expert packing off. The run data and Nsight captures are under `D:/DeepThought/llama-p2p/solokv-author/route-map-*`.
+
+| Mode | Decode tokens/s | Host CPU utilization |
+|---|---:|---:|
+| Existing counter (0) | 169.99 / 163.71 | 26.8% / 27.4% |
+| Map per dispatch (1) | 168.30 / 165.25 | 25.9% / 34.9% |
+| Shared map (2) | 169.11 / 168.06 | 24.2% / 20.3% |
+
+All six runs produced identical text and accepted 780 of 1,690 drafts. Both GPUs matched the 48 paired-projection output cases across the counter, hash, and two experimental modes, including graph replays with changing IDs.
+
+The CUDA node capture confirmed that sharing halved the map-build rate per eligible pack. For 64 routes, the four-tile pack fell from about 4.5 us to 2.6 us. Building the map still cost about 3.5 us and added a graph node per pair of compatible projections. The measured decode range overlaps the control, with lower CPU utilization in the sharing runs, so the build retains the existing counter dispatch by default.
+
+The forced-hash check completed 512 generated tokens with the 160-resident-expert cache and hot-first dispatch enabled. The capture contains both the expert-cache routing kernels and the hash quantizer.
+
+Short profiled requests produced different text from the unprofiled requests even with the counter control. Repeated the 16,608-token prompt and 512-token decode twice per mode without profiling, alternating the counter and shared-map modes. All four outputs matched exactly, with 391 of 834 drafts accepted each time.

@@ -382,6 +382,27 @@ struct ggml_backend_cuda_context {
     // Cache the quantized src1 activations on stream 0 so sibling GEMMs on the same layer reuse Q8_1 inputs.
     struct mmq_few_src1_cache_state {
         static constexpr size_t CAPACITY = 2 * 1024 * 1024;
+        static constexpr size_t ROUTE_CAPACITY = 4096;
+
+        static bool reuse_routes() {
+            static const char * option = std::getenv("GGML_CUDA_MOE_ROUTE_MAP");
+            const int mode = option ? std::atoi(option) : 0;
+            return mode == 2 || mode == 3 || mode == 4;
+        }
+
+        struct route_map_key {
+            const ggml_tensor * ids = nullptr;
+            const void * data = nullptr;
+            size_t bytes = 0;
+            int64_t experts = 0;
+            int n_expert_used = 0;
+            int n_tokens = 0;
+            int64_t si1 = 0;
+            int npairs_max = 0;
+        };
+
+        route_map_key routes;
+        route_map_key pending_routes;
 
         int4 *       dev_ptr     = nullptr;
         const void * src1_data   = nullptr;
@@ -404,6 +425,8 @@ struct ggml_backend_cuda_context {
         void reset_key() {
             src1_data = nullptr;
             pending   = nullptr;
+            routes.ids = nullptr;
+            pending_routes.ids = nullptr;
         }
 
         bool matches(const ggml_tensor * src1, int layout, bool nvfp4, int n_units, int n_groups) const {
@@ -439,15 +462,25 @@ struct ggml_backend_cuda_context {
             src1_data = nullptr;
         }
 
+        void set_routes_pending(const ggml_tensor * ids, size_t bytes, int64_t experts,
+                int n_expert_used, int n_tokens, int64_t si1, int npairs_max) {
+            routes.ids = nullptr;
+            pending_routes = {ids, ids->data, bytes, experts, n_expert_used, n_tokens, si1, npairs_max};
+        }
+
         void commit_pending() {
             if (pending) {
                 src1_data = pending;
                 pending   = nullptr;
             }
+            if (pending_routes.ids) {
+                routes = pending_routes;
+                pending_routes.ids = nullptr;
+            }
         }
 
         void invalidate_write(const ggml_tensor * tensor) {
-            if (!src1_data) {
+            if (!src1_data && !routes.ids) {
                 return;
             }
             const void * data = tensor->data;
@@ -461,6 +494,12 @@ struct ggml_backend_cuda_context {
             const uintptr_t b1 = b0 + nbytes;
             if (a0 < b1 && b0 < a1) {
                 src1_data = nullptr;
+            }
+            if (routes.ids) {
+                const uintptr_t ids_begin = reinterpret_cast<uintptr_t>(routes.data);
+                if (ids_begin < b1 && b0 < ids_begin + routes.bytes) {
+                    routes.ids = nullptr;
+                }
             }
         }
 
@@ -476,7 +515,7 @@ struct ggml_backend_cuda_context {
                 return;
             }
             ggml_cuda_set_device(dev);
-            const auto status = cudaMalloc(&dev_ptr, CAPACITY);
+            const auto status = cudaMalloc(&dev_ptr, CAPACITY + (reuse_routes() ? ROUTE_CAPACITY : 0));
             if (status == cudaErrorMemoryAllocation) {
                 (void) cudaGetLastError();
                 dev_ptr = nullptr;

@@ -965,12 +965,111 @@ static __global__ void quantize_mmq_few_id_q8_1(
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+static __global__ void quantize_mmq_few_build_route_map(
+        const int32_t * ids, int * route_map, int * pairs, int nentries, int n_experts,
+        uint3 n_expert_used, int64_t si1, int npairs_max) {
+    __shared__ uint32_t entry_bits[2][256];
+    __shared__ int pair_base[256];
+    __shared__ int warp_ends[8];
+
+    const int index = threadIdx.x;
+    const int lane = index % 32;
+    const int warp = index / 32;
+    entry_bits[0][index] = 0;
+    entry_bits[1][index] = 0;
+    int expert = -1;
+    if (index < nentries) {
+        const uint2 ts = fast_div_modulo(index, n_expert_used);
+        const int id = ids[ts.x*si1 + ts.y];
+        expert = id >= 0 && id < n_experts ? id : -1;
+    }
+    __syncthreads();
+
+    if (expert >= 0) {
+        atomicOr(&entry_bits[warp][expert], 1u << lane);
+    }
+    __syncthreads();
+
+    const int count = __popc(entry_bits[0][index]) + __popc(entry_bits[1][index]);
+    const int groups = (count + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+    int prefix = groups;
+    for (int offset = 1; offset < 32; offset *= 2) {
+        const int previous = __shfl_up_sync(0xffffffff, prefix, offset);
+        if (lane >= offset) {
+            prefix += previous;
+        }
+    }
+    if (lane == 31) {
+        warp_ends[warp] = prefix;
+    }
+    __syncthreads();
+
+    int first = prefix - groups;
+    int npairs = 0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        first += w < warp ? warp_ends[w] : 0;
+        npairs += warp_ends[w];
+    }
+    pair_base[index] = first;
+    __syncthreads();
+
+    if (index < nentries) {
+        int column = -1;
+        if (expert >= 0) {
+            const uint32_t lo = entry_bits[0][expert];
+            const uint32_t hi = entry_bits[1][expert];
+            const uint32_t before = (1u << lane) - 1;
+            const int rank = warp == 0 ? __popc(lo & before) : __popc(lo) + __popc(hi & before);
+            const int pair_index = pair_base[expert] + rank/MMQ_FEW_NCOLS;
+            const int slot = rank % MMQ_FEW_NCOLS;
+            int * pair = pairs + pair_index*MMQ_FEW_PAIR_INTS;
+            pair[2 + slot] = index;
+            if (slot == 0) {
+                pair[0] = expert;
+                pair[1] = min(__popc(lo) + __popc(hi) - rank, MMQ_FEW_NCOLS);
+            }
+            column = pair_index*MMQ_FEW_NCOLS + slot;
+        }
+        route_map[index] = column;
+    }
+    if (npairs + index < npairs_max) {
+        pairs[(npairs + index)*MMQ_FEW_PAIR_INTS + 1] = 0;
+    }
+}
+
+template <typename src_t, mmq_q8_1_ds_layout ds_layout, ggml_type type_dst>
+static __global__ void quantize_mmq_few_id_q8_1_route_map(
+        const src_t * x, void * vy_ptr, const int * route_map, int64_t ne00, int64_t s11, int64_t s12,
+        int ne11, uint3 n_expert_used, ggml_cuda_float_type_t<type_dst> * dst, int nrows_dst,
+        int64_t stride_channel_dst, int64_t stride_col_dst) {
+    const uint2 ts = fast_div_modulo(blockIdx.x, n_expert_used);
+    const int column = route_map[blockIdx.x];
+    if (column < 0) {
+        if (blockIdx.y == 0 && dst) {
+            auto * dst_row = dst + ts.x*stride_col_dst + ts.y*stride_channel_dst;
+            for (int i = threadIdx.x; i < nrows_dst; i += blockDim.x) {
+                dst_row[i] = ggml_cuda_cast<ggml_cuda_float_type_t<type_dst>>(0.0f);
+            }
+        }
+        return;
+    }
+    const int64_t i0 = ((int64_t) blockDim.x*blockIdx.y + threadIdx.x)*4;
+    if (i0 < ne00) {
+        const float4 xi = quantize_load4(x + ts.x*s12 + (ts.y % ne11)*s11 + i0, 0);
+        auto * vy = static_cast<int4 *>(vy_ptr);
+        int4 * yg = vy + (int64_t(column/MMQ_FEW_NCOLS)*(ne00/QK_K) + i0/QK_K)*MMQ_FEW_Q8_1_INT4;
+        quantize_mmq_few_store<ds_layout, false>(xi, yg, i0 % QK_K, column % MMQ_FEW_NCOLS);
+    }
+}
+
 // Direct counter table for n_experts <= 256 and <= 64 entries: replaces hash/atomicCAS probing with one atomicAdd per entry.
 template <typename src_t, mmq_q8_1_ds_layout ds_layout, ggml_type type_dst>
 static __global__ void quantize_mmq_few_id_q8_1_cnt256(
         const src_t * x_ptr, const int32_t * ids, void * vy_ptr, int * pairs, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int ne11, const int n_experts, const uint3 n_expert_used, const int64_t si1, const int npairs_max,
-        ggml_cuda_float_type_t<type_dst> * dst, const int nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+        ggml_cuda_float_type_t<type_dst> * dst, const int nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst,
+        int * route_map) {
     typedef ggml_cuda_float_type_t<type_dst> dst_t;
     constexpr int nwarps = CUDA_QUANTIZE_BLOCK_SIZE_MMQ / WARP_SIZE;
     __shared__ uint32_t cnt[256];
@@ -1039,6 +1138,9 @@ static __global__ void quantize_mmq_few_id_q8_1_cnt256(
                 pair[0] = e;
                 pair[1] = min(count - r, MMQ_FEW_NCOLS);
             }
+        }
+        if (route_map) {
+            route_map[blockIdx.x] = e >= 0 ? pair_idx*MMQ_FEW_NCOLS + r % MMQ_FEW_NCOLS : -1;
         }
         if (npairs + (int) blockIdx.x < npairs_max) {
             pairs[(npairs + blockIdx.x)*MMQ_FEW_PAIR_INTS + 1] = 0;
@@ -1175,7 +1277,7 @@ static __global__ void quantize_mmq_few_id_q8_1_hash(
         }
     }
 
-    if (e < 0 && blockIdx.y == 0) {
+    if (e < 0 && blockIdx.y == 0 && dst) {
         dst_t * dst_row = dst + it*stride_col_dst + is*stride_channel_dst;
         for (int i = threadIdx.x; i < nrows_dst; i += blockDim.x) {
             dst_row[i] = ggml_cuda_cast<dst_t>(0.0f);
@@ -1394,11 +1496,34 @@ template <ggml_type type_dst, typename src_t>
 static void quantize_mmq_few_id_q8_1_cuda(
         const src_t * x, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
-        ggml_cuda_float_type_t<type_dst> * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream) {
+        ggml_cuda_float_type_t<type_dst> * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, cudaStream_t stream,
+        int * route_map, bool route_map_ready, bool route_map_cnt256) {
     GGML_ASSERT(ne00 % QK_K == 0);
 
     const int64_t nentries    = n_tokens*n_expert_used;
     const int64_t block_num_y = (ne00 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    if (route_map && (route_map_ready || !route_map_cnt256)) {
+        const uint3 used = init_fastdiv_values(n_expert_used);
+        if (!route_map_ready) {
+            quantize_mmq_few_build_route_map<<<1, 256, 0, stream>>>(
+                    ids, route_map, pairs, nentries, n_experts, used, si1, npairs_max);
+        }
+        const dim3 grid(nentries, block_num_y);
+        if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
+            quantize_mmq_few_id_q8_1_route_map<src_t, MMQ_Q8_1_DS_LAYOUT_D4, type_dst><<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(
+                    x, vy, route_map, ne00, s11, s12, ne11, used, dst, nrows_dst, stride_channel_dst, stride_col_dst);
+        } else {
+            GGML_ASSERT(ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4);
+            quantize_mmq_few_id_q8_1_route_map<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, type_dst><<<grid, CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 0, stream>>>(
+                    x, vy, route_map, ne00, s11, s12, ne11, used, dst, nrows_dst, stride_channel_dst, stride_col_dst);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#else
+    GGML_UNUSED_VARS(route_map, route_map_ready, route_map_cnt256);
+#endif
     static const bool enabled = getenv("GGML_CUDA_EXPERT_PACK") && atoi(getenv("GGML_CUDA_EXPERT_PACK"));
     const bool reuse = enabled && ne11 == 1 && n_expert_used == 8 && n_tokens <= 8 && ne00 == 2048;
     static const bool log_path = getenv("LLAMA_OPT_PATH_LOG") != nullptr;
@@ -1416,16 +1541,17 @@ static void quantize_mmq_few_id_q8_1_cuda(
             static_assert(CUDA_QUANTIZE_BLOCK_SIZE_MMQ == 128, "cnt256 clears 256 slots with 128 threads");
             const uint3 n_expert_used_fd = init_fastdiv_values(n_expert_used);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
+            int * emit_route_map = route_map_cnt256 ? route_map : nullptr;
             switch (ds_layout) {
                 case MMQ_Q8_1_DS_LAYOUT_D4:
                     ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1_cnt256<src_t, MMQ_Q8_1_DS_LAYOUT_D4, type_dst>, launch_params,
                         x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, n_expert_used_fd, si1, (int) npairs_max,
-                        dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
+                        dst, (int) nrows_dst, stride_channel_dst, stride_col_dst, emit_route_map);
                     break;
                 case MMQ_Q8_1_DS_LAYOUT_DS4:
                     ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1_cnt256<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, type_dst>, launch_params,
                         x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, n_expert_used_fd, si1, (int) npairs_max,
-                        dst, (int) nrows_dst, stride_channel_dst, stride_col_dst);
+                        dst, (int) nrows_dst, stride_channel_dst, stride_col_dst, emit_route_map);
                     break;
                 default:
                     GGML_ABORT("fatal error");
@@ -1482,16 +1608,17 @@ static void quantize_mmq_few_id_q8_1_cuda(
 void quantize_mmq_few_id_q8_1_cuda(
         const void * x, const ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max,
-        void * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst, cudaStream_t stream) {
+        void * dst, const int64_t nrows_dst, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst, cudaStream_t stream,
+        int * route_map, bool route_map_ready, bool route_map_cnt256) {
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
         switch (type_dst) {
             case GGML_TYPE_F32:
                 quantize_mmq_few_id_q8_1_cuda<GGML_TYPE_F32>(x_t, ids, vy, pairs, ds_layout, ne00, s11, s12, ne11, n_experts, n_expert_used, n_tokens,
-                    si1, npairs_max, (float *) dst, nrows_dst, stride_channel_dst, stride_col_dst, stream);
+                    si1, npairs_max, (float *) dst, nrows_dst, stride_channel_dst, stride_col_dst, stream, route_map, route_map_ready, route_map_cnt256);
                 break;
             case GGML_TYPE_BF16:
                 quantize_mmq_few_id_q8_1_cuda<GGML_TYPE_BF16>(x_t, ids, vy, pairs, ds_layout, ne00, s11, s12, ne11, n_experts, n_expert_used, n_tokens,
-                    si1, npairs_max, (nv_bfloat16 *) dst, nrows_dst, stride_channel_dst, stride_col_dst, stream);
+                    si1, npairs_max, (nv_bfloat16 *) dst, nrows_dst, stride_channel_dst, stride_col_dst, stream, route_map, route_map_ready, route_map_cnt256);
                 break;
             default:
                 GGML_ABORT("fatal error");
