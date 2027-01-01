@@ -5324,16 +5324,32 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 ggml_vk_create_pipeline2(device, device->pipeline_solokv_score_fast_idx_f16a, "solokv_score_fast_idx_f16a", solokv_score_fast_f16a_len, solokv_score_fast_f16a_data, "main", 6, sizeof(vk_op_solokv_score_fast_push_constants), {1, 1, 1}, {1u}, 1, true, true, req_sg);
             }
             if (device->properties.limits.maxComputeSharedMemorySize >= 8192u) {
-                const bool has_16k = device->properties.limits.maxComputeSharedMemorySize >= 16384u;
-                const uint32_t g1_sg = has_16k ? 8u : 4u;
+                const bool has_16k_512 = device->properties.limits.maxComputeSharedMemorySize >= 16384u &&
+                                         device->properties.limits.maxComputeWorkGroupInvocations >= 512u;
+                const bool has_256 = device->properties.limits.maxComputeWorkGroupInvocations >= 256u;
+                const uint32_t g1_sg = has_16k_512 ? 16u : (has_256 ? 8u : 4u);
+                const uint32_t gx_sg = has_256 ? 8u : 4u;
                 const uint32_t g1_lx = g1_sg * 32u;
-                ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g1, "solokv_pv_fast_g1", solokv_pv_fast_len, solokv_pv_fast_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {1u, g1_sg, g1_lx}, 1, true, true, req_sg);
-                ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g3, "solokv_pv_fast_g3", solokv_pv_fast_len, solokv_pv_fast_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {3u, 4u, 128u}, 1, true, true, req_sg);
-                ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g5, "solokv_pv_fast_g5", solokv_pv_fast_len, solokv_pv_fast_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {5u, 4u, 128u}, 1, true, true, req_sg);
+                const uint32_t gx_lx = gx_sg * 32u;
+                ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g1, "solokv_pv_fast_g1", solokv_pv_fast_len, solokv_pv_fast_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {1u, g1_sg, g1_lx, 0u}, 1, true, true, req_sg);
+                ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g3, "solokv_pv_fast_g3", solokv_pv_fast_len, solokv_pv_fast_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {3u, gx_sg, gx_lx, 0u}, 1, true, true, req_sg);
+                ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g5, "solokv_pv_fast_g5", solokv_pv_fast_len, solokv_pv_fast_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {5u, gx_sg, gx_lx, 0u}, 1, true, true, req_sg);
+                ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g3_tail, "solokv_pv_fast_g3_tail", solokv_pv_fast_len, solokv_pv_fast_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {3u, gx_sg, gx_lx, 1u}, 1, true, true, req_sg);
+                ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g5_tail, "solokv_pv_fast_g5_tail", solokv_pv_fast_len, solokv_pv_fast_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {5u, gx_sg, gx_lx, 1u}, 1, true, true, req_sg);
+                if (has_16k_512) {
+                    ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g3w, "solokv_pv_fast_g3w", solokv_pv_fast_len, solokv_pv_fast_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {3u, 16u, 512u, 0u}, 1, true, true, req_sg);
+                    ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g3w_tail, "solokv_pv_fast_g3w_tail", solokv_pv_fast_len, solokv_pv_fast_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {3u, 16u, 512u, 1u}, 1, true, true, req_sg);
+                }
                 if (device->fp16) {
-                    ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g1_f16, "solokv_pv_fast_g1_f16", solokv_pv_fast_f16_len, solokv_pv_fast_f16_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {1u, g1_sg, g1_lx}, 1, true, true, req_sg);
-                    ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g3_f16, "solokv_pv_fast_g3_f16", solokv_pv_fast_f16_len, solokv_pv_fast_f16_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {3u, 4u, 128u}, 1, true, true, req_sg);
-                    ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g5_f16, "solokv_pv_fast_g5_f16", solokv_pv_fast_f16_len, solokv_pv_fast_f16_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {5u, 4u, 128u}, 1, true, true, req_sg);
+                    ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g1_f16, "solokv_pv_fast_g1_f16", solokv_pv_fast_f16_len, solokv_pv_fast_f16_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {1u, g1_sg, g1_lx, 0u}, 1, true, true, req_sg);
+                    ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g3_f16, "solokv_pv_fast_g3_f16", solokv_pv_fast_f16_len, solokv_pv_fast_f16_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {3u, gx_sg, gx_lx, 0u}, 1, true, true, req_sg);
+                    ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g5_f16, "solokv_pv_fast_g5_f16", solokv_pv_fast_f16_len, solokv_pv_fast_f16_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {5u, gx_sg, gx_lx, 0u}, 1, true, true, req_sg);
+                    ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g3_tail_f16, "solokv_pv_fast_g3_tail_f16", solokv_pv_fast_f16_len, solokv_pv_fast_f16_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {3u, gx_sg, gx_lx, 1u}, 1, true, true, req_sg);
+                    ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g5_tail_f16, "solokv_pv_fast_g5_tail_f16", solokv_pv_fast_f16_len, solokv_pv_fast_f16_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {5u, gx_sg, gx_lx, 1u}, 1, true, true, req_sg);
+                    if (has_16k_512) {
+                        ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g3w_f16, "solokv_pv_fast_g3w_f16", solokv_pv_fast_f16_len, solokv_pv_fast_f16_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {3u, 16u, 512u, 0u}, 1, true, true, req_sg);
+                        ggml_vk_create_pipeline2(device, device->pipeline_solokv_pv_fast_g3w_tail_f16, "solokv_pv_fast_g3w_tail_f16", solokv_pv_fast_f16_len, solokv_pv_fast_f16_data, "main", 4, sizeof(vk_op_solokv_pv_fast_push_constants), {1, 1, 1}, {3u, 16u, 512u, 1u}, 1, true, true, req_sg);
+                    }
                 }
             }
         }
@@ -15349,15 +15365,24 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
     const uint64_t align      = ctx->device->properties.limits.minStorageBufferOffsetAlignment;
     const uint64_t off_q      = ((rope_bytes + align - 1u) / align) * align;
     const uint64_t scratch_sz = off_q + q_bytes;
+    const uint32_t scale_u4_bytes = ((d_abs / 64u + 7u) / 8u) * 16u;
     const bool base_fast_ok = fast_score_en &&
         ctx->device->pipeline_solokv_pack_q != nullptr &&
         ctx->device->pipeline_solokv_score_fast != nullptr &&
         r_dim == 64u && d_rot == 64u && qid_rope == 1u && qid_abs == 2u &&
-        n_rep == 8u && dk_f16 != 0u && is_split_rope && (d_abs % 64u) == 0u &&
+        n_rep == 8u && dk_f16 != 0u && is_split_rope && d_abs >= 64u && (d_abs % 64u) == 0u &&
         ((kv_buf->nb[1] | off_ca | off_cas) & 15u) == 0u &&
+        ((off_cr | off_crs | dk_rope->nb[1] | dk_rope->nb[2]) & 3u) == 0u &&
+        off_cas + scale_u4_bytes <= kv_buf->nb[1] &&
         ((vk_tensor_offset(kv_buf) + kv_buf->view_offs) & 15u) == 0u &&
+        ((vk_tensor_offset(dk_rope) + dk_rope->view_offs) & 3u) == 0u &&
+        ggml_is_contiguous(q_rot) && ggml_is_contiguous(q_tilde) &&
+        ggml_is_contiguous(dk_rope) && ggml_is_contiguous(kv_pos) &&
+        (!sel_cells || ggml_is_contiguous(sel_cells)) &&
         q_bytes <= 32u * 1024u * 1024u &&
-        CEIL_DIV(n_out, 64u) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+        CEIL_DIV(n_out, 64u) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+        (uint64_t) n_tokens * 8u <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
+        g_cnt <= ctx->device->properties.limits.maxComputeWorkGroupCount[2];
     const bool can_fast_prefill = base_fast_ok &&
         ctx->device->pipeline_solokv_prepare_rope != nullptr &&
         n_tokens >= 16u &&
@@ -15427,6 +15452,7 @@ void ggml_vk_solokv_score(ggml_backend_vk_context * ctx, vk_context& subctx, ggm
         ctx->device->pipeline_solokv_prepare_rope_sel[0] != nullptr &&
         ctx->device->pipeline_solokv_prepare_rope_sel[1] != nullptr &&
         ctx->device->pipeline_solokv_score_fast_idx != nullptr &&
+        CEIL_DIV(n_out, 8u) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
         n_tokens >= 1u && n_tokens < 16u && n_out >= 128u;
     if (can_fast_verify) {
         const uint64_t n_sel_tot  = (uint64_t) n_tokens * n_out;
@@ -15570,21 +15596,34 @@ void ggml_vk_solokv_pv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
     static const char * pv_g_env = std::getenv("GGML_VK_SOLOKV_PV_GROUPS");
     const uint32_t req_g  = pv_g_env ? (uint32_t) std::atoi(pv_g_env) : 0u;
     const uint32_t n_grp_tot = d_abs / 64u;
-    if (fast_pv_en && qid_abs == 2u && n_rep == 8u && (d_abs % 64u) == 0u &&
+    const uint32_t pv_scale_bytes = ((n_grp_tot + 1u) / 2u) * 4u;
+    if (fast_pv_en && qid_abs == 2u && n_rep == 8u && d_abs >= 64u && (d_abs % 64u) == 0u &&
             ((kv_buf->nb[1] | off_ca | off_cas) & 3u) == 0u &&
+            off_cas + pv_scale_bytes <= kv_buf->nb[1] &&
             rt_cnt == n_tokens * 8u && p_hist->ne[0] > 0 &&
-            n_tokens <= ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
+            n_tokens <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
+            g_cnt <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
         vk_pipeline fast_pipe = nullptr;
         uint32_t pv_groups = 1u;
-        if ((req_g == 5u || (req_g == 0u && n_tokens >= 32u)) && (n_grp_tot % 5u) == 0u && ctx->device->pipeline_solokv_pv_fast_g5) {
-            fast_pipe = (!no_f16_pv && ctx->device->pipeline_solokv_pv_fast_g5_f16)
-                ? ctx->device->pipeline_solokv_pv_fast_g5_f16
-                : ctx->device->pipeline_solokv_pv_fast_g5;
+        const uint64_t n_wg_g3 = (uint64_t) CEIL_DIV(n_grp_tot, 3u) * n_tokens * g_cnt;
+        const uint64_t n_wg_g5 = (uint64_t) CEIL_DIV(n_grp_tot, 5u) * n_tokens * g_cnt;
+        const bool g5_tail = (n_grp_tot % 5u) != 0u;
+        const bool g3_tail = (n_grp_tot % 3u) != 0u;
+        vk_pipeline g5_p  = g5_tail ? ctx->device->pipeline_solokv_pv_fast_g5_tail  : ctx->device->pipeline_solokv_pv_fast_g5;
+        vk_pipeline g5_h  = g5_tail ? ctx->device->pipeline_solokv_pv_fast_g5_tail_f16 : ctx->device->pipeline_solokv_pv_fast_g5_f16;
+        vk_pipeline g3_p  = g3_tail ? ctx->device->pipeline_solokv_pv_fast_g3_tail  : ctx->device->pipeline_solokv_pv_fast_g3;
+        vk_pipeline g3_h  = g3_tail ? ctx->device->pipeline_solokv_pv_fast_g3_tail_f16 : ctx->device->pipeline_solokv_pv_fast_g3_f16;
+        vk_pipeline g3w_p = g3_tail ? ctx->device->pipeline_solokv_pv_fast_g3w_tail : ctx->device->pipeline_solokv_pv_fast_g3w;
+        vk_pipeline g3w_h = g3_tail ? ctx->device->pipeline_solokv_pv_fast_g3w_tail_f16 : ctx->device->pipeline_solokv_pv_fast_g3w_f16;
+        if ((req_g == 5u || (req_g == 0u && n_wg_g5 >= 320u)) && g5_p) {
+            fast_pipe = (!no_f16_pv && g5_h) ? g5_h : g5_p;
             pv_groups = 5u;
-        } else if ((req_g == 3u || (req_g == 0u && n_tokens >= 16u)) && (n_grp_tot % 3u) == 0u && ctx->device->pipeline_solokv_pv_fast_g3) {
-            fast_pipe = (!no_f16_pv && ctx->device->pipeline_solokv_pv_fast_g3_f16)
-                ? ctx->device->pipeline_solokv_pv_fast_g3_f16
-                : ctx->device->pipeline_solokv_pv_fast_g3;
+        } else if ((req_g == 3u || (req_g == 0u && n_tokens >= 4u)) && g3_p) {
+            if (n_wg_g3 <= 96u && g3w_p) {
+                fast_pipe = (!no_f16_pv && g3w_h) ? g3w_h : g3w_p;
+            } else {
+                fast_pipe = (!no_f16_pv && g3_h) ? g3_h : g3_p;
+            }
             pv_groups = 3u;
         } else if (ctx->device->pipeline_solokv_pv_fast_g1) {
             fast_pipe = (!no_f16_pv && ctx->device->pipeline_solokv_pv_fast_g1_f16)
@@ -15603,7 +15642,7 @@ void ggml_vk_solokv_pv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
             };
             ggml_vk_dispatch_pipeline(ctx, subctx, fast_pipe,
                 {kv_sb, ggml_vk_tensor_subbuffer(ctx, p_hist), sel_sb, ggml_vk_tensor_subbuffer(ctx, dst)},
-                fpc, {n_grp_tot / pv_groups, n_tokens, g_cnt});
+                fpc, {CEIL_DIV(n_grp_tot, pv_groups), n_tokens, g_cnt});
             return;
         }
     }
@@ -23255,7 +23294,11 @@ static void ggml_backend_vk_kv_set_planar(ggml_tensor * tensor) {
         (tensor->type != GGML_TYPE_Q8_0 && tensor->type != GGML_TYPE_Q4_0) || tensor->ne[0] % 128 != 0 || !ggml_is_contiguous(tensor)) {
         return;
     }
-    const vk_device & device = ((ggml_backend_vk_buffer_context *) tensor->buffer->context)->dev_buffer->device;
+    const auto * buf_ctx = (const ggml_backend_vk_buffer_context *) tensor->buffer->context;
+    if (!buf_ctx || !buf_ctx->dev_buffer) {
+        return;
+    }
+    const vk_device & device = buf_ctx->dev_buffer->device;
     if (!ggml_vk_fa_bcast_q_device(device)) {
         return;
     }

@@ -35,6 +35,7 @@ layout(push_constant) uniform PushConstants {
 
 shared uint dk_s[64][33];
 shared float inv_freq_s[32];
+shared uint need_miss;
 
 float solokv_fp8e4m3_to_f32(uint u) {
     uint sign = (u & 0x80u) << 24u;
@@ -55,6 +56,40 @@ void main() {
     uint g    = gl_WorkGroupID.z;
     uint slot = gl_WorkGroupID.x * 8u + sg;
 
+    uint out_slot = tok * n_out + slot;
+    int cell = -1;
+    bool skip_slot = (slot >= n_out);
+    if (FIRST_TOK == 0u) {
+        if (tid == 0u) {
+            need_miss = 0u;
+        }
+        barrier();
+        int cand = -1;
+        if (!skip_slot) {
+            cell = sel_cells[out_slot];
+            if (cell < 0 || uint(cell) >= n_kv) {
+                if (g == 0u && lane == 0u) {
+                    rope_idx[out_slot] = -1;
+                }
+                skip_slot = true;
+            } else {
+                cand = hash_slot[uint(cell) & 0x3FFFu];
+                if (cand >= 0 && uint(cand) < n_out && sel_cells[uint(cand)] == cell) {
+                    if (g == 0u && lane == 0u) {
+                        rope_idx[out_slot] = cand;
+                    }
+                    skip_slot = true;
+                } else if (lane == 0u) {
+                    atomicOr(need_miss, 1u);
+                }
+            }
+        }
+        barrier();
+        if (need_miss == 0u) {
+            return;
+        }
+    }
+
     uint dk_g = g * dk_nb2_w;
     for (uint idx = tid; idx < 64u * 32u; idx += 256u) {
         uint d  = idx >> 5u;
@@ -66,24 +101,15 @@ void main() {
     }
     barrier();
 
-    if (slot >= n_out) {
+    if (skip_slot) {
         return;
     }
 
-    uint out_slot = tok * n_out + slot;
-    int cell = sel_cells[out_slot];
-    if (cell < 0 || uint(cell) >= n_kv) {
-        if (g == 0u && lane == 0u) {
-            rope_idx[out_slot] = -1;
-        }
-        return;
-    }
-
-    if (FIRST_TOK == 0u) {
-        int cand = hash_slot[uint(cell) & 0x3FFFu];
-        if (cand >= 0 && uint(cand) < n_out && sel_cells[uint(cand)] == cell) {
+    if (FIRST_TOK != 0u) {
+        cell = sel_cells[out_slot];
+        if (cell < 0 || uint(cell) >= n_kv) {
             if (g == 0u && lane == 0u) {
-                rope_idx[out_slot] = cand;
+                rope_idx[out_slot] = -1;
             }
             return;
         }

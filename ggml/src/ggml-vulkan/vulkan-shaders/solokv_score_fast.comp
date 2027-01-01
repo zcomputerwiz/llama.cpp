@@ -93,10 +93,9 @@ void main() {
     uint q_tok_u4 = (g * n_tokens + tok) * 8u * width_u4;
     uint n_grp    = d_abs >> 6u;
 
-    // Prefetch grp=0 and bulk FP16 scales during rotary loop to overlap cache/DRAM latency.
-    uvec4 sc_v0 = kv_u4[row_u4 + off_cas_u4];
-    uvec4 sc_v1 = (n_grp > 8u) ? kv_u4[row_u4 + off_cas_u4 + 1u] : uvec4(0u);
-    uvec4 b_cur = (n_grp > 0u) ? kv_u4[row_u4 + off_ca_u4 + lane_d] : uvec4(0u);
+    // Prefetch grp=0 and the first 8 FP16 scales during rotary loop to overlap cache/DRAM latency.
+    uvec4 sc_cur = (n_grp > 0u) ? kv_u4[row_u4 + off_cas_u4] : uvec4(0u);
+    uvec4 b_cur  = (n_grp > 0u) ? kv_u4[row_u4 + off_ca_u4 + lane_d] : uvec4(0u);
 
     float acc[8];
     [[unroll]] for (uint h = 0u; h < 8u; ++h) {
@@ -139,23 +138,13 @@ void main() {
     }
 
     uint q_rot_u4 = 8u;
-    for (uint grp = 0u; grp < n_grp; ++grp) {
-        uvec4 b_nxt = (grp + 1u < n_grp) ? kv_u4[row_u4 + off_ca_u4 + (grp + 1u) * 2u + lane_d] : uvec4(0u);
-        uint wi = grp >> 1u;
-        uint sc_word;
-        if (n_grp <= 16u) {
-            if (wi < 4u) {
-                sc_word = (wi == 0u) ? sc_v0.x : ((wi == 1u) ? sc_v0.y : ((wi == 2u) ? sc_v0.z : sc_v0.w));
-            } else {
-                uint wi2 = wi - 4u;
-                sc_word = (wi2 == 0u) ? sc_v1.x : ((wi2 == 1u) ? sc_v1.y : ((wi2 == 2u) ? sc_v1.z : sc_v1.w));
-            }
-        } else {
-            uvec4 tmp = kv_u4[row_u4 + off_cas_u4 + (grp >> 3u)];
+    for (uint g0 = 0u; g0 < n_grp; g0 += 8u) {
+        uint g_end = min(g0 + 8u, n_grp);
+        for (uint grp = g0; grp < g_end; ++grp) {
+            uvec4 b_nxt = (grp + 1u < n_grp) ? kv_u4[row_u4 + off_ca_u4 + (grp + 1u) * 2u + lane_d] : uvec4(0u);
             uint wj = (grp >> 1u) & 3u;
-            sc_word = (wj == 0u) ? tmp.x : ((wj == 1u) ? tmp.y : ((wj == 2u) ? tmp.z : tmp.w));
-        }
-        float sc = unpackHalf2x16(((grp & 1u) != 0u) ? (sc_word >> 16u) : (sc_word & 0xFFFFu)).x;
+            uint sc_word = (wj == 0u) ? sc_cur.x : ((wj == 1u) ? sc_cur.y : ((wj == 2u) ? sc_cur.z : sc_cur.w));
+            float sc = unpackHalf2x16(((grp & 1u) != 0u) ? (sc_word >> 16u) : (sc_word & 0xFFFFu)).x;
 
         uint ql_base = q_tok_u4 + q_rot_u4 + grp * 8u + lane_d * 2u;
         uint qh_base = ql_base + 4u;
@@ -282,6 +271,10 @@ void main() {
         }
 #endif
         b_cur = b_nxt;
+        }
+        if (g0 + 8u < n_grp) {
+            sc_cur = kv_u4[row_u4 + off_cas_u4 + (g0 >> 3u) + 1u];
+        }
     }
 
     [[unroll]] for (uint h = 0u; h < 8u; ++h) {

@@ -10,6 +10,7 @@
 
 layout(constant_id = 0) const uint N_GROUPS = 3u;
 layout(constant_id = 1) const uint SG_COUNT = 4u;
+layout(constant_id = 3) const uint TAIL_MASK = 0u;
 
 layout(local_size_x_id = 2, local_size_y = 1, local_size_z = 1) in;
 
@@ -29,7 +30,7 @@ layout(push_constant) uniform PushConstants {
     uint has_sel;
 };
 
-shared float s_out[SG_COUNT][8][64];
+shared float s_out[SG_COUNT][8][32];
 
 void main() {
     // Wave32 mapping: 32 lanes cover 32 packed bytes (lo + hi = 64 dims) of one scale group.
@@ -46,6 +47,9 @@ void main() {
     uint h_idx      = lane >> 2u;
     uint byte_word  = lane >> 2u;
     uint byte_shift = (lane & 3u) * 8u;
+    uint n_grp_tot  = d_abs >> 6u;
+    uint max_grp    = (TAIL_MASK != 0u) ? (n_grp_tot - 1u) : 0u;
+    uint max_sc_w   = (TAIL_MASK != 0u) ? (max_grp >> 1u) : 0u;
     uint sc_base0   = group0 >> 1u;
     uint sc_odd     = group0 & 1u;
 
@@ -93,15 +97,17 @@ void main() {
                     p01[h] = f16vec2(subgroupShuffle(p_local, h * 4u + cp),
                                      subgroupShuffle(p_local, h * 4u + cp + 1u));
                 }
+                uint sc_w_b = (TAIL_MASK != 0u) ? min(sc_base0 + 1u, max_sc_w) : (sc_base0 + 1u);
+                uint sc_w_c = (TAIL_MASK != 0u) ? min(sc_base0 + 2u, max_sc_w) : (sc_base0 + 2u);
                 uint sw0_a = kv_u32[row0 + off_cas_w + sc_base0];
                 uint sw1_a = kv_u32[row1 + off_cas_w + sc_base0];
-                uint sw0_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row0 + off_cas_w + sc_base0 + 1u] : 0u;
-                uint sw1_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row1 + off_cas_w + sc_base0 + 1u] : 0u;
-                uint sw0_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row0 + off_cas_w + sc_base0 + 2u] : 0u;
-                uint sw1_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row1 + off_cas_w + sc_base0 + 2u] : 0u;
+                uint sw0_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row0 + off_cas_w + sc_w_b] : 0u;
+                uint sw1_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row1 + off_cas_w + sc_w_b] : 0u;
+                uint sw0_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row0 + off_cas_w + sc_w_c] : 0u;
+                uint sw1_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row1 + off_cas_w + sc_w_c] : 0u;
 
                 [[unroll]] for (uint gi = 0u; gi < N_GROUPS; ++gi) {
-                    uint grp = group0 + gi;
+                    uint grp = (TAIL_MASK != 0u) ? min(group0 + gi, max_grp) : (group0 + gi);
                     uint rel = sc_odd + gi;
                     uint wi  = rel >> 1u;
                     uint scw0 = (wi == 0u) ? sw0_a : ((wi == 1u) ? sw0_b : sw0_c);
@@ -128,12 +134,14 @@ void main() {
                 [[unroll]] for (uint h = 0u; h < 8u; ++h) {
                     p_h[h] = subgroupShuffle(p_local, h * 4u + c);
                 }
+                uint sc_w_b = (TAIL_MASK != 0u) ? min(sc_base0 + 1u, max_sc_w) : (sc_base0 + 1u);
+                uint sc_w_c = (TAIL_MASK != 0u) ? min(sc_base0 + 2u, max_sc_w) : (sc_base0 + 2u);
                 uint sw_a = kv_u32[row_w + off_cas_w + sc_base0];
-                uint sw_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row_w + off_cas_w + sc_base0 + 1u] : 0u;
-                uint sw_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row_w + off_cas_w + sc_base0 + 2u] : 0u;
+                uint sw_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row_w + off_cas_w + sc_w_b] : 0u;
+                uint sw_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row_w + off_cas_w + sc_w_c] : 0u;
 
                 [[unroll]] for (uint gi = 0u; gi < N_GROUPS; ++gi) {
-                    uint grp = group0 + gi;
+                    uint grp = (TAIL_MASK != 0u) ? min(group0 + gi, max_grp) : (group0 + gi);
                     uint rel = sc_odd + gi;
                     uint wi  = rel >> 1u;
                     uint scw = (wi == 0u) ? sw_a : ((wi == 1u) ? sw_b : sw_c);
@@ -160,12 +168,14 @@ void main() {
             [[unroll]] for (uint h = 0u; h < 8u; ++h) {
                 p_h[h] = subgroupShuffle(p_local, h * 4u + c);
             }
+            uint sc_w_b = (TAIL_MASK != 0u) ? min(sc_base0 + 1u, max_sc_w) : (sc_base0 + 1u);
+            uint sc_w_c = (TAIL_MASK != 0u) ? min(sc_base0 + 2u, max_sc_w) : (sc_base0 + 2u);
             uint sw_a = kv_u32[row_w + off_cas_w + sc_base0];
-            uint sw_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row_w + off_cas_w + sc_base0 + 1u] : 0u;
-            uint sw_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row_w + off_cas_w + sc_base0 + 2u] : 0u;
+            uint sw_b = (N_GROUPS > 1u && (sc_odd + N_GROUPS > 2u)) ? kv_u32[row_w + off_cas_w + sc_w_b] : 0u;
+            uint sw_c = (N_GROUPS > 3u && (sc_odd + N_GROUPS > 4u)) ? kv_u32[row_w + off_cas_w + sc_w_c] : 0u;
 
             [[unroll]] for (uint gi = 0u; gi < N_GROUPS; ++gi) {
-                uint grp = group0 + gi;
+                uint grp = (TAIL_MASK != 0u) ? min(group0 + gi, max_grp) : (group0 + gi);
                 uint rel = sc_odd + gi;
                 uint wi  = rel >> 1u;
                 uint scw = (wi == 0u) ? sw_a : ((wi == 1u) ? sw_b : sw_c);
@@ -186,25 +196,38 @@ void main() {
 
     uint out_base = (g * rt_total + tok * 8u) * d_abs;
     [[unroll]] for (uint gi = 0u; gi < N_GROUPS; ++gi) {
+        if (TAIL_MASK != 0u && group0 + gi >= n_grp_tot) {
+            continue;
+        }
+        uint d_base = (group0 + gi) * 64u;
         [[unroll]] for (uint h = 0u; h < 8u; ++h) {
             s_out[sg][h][lane] = lo[gi][h];
-            s_out[sg][h][lane + 32u] = hi[gi][h];
         }
         barrier();
         if (sg == 0u) {
-            uint d_base = (group0 + gi) * 64u;
             [[unroll]] for (uint h = 0u; h < 8u; ++h) {
                 float sl = 0.0;
-                float sh = 0.0;
                 [[unroll]] for (uint w = 0u; w < SG_COUNT; ++w) {
                     sl += s_out[w][h][lane];
-                    sh += s_out[w][h][lane + 32u];
                 }
                 dst[out_base + h * d_abs + d_base + lane] = sl;
+            }
+        }
+        barrier();
+        [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+            s_out[sg][h][lane] = hi[gi][h];
+        }
+        barrier();
+        if (sg == 0u) {
+            [[unroll]] for (uint h = 0u; h < 8u; ++h) {
+                float sh = 0.0;
+                [[unroll]] for (uint w = 0u; w < SG_COUNT; ++w) {
+                    sh += s_out[w][h][lane];
+                }
                 dst[out_base + h * d_abs + d_base + lane + 32u] = sh;
             }
         }
-        if (gi + 1u < N_GROUPS) {
+        if (gi + 1u < N_GROUPS && (TAIL_MASK == 0u || group0 + gi + 1u < n_grp_tot)) {
             barrier();
         }
     }
