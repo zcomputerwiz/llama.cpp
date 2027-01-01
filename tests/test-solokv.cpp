@@ -1325,7 +1325,7 @@ static bool run_int4_score_case(ggml_backend_dev_t device, int n_tokens) {
         }
         std::vector<int32_t> cells(n_sel * n_tokens);
         for (int i = 0; i < n_sel * n_tokens; ++i) {
-            cells[i] = i < n_sel || i % 9 == 0 ? -1 : (i * 7) % n_kv;
+            cells[i] = (n_tokens >= 16 && i < n_sel) || i % 9 == 0 ? -1 : (i * 7) % n_kv;
         }
         ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
         ggml_backend_tensor_set(sel, cells.data(), 0, ggml_nbytes(sel));
@@ -1384,8 +1384,9 @@ int main() {
             ok &= run_fused_backend_case(1, 2, 16, true, device, 192, 1856);
         }
         if (std::strncmp(name, "CUDA", 4) == 0) {
-            ok &= run_int4_score_case(device, 2);
-            ok &= run_int4_score_case(device, 16);
+            for (int n_tokens : { 2, 8, 16 }) {
+                ok &= run_int4_score_case(device, n_tokens);
+            }
             for (int n_tokens : { 2, 4, 16 }) {
                 ok &= run_int4_pv_case(device, n_tokens);
             }

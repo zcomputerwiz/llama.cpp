@@ -24,4 +24,6 @@ CUDA batches single-column row gathers used by the history selector. Set `GGML_C
 
 On Ampere and newer NVIDIA GPUs, sparse INT4 value accumulation uses Tensor Cores for batches of at least 16 queries with at least 512 history entries. It uses F16 operands and F32 accumulation. Set `GGML_CUDA_SOLOKV_NO_TILED_PV=1` to use the grouped F32 path.
 
+For eligible Ampere and newer CUDA verifier batches, two tokens use one rotary preparation dispatch. Wider batches use a per-device atomic lookup to share matching keys with the first token. Set `GGML_CUDA_SOLOKV_VERIFY_ROPE_LOOKUP=0` to force direct preparation or `=1` to force the lookup for A/B tests.
+
 For smaller batches with 64 rotary dimensions, CUDA can reconstruct each rotary key dimension with eight cooperating lanes and F32 accumulation. Set `GGML_CUDA_SOLOKV_NO_PARALLEL_ROPE=1` to use the original reduction for A/B tests.

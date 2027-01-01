@@ -575,7 +575,7 @@ static __global__ void solokv_prepare_rope_f16_kernel(
 
 static constexpr int SOLOKV_ROPE_HASH_MASK = 16383;
 
-template<bool first_tok>
+template<bool use_lookup, bool first_tok = false>
 static __global__ void solokv_prepare_rope_sel_f16_kernel(
         const uint8_t * __restrict__ kv_buf,
         const void    * __restrict__ dk_rope,
@@ -583,7 +583,7 @@ static __global__ void solokv_prepare_rope_sel_f16_kernel(
         const int32_t * __restrict__ sel_cells,
         half          * __restrict__ rope_sel,
         int32_t       * __restrict__ rope_idx,
-        int32_t       * __restrict__ hash_slot,
+        uint32_t      * __restrict__ hash_slot,
         int64_t n_kv,
         int64_t n_out,
         int64_t n_tokens,
@@ -602,7 +602,7 @@ static __global__ void solokv_prepare_rope_sel_f16_kernel(
 
     const int warp = threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
-    const int64_t tok = first_tok ? 0 : ((int64_t) blockIdx.y + 1);
+    const int64_t tok = first_tok ? 0 : (int64_t) blockIdx.y + use_lookup;
     const int64_t g = blockIdx.z;
     const int64_t slot = (int64_t) blockIdx.x * warps + warp;
 
@@ -621,18 +621,15 @@ static __global__ void solokv_prepare_rope_sel_f16_kernel(
     const int64_t out_slot = tok * n_out + slot;
     const int32_t cell = sel_cells[out_slot];
     if (cell < 0 || cell >= n_kv) {
-        if (g == 0 && lane == 0) {
-            rope_idx[out_slot] = -1;
-        }
         return;
     }
 
     // Reuse rotary keys computed for token 0 when later verify tokens select the same cell.
-    if constexpr (!first_tok) {
-        const int32_t cand = hash_slot[cell & SOLOKV_ROPE_HASH_MASK];
-        if (cand >= 0 && cand < n_out && sel_cells[cand] == cell) {
+    if constexpr (use_lookup && !first_tok) {
+        const uint32_t cand = hash_slot[cell & SOLOKV_ROPE_HASH_MASK];
+        if (cand < n_out && sel_cells[cand] == cell) {
             if (g == 0 && lane == 0) {
-                rope_idx[out_slot] = cand;
+                rope_idx[out_slot] = (int32_t) cand;
             }
             return;
         }
@@ -648,10 +645,12 @@ static __global__ void solokv_prepare_rope_sel_f16_kernel(
     solokv_compute_rope_warp_f16(kv_buf, dk_s, kv_pos, dst_c, cell, n_kv, n_pos_per_embd, kv_nb1,
             off_cr, off_crs, inv_freq, sector, sec0, sec1, sec2, is_imrope, is_mrope, lane);
 
-    if (g == 0 && lane == 0) {
-        rope_idx[out_slot] = (int32_t) out_slot;
-        if constexpr (first_tok) {
-            hash_slot[cell & SOLOKV_ROPE_HASH_MASK] = (int32_t) slot;
+    if constexpr (use_lookup) {
+        if (g == 0 && lane == 0) {
+            rope_idx[out_slot] = (int32_t) out_slot;
+            if constexpr (first_tok) {
+                atomicMin(hash_slot + (cell & SOLOKV_ROPE_HASH_MASK), (uint32_t) slot);
+            }
         }
     }
 }
@@ -778,7 +777,12 @@ static __global__ void solokv_score_int4_tile_kernel(
     const uint8_t * my_rows[n_tiles];
 #pragma unroll
     for (int t = 0; t < n_tiles; ++t) {
-        ridx[t] = (indexed_rope && valid[t]) ? rope_idx[tok * n_out + slots[t]] : my_cells[t];
+        if constexpr (indexed_rope) {
+            const int64_t out_slot = tok * n_out + slots[t];
+            ridx[t] = rope_idx && valid[t] ? rope_idx[out_slot] : (int32_t) out_slot;
+        } else {
+            ridx[t] = my_cells[t];
+        }
         my_rows[t] = valid[t] ? (kv_buf + (size_t) my_cells[t] * kv_nb1) : nullptr;
     }
     [[maybe_unused]] const int width = d_rot + d_abs;
@@ -1979,27 +1983,34 @@ void ggml_cuda_solokv_score(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         const size_t n_sel_tot = (size_t) n_tokens * n_out;
         const size_t q_elements = (size_t) (d_rot + d_abs) * n_tokens * n_rep * g_cnt;
         ggml_cuda_pool_alloc<half> rope_sel(ctx.pool(), (size_t) g_cnt * n_sel_tot * d_rot);
-        ggml_cuda_pool_alloc<int32_t> rope_idx(ctx.pool(), n_sel_tot);
-        ggml_cuda_pool_alloc<int32_t> hash_slot(ctx.pool(), SOLOKV_ROPE_HASH_MASK + 1);
-        CUDA_CHECK(cudaMemsetAsync(hash_slot.get(), 0xFF, (SOLOKV_ROPE_HASH_MASK + 1) * sizeof(int32_t), ctx.stream()));
+        ggml_cuda_pool_alloc<int32_t> rope_idx(ctx.pool());
+        ggml_cuda_pool_alloc<uint32_t> hash_slot(ctx.pool());
+        static const int lookup_override = [] {
+            const char * value = std::getenv("GGML_CUDA_SOLOKV_VERIFY_ROPE_LOOKUP");
+            return value ? int(std::atoi(value) != 0) : -1;
+        }();
+        const bool use_lookup = lookup_override < 0 ? n_tokens > 2 : lookup_override != 0;
 
         constexpr int rope_warps = 8;
         const uint32_t sel_blocks = (uint32_t) ((n_out + rope_warps - 1) / rope_warps);
-        const dim3 g0(sel_blocks, 1, (uint32_t) g_cnt);
-        solokv_prepare_rope_sel_f16_kernel<true><<<g0, rope_warps * WARP_SIZE, 0, ctx.stream()>>>(
-            static_cast<const uint8_t *>(kv_buf->data), dk_rope->data,
-            static_cast<const int32_t *>(kv_pos->data), static_cast<const int32_t *>(sel_cells->data),
-            rope_sel.get(), rope_idx.get(), hash_slot.get(),
-            n_kv, n_out, n_tokens, kv_pos->ne[0] / n_kv, kv_buf->nb[1], dk_rope->nb[1], dk_rope->nb[2],
-            off_cr, off_crs, frequencies, sec0, sec1, sec2, rope_mode);
-        if (n_tokens > 1) {
-            const dim3 g1(sel_blocks, (uint32_t) (n_tokens - 1), (uint32_t) g_cnt);
-            solokv_prepare_rope_sel_f16_kernel<false><<<g1, rope_warps * WARP_SIZE, 0, ctx.stream()>>>(
-                static_cast<const uint8_t *>(kv_buf->data), dk_rope->data,
-                static_cast<const int32_t *>(kv_pos->data), static_cast<const int32_t *>(sel_cells->data),
-                rope_sel.get(), rope_idx.get(), hash_slot.get(),
-                n_kv, n_out, n_tokens, kv_pos->ne[0] / n_kv, kv_buf->nb[1], dk_rope->nb[1], dk_rope->nb[2],
-                off_cr, off_crs, frequencies, sec0, sec1, sec2, rope_mode);
+        const auto prepare = [&](auto lookup, auto first, uint32_t tokens) {
+            const dim3 grid(sel_blocks, tokens, (uint32_t) g_cnt);
+            solokv_prepare_rope_sel_f16_kernel<decltype(lookup)::value, decltype(first)::value>
+                <<<grid, rope_warps * WARP_SIZE, 0, ctx.stream()>>>(
+                    static_cast<const uint8_t *>(kv_buf->data), dk_rope->data,
+                    static_cast<const int32_t *>(kv_pos->data), static_cast<const int32_t *>(sel_cells->data),
+                    rope_sel.get(), rope_idx.get(), hash_slot.get(),
+                    n_kv, n_out, n_tokens, kv_pos->ne[0] / n_kv, kv_buf->nb[1], dk_rope->nb[1], dk_rope->nb[2],
+                    off_cr, off_crs, frequencies, sec0, sec1, sec2, rope_mode);
+        };
+        if (use_lookup) {
+            rope_idx.alloc(n_sel_tot);
+            hash_slot.alloc(SOLOKV_ROPE_HASH_MASK + 1);
+            CUDA_CHECK(cudaMemsetAsync(hash_slot.get(), 0xFF, (SOLOKV_ROPE_HASH_MASK + 1) * sizeof(uint32_t), ctx.stream()));
+            prepare(std::true_type{}, std::true_type{}, 1);
+            prepare(std::true_type{}, std::false_type{}, (uint32_t) (n_tokens - 1));
+        } else {
+            prepare(std::false_type{}, std::false_type{}, (uint32_t) n_tokens);
         }
 
         constexpr int pack_block = 256;
