@@ -1667,7 +1667,7 @@ static __global__ void solokv_pv_int4_tile_kernel(
 }
 #endif
 
-template<int n_splits>
+template<int n_splits, bool coalesce = true>
 static __global__ void solokv_pv_int4_grouped_kernel(
         const uint8_t * __restrict__ kv_buf,
         const float   * __restrict__ p_hist,
@@ -1698,26 +1698,65 @@ static __global__ void solokv_pv_int4_grouped_kernel(
 
     const int64_t begin = n_sel * split / n_splits;
     const int64_t end = n_sel * (split + 1) / n_splits;
-    for (int64_t s = begin; s < end; ++s) {
-        const int32_t cell = cells[s];
-        if (cell < 0 || cell >= n_kv) {
-            continue;
-        }
-        const float p_local = lane < n_heads ? reinterpret_cast<const float *>(probs + lane * p_nb1)[s] : 0.0f;
-        if (!__any_sync(0xffffffff, p_local != 0.0f)) {
-            continue;
-        }
-        const uint8_t * row = kv_buf + (size_t) cell * kv_nb1;
-        const float scale = solokv_fp16_to_f32(solokv_load_u16(row + off_cas + group * 2));
-        const uint8_t value = row[off_ca + packed];
-        const float v_lo = (float) ((value & 15) - 8) * scale;
-        const float v_hi = (float) ((value >> 4) - 8) * scale;
+    if constexpr (coalesce) {
+        // Read 32 consecutive cells and probabilities coalesced per warp to avoid unaligned row-stride stalls.
+        for (int64_t s0 = begin; s0 < end; s0 += WARP_SIZE) {
+            const int64_t s = s0 + lane;
+            const int32_t cell = s < end ? cells[s] : -1;
+            const bool cell_valid = cell >= 0 && cell < n_kv;
+            if (__ballot_sync(0xffffffff, cell_valid) == 0) {
+                continue;
+            }
+            float p_reg[n_heads];
+            bool any_nz = false;
 #pragma unroll
-        for (int head = 0; head < n_heads; ++head) {
-            const float p = __shfl_sync(0xffffffff, p_local, head);
-            if (p != 0.0f) {
-                lo[head] += p * v_lo;
-                hi[head] += p * v_hi;
+            for (int head = 0; head < n_heads; ++head) {
+                const float p = cell_valid ? reinterpret_cast<const float *>(probs + head * p_nb1)[s] : 0.0f;
+                p_reg[head] = p;
+                any_nz |= (p != 0.0f);
+            }
+            uint32_t mask = __ballot_sync(0xffffffff, any_nz);
+            while (mask != 0) {
+                const int k = __ffs(mask) - 1;
+                mask &= mask - 1;
+                const int32_t c = __shfl_sync(0xffffffff, cell, k);
+                const uint8_t * row = kv_buf + (size_t) c * kv_nb1;
+                const float scale = solokv_fp16_to_f32(solokv_load_u16(row + off_cas + group * 2));
+                const uint8_t value = row[off_ca + packed];
+                const float v_lo = (float) ((value & 15) - 8) * scale;
+                const float v_hi = (float) ((value >> 4) - 8) * scale;
+#pragma unroll
+                for (int head = 0; head < n_heads; ++head) {
+                    const float p = __shfl_sync(0xffffffff, p_reg[head], k);
+                    if (p != 0.0f) {
+                        lo[head] += p * v_lo;
+                        hi[head] += p * v_hi;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int64_t s = begin; s < end; ++s) {
+            const int32_t cell = cells[s];
+            if (cell < 0 || cell >= n_kv) {
+                continue;
+            }
+            const float p_local = lane < n_heads ? reinterpret_cast<const float *>(probs + lane * p_nb1)[s] : 0.0f;
+            if (!__any_sync(0xffffffff, p_local != 0.0f)) {
+                continue;
+            }
+            const uint8_t * row = kv_buf + (size_t) cell * kv_nb1;
+            const float scale = solokv_fp16_to_f32(solokv_load_u16(row + off_cas + group * 2));
+            const uint8_t value = row[off_ca + packed];
+            const float v_lo = (float) ((value & 15) - 8) * scale;
+            const float v_hi = (float) ((value >> 4) - 8) * scale;
+#pragma unroll
+            for (int head = 0; head < n_heads; ++head) {
+                const float p = __shfl_sync(0xffffffff, p_local, head);
+                if (p != 0.0f) {
+                    lo[head] += p * v_lo;
+                    hi[head] += p * v_hi;
+                }
             }
         }
     }
@@ -2182,14 +2221,24 @@ void ggml_cuda_solokv_pv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #endif
         constexpr int grouped_block_size = 64;
         const int tiles = (d_abs / 2 + grouped_block_size - 1) / grouped_block_size;
+        static const bool coalesce_pv = std::getenv("GGML_CUDA_SOLOKV_NO_COALESCE_PV") == nullptr;
         const auto launch = [&](auto splits, float * output, size_t split_stride) {
             const dim3 grouped_grid(tiles * decltype(splits)::value, (uint32_t) n_tokens, (uint32_t) g_cnt);
-            solokv_pv_int4_grouped_kernel<decltype(splits)::value><<<grouped_grid, grouped_block_size, 0, ctx.stream()>>>(
-                static_cast<const uint8_t *>(kv_buf->data),
-                static_cast<const float *>(p_hist->data),
-                static_cast<const int32_t *>(sel_cells->data), output,
-                n_kv, n_sel, kv_buf->nb[1], p_hist->nb[1], p_hist->nb[2],
-                dst->nb[1], dst->nb[2], split_stride, d_abs, off_ca, off_cas);
+            if (coalesce_pv) {
+                solokv_pv_int4_grouped_kernel<decltype(splits)::value, true><<<grouped_grid, grouped_block_size, 0, ctx.stream()>>>(
+                    static_cast<const uint8_t *>(kv_buf->data),
+                    static_cast<const float *>(p_hist->data),
+                    static_cast<const int32_t *>(sel_cells->data), output,
+                    n_kv, n_sel, kv_buf->nb[1], p_hist->nb[1], p_hist->nb[2],
+                    dst->nb[1], dst->nb[2], split_stride, d_abs, off_ca, off_cas);
+            } else {
+                solokv_pv_int4_grouped_kernel<decltype(splits)::value, false><<<grouped_grid, grouped_block_size, 0, ctx.stream()>>>(
+                    static_cast<const uint8_t *>(kv_buf->data),
+                    static_cast<const float *>(p_hist->data),
+                    static_cast<const int32_t *>(sel_cells->data), output,
+                    n_kv, n_sel, kv_buf->nb[1], p_hist->nb[1], p_hist->nb[2],
+                    dst->nb[1], dst->nb[2], split_stride, d_abs, off_ca, off_cas);
+            }
         };
 
         const auto launch_split = [&](auto splits) {
