@@ -6,6 +6,7 @@
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
+#include "expert-cache.cuh"
 #include "fattn.cuh"
 #include "fp8.cuh"
 #include "fwht.cuh"
@@ -3211,7 +3212,73 @@ static int ggml_cuda_try_fuse_dflash_conv(ggml_backend_cuda_context * ctx, const
     return residual ? 14 : 13;
 }
 
-int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+static bool ggml_cuda_topk_has_route_consumer(ggml_backend_cuda_context & ctx, const ggml_cgraph * graph,
+        int first, int graph_end, const ggml_tensor * logits, const ggml_tensor * ids) {
+    static const bool enabled = [] {
+        const char * option = std::getenv("GGML_CUDA_MOE_ROUTE_MAP");
+        return option && std::atoi(option) == 3;
+    }();
+    if (!enabled || ctx.curr_stream_no != 0 || !ctx.mmq_few_src1_cache.dev_ptr || !ctx.stream_context().concurrent_events.empty() ||
+            logits->ne[0] != 256 || logits->ne[1] != 8 || ids->ne[0] != 8 || ids->ne[1] != 8 ||
+            ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    const auto & device = ggml_cuda_info().devices[ctx.device];
+    if (device.cc != GGML_CUDA_CC_AMPERE_GA10X || device.warp_size != 32 || TOPK_MOE_ROWS_PER_BLOCK != 8) {
+        return false;
+    }
+    const uintptr_t ids_begin = reinterpret_cast<uintptr_t>(ids->data);
+    const size_t ids_bytes = std::max(ggml_nbytes(ids), 7*ids->nb[1] + 8*sizeof(int32_t));
+    // The gate/up and down projections are close to the router in the same MoE block.
+    const int end = std::min(graph_end, first + 24);
+    for (int j = first; j < end; ++j) {
+        const ggml_tensor * node = graph->nodes[j];
+        if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_cuda_is_view_or_noop(node)) {
+            continue;
+        }
+        const uintptr_t out_begin = reinterpret_cast<uintptr_t>(node->data);
+        if (node->op == GGML_OP_ARGSORT || (out_begin < ids_begin + ids_bytes && ids_begin < out_begin + ggml_nbytes(node))) {
+            return false;
+        }
+        if (node->op != GGML_OP_MUL_MAT_ID || node->src[2] != ids ||
+                node->src[0]->ne[2] != 256 || ggml_cuda_is_cached_expert_weight(node->src[0])) {
+            continue;
+        }
+        if (j + 2 < end && graph->nodes[j + 2]->op == GGML_OP_GLU) {
+            const ggml_tensor * glu = graph->nodes[j + 2];
+            const ggml_tensor * gate = glu->src[0];
+            const ggml_tensor * up = glu->src[1];
+            const ggml_tensor * other = graph->nodes[j + 1];
+            if (((gate == node && up == other) || (up == node && gate == other)) &&
+                    other->op == GGML_OP_MUL_MAT_ID && other->src[2] == ids &&
+                    !ggml_cuda_is_cached_expert_weight(other->src[0]) &&
+                    !ggml_cuda_should_fuse_mul_mat_vec_f(up, gate) &&
+                    ggml_cuda_should_fuse_grouped_expert_glu(up, gate, glu, ctx.device) &&
+                    ggml_cuda_can_fuse(graph, j, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, {})) {
+                const int outputs[] = { j + 2, j + 5 };
+                const bool shared_mmvq = ggml_cuda_match_shared_expert(graph, j, j + 3) &&
+                        ggml_cuda_should_fuse_mul_mat_vec_q(up) &&
+                        ggml_cuda_check_fusion_memory_ranges(graph, j, 6, outputs, 2);
+                if (!shared_mmvq) {
+                    return true;
+                }
+            }
+        }
+        // Match the standalone few-row down projection without admitting wide MMVQ gate/up pairs.
+        if (node->src[0]->ne[0] <= 2*QK_K &&
+                ggml_cuda_should_use_mmq_few(node->src[0], node->src[1], ids, node, device.cc)) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int graph_end) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
+    GGML_UNUSED(graph_end);
+#endif
     if (cgraph->nodes[i]->op == GGML_OP_REPEAT) {
         if (int skip = ggml_cuda_try_fuse_dflash_conv(cuda_ctx, cgraph, i)) {
             return skip;
@@ -3387,7 +3454,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                         ggml_cuda_should_use_topk_moe(node, logits, weights, ids) &&
                         ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
-                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
+                    bool emit_route_map = false;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+                    emit_route_map = ggml_cuda_topk_has_route_consumer(*cuda_ctx, cgraph, i + (int) ops.size(), graph_end, logits, ids);
+#endif
+                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args, emit_route_map);
                     return ops.size() - 1;
                 }
             } else if (!args.norm && !args.prob_bias) {
@@ -3402,7 +3473,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
                         ggml_cuda_should_use_topk_moe(softmax, logits, weights, ids) &&
                         ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
-                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
+                    bool emit_route_map = false;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+                    emit_route_map = ggml_cuda_topk_has_route_consumer(*cuda_ctx, cgraph, i + (int) ops.size(), graph_end, logits, ids);
+#endif
+                    ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args, emit_route_map);
                     return ops.size() - 1;
                 }
             }

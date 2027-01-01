@@ -1,7 +1,6 @@
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/common-reduce.cuh"
-#include "graph.cuh"
 #include "ggml.h"
 #include "quantize.cuh"
 #include "topk-moe.cuh"
@@ -716,7 +715,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
                            const ggml_tensor *             denom,
                            const ggml_tensor *             scale,
                            const ggml_tensor *             bias,
-                           const ggml_cuda_topk_moe_args & args) {
+                           const ggml_cuda_topk_moe_args & args, bool emit_route_map) {
     GGML_ASSERT(logits->type == GGML_TYPE_F32);
     GGML_ASSERT(weights->type == GGML_TYPE_F32);
     GGML_ASSERT(ids->type == GGML_TYPE_I32);
@@ -772,17 +771,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
-    static const int route_mode = [] {
-        const char * option = std::getenv("GGML_CUDA_MOE_ROUTE_MAP");
-        return option ? std::atoi(option) : 0;
-    }();
-    auto & cache = ctx.mmq_few_src1_cache;
-    const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
-    if (route_mode == 3 && cc == GGML_CUDA_CC_AMPERE_GA10X && warp_size == 32 && TOPK_MOE_ROWS_PER_BLOCK == 8 &&
-            n_experts == 256 && n_rows == 8 && n_expert_used == 8 &&
-            ids->nb[0] == sizeof(int32_t) && ctx.curr_stream_no == 0 &&
-            ctx.stream_context().concurrent_events.empty() && cache.dev_ptr) {
+    if (emit_route_map) {
+        auto & cache = ctx.mmq_few_src1_cache;
         static_assert(MMQ_FEW_ROUTE_MAX_ENTRIES == 64);
         static_assert((MMQ_FEW_ROUTE_MAX_ENTRIES * (MMQ_FEW_PAIR_INTS + 1)) * sizeof(int) <= cache.ROUTE_CAPACITY);
         config.route_map = reinterpret_cast<int *>(cache.dev_ptr + cache.CAPACITY / sizeof(int4));
@@ -791,6 +781,8 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
         const int64_t si1 = ids->nb[1] / (int64_t) sizeof(int32_t);
         cache.set_routes_pending(ids, std::max(ggml_nbytes(ids), min_bytes), n_experts, n_expert_used, n_rows, si1, MMQ_FEW_ROUTE_MAX_ENTRIES);
     }
+#else
+    GGML_UNUSED(emit_route_map);
 #endif
 
     if (bias) {

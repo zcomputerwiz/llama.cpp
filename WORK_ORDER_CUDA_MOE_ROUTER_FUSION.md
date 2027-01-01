@@ -4,7 +4,7 @@
 
 Build the shared routed-expert map in the existing CUDA top-k router launch. Remove the standalone map-build node from the eight-row DMTP verifier on the two RTX 3090s. Preserve router outputs, activation quantization, and verifier numerics.
 
-Start from development commit d49f80bd2. The routing-map prototype and skipped-row hash fix are local changes in [the solokv-reviewed worktree](D:/DeepThought/Projects/llama.cpp-solokv-review). If working in a separate checkout, bring over the relevant diff or use it as a reference. Both prototype modes are still opt-in. See the [routing work order](WORK_ORDER_CUDA_MOE_ROUTING.md#device-routing-map-experiment) for the existing controls and raw artifacts.
+The routing-map prototypes, skipped-row hash fix, and experimental router fusion landed on development in 66fec8e02. See the [routing work order](WORK_ORDER_CUDA_MOE_ROUTING.md#device-routing-map-experiment) for the original controls and raw artifacts.
 
 ## Baseline
 
@@ -42,3 +42,24 @@ python -u bench-dmtp.py extreme --dmtp --blocks 4600 --ctx 147456 --ub 1024 --to
 ~~~
 
 Return the patch, exact switches, trace and benchmark paths, and matched timing results. Keep the path opt-in unless repeated captures show lower median verifier time with comparable p95 and the long workload preserves parity.
+
+## Consumer gate handoff
+
+Mode 3 emits the route map only when it sees a compatible grouped expert projection or a standalone few-row down projection using the same ID tensor in the current graph segment. The lookahead stops at a new router or an intervening write that overlaps the IDs, and it excludes cached expert weights that remap IDs. The existing counter remains the default with the option unset or set to 0. Mode 3 remains opt-in through `GGML_CUDA_MOE_ROUTE_MAP=3`.
+
+Built llama-server and test-backend-ops with CUDA for SM86. The fixed-logit probe matched all 48 cases across modes 0 and 3 on the two RTX 3090s. All four matched DMTP captures produced identical text and accepted 397 of 798 drafts. Both positive mode 3 captures recorded 3,985 fused router launches per GPU, with one map-driven gate/up pack and one map-driven down pack per launch. The mode 3 negative control set both grouped thresholds to 0 and recorded zero fused router launches on either GPU.
+
+### Matched verifier replay
+
+Used 16,608 prompt tokens and 512 generated tokens, SoloKV Extreme, tensor split, eight verifier rows, and eight selected experts per row. Matched CUDA replays by width and KV/attention shape. The earlier bucket contributed 62 replays per capture, and the later bucket contributed 35. The capture order was 0, 3, 3, 0.
+
+| Pair | KV bucket | Counter median / p95 (ms) | Gated router median / p95 (ms) |
+|---|---|---:|---:|
+| 1 | Earlier | 18.809 / 22.311 | 18.471 / 21.042 |
+| 1 | Later | 18.912 / 22.350 | 18.055 / 20.361 |
+| 2, reverse order | Earlier | 18.216 / 21.038 | 19.253 / 23.312 |
+| 2, reverse order | Later | 18.773 / 22.268 | 18.612 / 23.359 |
+
+Host CPU load was 34.7% and 24.2% in the counter runs and 30.2% and 32.0% in the fused runs. The gate preserves the intended dispatch. The median and p95 deltas vary across captures, so the counter stays the default.
+
+The CUDA captures, JSON, parity logs, and `rf-consumer-timing.py` are under `D:/DeepThought/llama-p2p/solokv-author/rf-consumer-*`.

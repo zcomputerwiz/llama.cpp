@@ -27,7 +27,7 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
 
 // try and fuse nodes starting at node i and return the number of nodes to skip
-int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, int graph_end);
 
 // Computes node i together with the quantized src1 of the MUL_MAT that follows it. Returns false if this is not possible.
 bool ggml_cuda_try_compute_pack(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i);

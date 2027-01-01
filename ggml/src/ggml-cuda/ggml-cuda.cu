@@ -3071,7 +3071,8 @@ static bool ggml_cuda_eval_node(
         ggml_backend_cuda_context * cuda_ctx,
         ggml_cgraph               * cgraph,
         int                       & i,
-        bool                        integrated) {
+        bool                        integrated,
+        int                         graph_end) {
     ggml_tensor * node = cgraph->nodes[i];
 
     if (ggml_cuda_is_view_or_noop(node)) {
@@ -3087,7 +3088,7 @@ static bool ggml_cuda_eval_node(
     if (node->op == GGML_OP_RMS_NORM && node->name[0] == 'e') {
         ggml_cuda_expert_trace_node(*cuda_ctx, node);
     }
-    int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+    int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i, graph_end);
 
     // only the first node of a fused group can join
     for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -3288,7 +3289,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 prev_i = i;
 
-                if (ggml_cuda_eval_node(cuda_ctx, cgraph, i, integrated)) {
+                int graph_end = cgraph->n_nodes;
+#ifdef USE_CUDA_GRAPH
+                if (use_cuda_graph && chunk_size > 0) {
+                    graph_end = std::min(graph_end, chunk_end);
+                }
+#endif
+                if (ggml_cuda_eval_node(cuda_ctx, cgraph, i, integrated, graph_end)) {
                     if (!is_concurrent_event_active) {
                         try_launch_concurrent_event(node);
                     }
@@ -3445,7 +3452,7 @@ static void ggml_cuda_eval_subgraph_nodes(ggml_backend_cuda_context * cuda_ctx, 
     ggml_cuda_expert_batch expert_batch;
     const bool integrated = ggml_cuda_info().devices[cuda_ctx->device].integrated;
     for (int i = first; i < cgraph->n_nodes; ++i) {
-        ggml_cuda_eval_node(cuda_ctx, cgraph, i, integrated);
+        ggml_cuda_eval_node(cuda_ctx, cgraph, i, integrated, cgraph->n_nodes);
     }
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
@@ -3555,7 +3562,7 @@ struct ggml_cuda_shared_branch {
             if (!scratch && matches(cg, i, next)) {
                 launch(ctx, next);
             }
-            ggml_cuda_eval_node(&ctx, cg, i, false);
+            ggml_cuda_eval_node(&ctx, cg, i, false, cg->n_nodes);
         }
         // [TAG_CONVERT_SCRATCH]
         ctx.convert_scratch_clear();

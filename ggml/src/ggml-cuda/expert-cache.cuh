@@ -4,6 +4,7 @@
 
 ggml_backend_buffer_t ggml_cuda_place_experts(ggml_context * ctx, ggml_backend_buffer_type_t buft);
 void ggml_cuda_expert_cache_stats();
+bool ggml_cuda_is_cached_expert_weight(const ggml_tensor * weight);
 
 // Pair projections only within one evaluation of a graph or subgraph.
 struct ggml_cuda_expert_batch {

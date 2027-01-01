@@ -66,3 +66,5 @@ The CUDA node capture confirmed that sharing halved the map-build rate per eligi
 The forced-hash check completed 512 generated tokens with the 160-resident-expert cache and hot-first dispatch enabled. The capture contains both the expert-cache routing kernels and the hash quantizer.
 
 Short profiled requests produced different text from the unprofiled requests even with the counter control. Repeated the 16,608-token prompt and 512-token decode twice per mode without profiling, alternating the counter and shared-map modes. All four outputs matched exactly, with 391 of 834 drafts accepted each time.
+
+The later router-fused mode (3) builds the map only when a compatible projection can consume it in the same graph segment. The [consumer gate handoff](WORK_ORDER_CUDA_MOE_ROUTER_FUSION.md#consumer-gate-handoff) records the parity check, negative control, and matched verifier median and p95. This mode remains opt-in.
