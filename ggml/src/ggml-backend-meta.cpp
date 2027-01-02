@@ -3258,6 +3258,42 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     return i_delayed;
                 }
 
+                // fuse W@x + scale(B@(A@x)) when both W and A are axis-0 partial and B is mirrored
+                if (i_delayed + 4 < cgraph->n_nodes &&
+                        ggml_node_get_use_count(cgraph, i_delayed + 1) == 1 &&
+                        ggml_node_get_use_count(cgraph, i_delayed + 2) == 1 &&
+                        ggml_node_get_use_count(cgraph, i_delayed + 3) == 1) {
+                    ggml_tensor * a_cur  = cgraph->nodes[i_delayed + 1];
+                    ggml_tensor * ab_cur = cgraph->nodes[i_delayed + 2];
+                    ggml_tensor * scaled = cgraph->nodes[i_delayed + 3];
+                    ggml_tensor * sum    = cgraph->nodes[i_delayed + 4];
+                    if (a_cur->op == GGML_OP_MUL_MAT &&
+                            a_cur->src[0] != node && a_cur->src[1] != node &&
+                            ggml_backend_meta_get_split_state(a_cur, false).axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL &&
+                            ab_cur->op == GGML_OP_MUL_MAT && ab_cur->src[1] == a_cur &&
+                            ggml_backend_meta_get_split_state(ab_cur->src[0], false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED &&
+                            scaled->op == GGML_OP_SCALE && scaled->src[0] == ab_cur &&
+                            sum->op == GGML_OP_ADD &&
+                            ggml_are_same_shape(node, sum) && node->type == sum->type && scaled->type == node->type &&
+                            ((sum->src[0] == node && sum->src[1] == scaled) ||
+                             (sum->src[0] == scaled && sum->src[1] == node)) &&
+                            ggml_backend_meta_get_split_state(sum, false).axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+                        bool compute_match = true;
+                        for (size_t j = 0; j < n_backends; j++) {
+                            auto & bcj = backend_ctx->backend_configs[j];
+                            const bool compute       = bcj.nodes[i]->flags             & GGML_TENSOR_FLAG_COMPUTE;
+                            const bool compute_other = bcj.nodes[i_delayed + 1]->flags & GGML_TENSOR_FLAG_COMPUTE;
+                            if (compute != compute_other) {
+                                compute_match = false;
+                                break;
+                            }
+                        }
+                        if (compute_match) {
+                            return i_delayed + 4;
+                        }
+                    }
+                }
+
                 for (int id = i_delayed + 1; id < cgraph->n_nodes; id++) {
                     ggml_tensor * next = cgraph->nodes[id];
                     if (next->view_src == node) {

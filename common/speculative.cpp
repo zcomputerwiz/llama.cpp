@@ -4067,19 +4067,17 @@ struct solospec_carry_slot {
     std::vector<float>       weights;
 };
 
-static void solospec_extract_carry_topk(
+static void solospec_extract_top_logits(
         const float * logits,
         int32_t n_vocab,
         llama_token mask_id,
         int32_t topk,
-        solospec_carry_slot & out) {
-    out.ids.clear();
-    out.weights.clear();
+        std::vector<std::pair<float, llama_token>> & best) {
+    best.clear();
     if (logits == nullptr || n_vocab <= 0 || topk <= 0) {
         return;
     }
     const int32_t k = std::min(topk, n_vocab);
-    std::vector<std::pair<float, llama_token>> best;
     best.reserve(k);
     for (int32_t id = 0; id < n_vocab; ++id) {
         if ((llama_token) id == mask_id) {
@@ -4103,12 +4101,27 @@ static void solospec_extract_carry_topk(
             });
         }
     }
-    if (best.empty()) {
-        return;
-    }
     std::sort(best.begin(), best.end(), [](const auto & a, const auto & b) {
         return a.first > b.first;
     });
+}
+
+static void solospec_extract_carry_topk(
+        const float * logits,
+        int32_t n_vocab,
+        llama_token mask_id,
+        int32_t topk,
+        solospec_carry_slot & out) {
+    out.ids.clear();
+    out.weights.clear();
+    if (logits == nullptr || n_vocab <= 0 || topk <= 0) {
+        return;
+    }
+    std::vector<std::pair<float, llama_token>> best;
+    solospec_extract_top_logits(logits, n_vocab, mask_id, topk, best);
+    if (best.empty()) {
+        return;
+    }
     const float max_v = best[0].first;
     float sum = 0.0f;
     for (const auto & item : best) {
@@ -4193,6 +4206,16 @@ struct common_speculative_impl_draft_solospec final : public common_speculative_
     std::vector<float> draft_embd_buf;
     std::unordered_map<llama_token, std::vector<float>> embd_cache;
 
+    std::vector<std::mt19937> rngs;
+    std::vector<uint32_t>     rng_seeds;
+    std::vector<uint8_t>      rng_seeded;
+    std::vector<std::pair<float, llama_token>> top_logits_buf;
+    std::vector<llama_token>  cand_ids_buf;
+    std::vector<float>        cand_scores_buf;
+    std::vector<float>        probs_buf;
+    std::vector<int32_t>      sorted_idx_buf;
+    spec_penalty_window       pen_win;
+
     static bool parse_meta_bool(const char * s, bool & out) {
         if (std::strcmp(s, "true") == 0 || std::strcmp(s, "1") == 0) {
             out = true;
@@ -4259,6 +4282,9 @@ struct common_speculative_impl_draft_solospec final : public common_speculative_
         carry_slots.resize(n_seq);
         carry_pos0.assign(n_seq, -1);
         last_draft_pos0.assign(n_seq, -1);
+        rngs.resize(n_seq);
+        rng_seeds.assign(n_seq, 0);
+        rng_seeded.assign(n_seq, 0);
 
         if (params_solo.carry && params_solo.carry_topk > 1) {
             const int32_t d = llama_model_n_embd_inp(model_tgt);
@@ -4294,6 +4320,7 @@ struct common_speculative_impl_draft_solospec final : public common_speculative_
             carry_slots[seq_id].clear();
             carry_pos0[seq_id]      = -1;
             last_draft_pos0[seq_id] = -1;
+            rng_seeded[seq_id]      = 0;
         }
     }
 
@@ -4422,19 +4449,65 @@ struct common_speculative_impl_draft_solospec final : public common_speculative_
         const int ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret == 0) {
             for (const auto & sp : spans) {
-                auto & result = *dparams[sp.seq_id].result;
+                auto & dp = dparams[sp.seq_id];
+                auto & result = *dp.result;
                 result.clear();
+                const bool sample = params_draft.probabilistic && dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
+                if (sample) {
+                    if (!rng_seeded[sp.seq_id] || rng_seeds[sp.seq_id] != dp.seed) {
+                        rng_seeds[sp.seq_id]  = dp.seed;
+                        rng_seeded[sp.seq_id] = 1;
+                        // mix the seed so draft draws stay independent of the target sampler
+                        rngs[sp.seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x9e3779b9u);
+                    }
+                    pen_win.init(dp);
+                }
+                const int32_t k_cand = std::min(n_vocab, std::max(64, dp.top_k > 0 ? std::min(dp.top_k * 2, 256) : 256));
                 for (int32_t i = 0; i < sp.n_draft; ++i) {
                     const int32_t row = params_solo.shifted_logits ? (sp.beg + i) : (sp.beg + 1 + i);
                     const float * logits = llama_get_logits_ith(ctx_tgt, row);
                     if (logits == nullptr) {
                         result.clear();
+                        if (dp.result_q) {
+                            dp.result_q->clear();
+                        }
                         break;
                     }
-                    result.push_back(solospec_argmax_suppress_mask(logits, n_vocab, mask_token_id));
+                    if (!sample) {
+                        result.push_back(solospec_argmax_suppress_mask(logits, n_vocab, mask_token_id));
+                        continue;
+                    }
+                    solospec_extract_top_logits(logits, n_vocab, mask_token_id, k_cand, top_logits_buf);
+                    if (top_logits_buf.empty()) {
+                        break;
+                    }
+                    cand_ids_buf.resize(top_logits_buf.size());
+                    cand_scores_buf.resize(top_logits_buf.size());
+                    for (size_t k = 0; k < top_logits_buf.size(); ++k) {
+                        cand_ids_buf[k]    = top_logits_buf[k].second;
+                        cand_scores_buf[k] = top_logits_buf[k].first;
+                    }
+                    auto & out_q = dp.result_q->emplace_back();
+                    const int32_t pick = spec_sample_candidates(
+                            cand_ids_buf.data(), cand_scores_buf.data(), (int32_t) cand_ids_buf.size(),
+                            pen_win, dp, params_draft.p_min, true, rngs[sp.seq_id],
+                            probs_buf, sorted_idx_buf, &out_q);
+                    if (pick < 0) {
+                        dp.result_q->pop_back();
+                        break;
+                    }
+                    const llama_token tok = cand_ids_buf[pick];
+                    result.push_back(tok);
+                    pen_win.push(tok);
                 }
                 if (result.size() < (size_t) params_draft.n_min) {
                     result.clear();
+                    if (dp.result_q) {
+                        dp.result_q->clear();
+                    }
                 }
             }
         } else {
