@@ -469,6 +469,30 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
     }
 
+    // LoRA factors follow the base weight split on the outer dim so matmuls match tensor-split activations
+    if (tensor_name.size() >= 7 && tensor_name.compare(tensor_name.size() - 7, 7, ".lora_a") == 0) {
+        const std::string weight_name = tensor_name.substr(0, tensor_name.size() - 7);
+        const ggml_tensor * w = ud->model->get_tensor(weight_name.c_str());
+        if (w != nullptr) {
+            const ggml_backend_meta_split_state ws = llama_meta_device_get_split_state(w, userdata);
+            if (ws.axis == GGML_BACKEND_SPLIT_AXIS_0 && tensor->ne[0] == w->ne[0]) {
+                return ws;
+            }
+        }
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
+    if (tensor_name.size() >= 7 && tensor_name.compare(tensor_name.size() - 7, 7, ".lora_b") == 0) {
+        const std::string weight_name = tensor_name.substr(0, tensor_name.size() - 7);
+        const ggml_tensor * w = ud->model->get_tensor(weight_name.c_str());
+        if (w != nullptr) {
+            const ggml_backend_meta_split_state ws = llama_meta_device_get_split_state(w, userdata);
+            if (ws.axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->ne[1] == w->ne[1]) {
+                return ws;
+            }
+        }
+        return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+    }
+
     if (tensor_name.find("meta_split0_") != std::string::npos) {
         GGML_ASSERT(tensor->ne[0] % (int64_t) ud->n_devices == 0);
         ggml_backend_meta_split_state ss = {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};

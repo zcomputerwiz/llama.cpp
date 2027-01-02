@@ -3169,6 +3169,59 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_SOLOKV_FILE"));
     add_opt(common_arg(
+        {"--solospec-lora"}, "FNAME",
+        "SoloSpec draft LoRA GGUF for two-pass self-speculative decoding on the target model",
+        [](common_params & params, const std::string & value) {
+            params.speculative.solospec.lora_path = value;
+            auto & types = params.speculative.types;
+            if (types.size() == 1 && types[0] == COMMON_SPECULATIVE_TYPE_NONE) {
+                types[0] = COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC;
+            } else if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC) == types.end()) {
+                types.push_back(COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC);
+            }
+        }
+    ).set_env("LLAMA_ARG_SOLOSPEC_LORA"));
+    add_opt(common_arg(
+        {"--solospec-lora-scale"}, "SCALE",
+        "SoloSpec draft LoRA scale applied during the bidirectional draft pass (default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.solospec.lora_scale = std::stof(value);
+        }
+    ).set_env("LLAMA_ARG_SOLOSPEC_LORA_SCALE"));
+    add_opt(common_arg(
+        {"--solospec-mask-token"}, "ID",
+        "SoloSpec mask token ID (default: auto-resolve from vocab mask/pad/eos)",
+        [](common_params & params, int value) {
+            params.speculative.solospec.mask_token = (llama_token) value;
+        }
+    ).set_env("LLAMA_ARG_SOLOSPEC_MASK_TOKEN"));
+    add_opt(common_arg(
+        {"--solospec-aligned-logits"},
+        "SoloSpec: read aligned logits[i+1] instead of shifted logits[i] for draft position i+1",
+        [](common_params & params) {
+            params.speculative.solospec.shifted_logits = false;
+            params.speculative.solospec.shifted_logits_set = true;
+        }
+    ).set_env("LLAMA_ARG_SOLOSPEC_ALIGNED_LOGITS"));
+    add_opt(common_arg(
+        {"--solospec-carry"}, {"--no-solospec-carry"},
+        "SoloSpec: seed next draft block with unused verifier predictions from rejected suffix (default: enabled)",
+        [](common_params & params, bool value) {
+            params.speculative.solospec.carry = value;
+            params.speculative.solospec.carry_set = true;
+        }
+    ).set_env("LLAMA_ARG_SOLOSPEC_CARRY"));
+    add_opt(common_arg(
+        {"--solospec-carry-topk"}, "K",
+        "SoloSpec: number of top verifier tokens blended into soft carry embeddings (1 = hard argmax, default: 8)",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 32) {
+                throw std::runtime_error("--solospec-carry-topk must be in [1, 32]");
+            }
+            params.speculative.solospec.carry_topk = value;
+        }
+    ).set_env("LLAMA_ARG_SOLOSPEC_CARRY_TOPK"));
+    add_opt(common_arg(
         {"--loop-cd"}, "W",
         "Qwen4 loop: extrapolate the final hidden state away from the first pass on every token (default from model or loop file, 0 = off)",
         [](common_params & params, const std::string & value) {

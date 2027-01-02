@@ -22,6 +22,7 @@
 #include <map>
 #include <numeric>
 #include <random>
+#include <unordered_map>
 #include <cinttypes>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -341,6 +342,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-dspark",   COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dflash2",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2},
     {"draft-lilicorr", COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR},
+    {"draft-solospec", COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC},
     {"ngram-simple",   COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -472,6 +474,8 @@ struct common_speculative_impl {
     virtual bool process(const common_batch & batch) = 0;
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
+
+    virtual void record_verify_logits(llama_seq_id /*seq_id*/, const int32_t * /*i_batch*/, int32_t /*n_batch*/, uint16_t /*n_accepted*/) {}
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
@@ -4043,6 +4047,443 @@ struct common_speculative_impl_draft_dmtp final : public common_speculative_impl
 };
 
 // state of self-speculation (simple implementation, not ngram-map)
+static llama_token solospec_argmax_suppress_mask(const float * logits, int32_t n_vocab, llama_token mask_id) {
+    llama_token best_id = 0;
+    float best_val = -std::numeric_limits<float>::infinity();
+    for (int32_t id = 0; id < n_vocab; ++id) {
+        if ((llama_token) id == mask_id) {
+            continue;
+        }
+        if (logits[id] > best_val) {
+            best_val = logits[id];
+            best_id = (llama_token) id;
+        }
+    }
+    return best_id;
+}
+
+struct solospec_carry_slot {
+    std::vector<llama_token> ids;
+    std::vector<float>       weights;
+};
+
+static void solospec_extract_carry_topk(
+        const float * logits,
+        int32_t n_vocab,
+        llama_token mask_id,
+        int32_t topk,
+        solospec_carry_slot & out) {
+    out.ids.clear();
+    out.weights.clear();
+    if (logits == nullptr || n_vocab <= 0 || topk <= 0) {
+        return;
+    }
+    const int32_t k = std::min(topk, n_vocab);
+    std::vector<std::pair<float, llama_token>> best;
+    best.reserve(k);
+    for (int32_t id = 0; id < n_vocab; ++id) {
+        if ((llama_token) id == mask_id) {
+            continue;
+        }
+        const float v = logits[id];
+        if ((int32_t) best.size() < k) {
+            best.push_back({ v, (llama_token) id });
+            if ((int32_t) best.size() == k) {
+                std::make_heap(best.begin(), best.end(), [](const auto & a, const auto & b) {
+                    return a.first > b.first;
+                });
+            }
+        } else if (v > best.front().first) {
+            std::pop_heap(best.begin(), best.end(), [](const auto & a, const auto & b) {
+                return a.first > b.first;
+            });
+            best.back() = { v, (llama_token) id };
+            std::push_heap(best.begin(), best.end(), [](const auto & a, const auto & b) {
+                return a.first > b.first;
+            });
+        }
+    }
+    if (best.empty()) {
+        return;
+    }
+    std::sort(best.begin(), best.end(), [](const auto & a, const auto & b) {
+        return a.first > b.first;
+    });
+    const float max_v = best[0].first;
+    float sum = 0.0f;
+    for (const auto & item : best) {
+        const float e = std::exp(item.first - max_v);
+        out.ids.push_back(item.second);
+        out.weights.push_back(e);
+        sum += e;
+    }
+    if (sum <= 0.0f) {
+        out.ids.resize(1);
+        out.weights.assign(1, 1.0f);
+        return;
+    }
+    const float inv_sum = 1.0f / sum;
+    float kept_sum = 0.0f;
+    size_t kept = 0;
+    for (size_t i = 0; i < out.weights.size(); ++i) {
+        const float w = out.weights[i] * inv_sum;
+        if (i == 0 || w >= 1e-4f) {
+            out.ids[kept] = out.ids[i];
+            out.weights[kept] = w;
+            kept_sum += w;
+            ++kept;
+        }
+    }
+    out.ids.resize(kept);
+    out.weights.resize(kept);
+    const float renorm = 1.0f / kept_sum;
+    for (float & w : out.weights) {
+        w *= renorm;
+    }
+}
+
+static void solospec_extract_carry_slots(
+        llama_context * ctx_tgt,
+        const int32_t * i_batch,
+        int32_t n_batch,
+        uint16_t n_accepted,
+        int32_t n_vocab,
+        llama_token mask_id,
+        int32_t topk,
+        std::vector<solospec_carry_slot> & out_carry) {
+    out_carry.clear();
+    if (ctx_tgt == nullptr || i_batch == nullptr || n_batch <= 1) {
+        return;
+    }
+    // match NVlabs/SoloSpec rollout.py: verifier rows after the bonus token seed next draft slots 1..
+    for (int32_t j = (int32_t) n_accepted + 1; j < n_batch - 1; ++j) {
+        const float * logits = llama_get_logits_ith(ctx_tgt, i_batch[j]);
+        if (logits == nullptr) {
+            break;
+        }
+        solospec_carry_slot slot;
+        if (topk <= 1) {
+            slot.ids.push_back(solospec_argmax_suppress_mask(logits, n_vocab, mask_id));
+            slot.weights.push_back(1.0f);
+        } else {
+            solospec_extract_carry_topk(logits, n_vocab, mask_id, topk, slot);
+        }
+        if (slot.ids.empty()) {
+            break;
+        }
+        out_carry.push_back(std::move(slot));
+    }
+}
+
+struct common_speculative_impl_draft_solospec final : public common_speculative_impl {
+    common_params_speculative_draft    params_draft;
+    common_params_speculative_solospec params_solo;
+
+    llama_adapter_lora * lora = nullptr;
+    llama_token mask_token_id = LLAMA_TOKEN_NULL;
+    common_batch batch;
+
+    std::vector<std::vector<solospec_carry_slot>> carry_slots;
+    std::vector<llama_pos>                        carry_pos0;
+    std::vector<llama_pos>                        last_draft_pos0;
+
+    int32_t n_embd_inp = 0;
+    bool    use_soft_carry = false;
+    std::vector<float> mask_embd;
+    std::vector<float> draft_embd_buf;
+    std::unordered_map<llama_token, std::vector<float>> embd_cache;
+
+    static bool parse_meta_bool(const char * s, bool & out) {
+        if (std::strcmp(s, "true") == 0 || std::strcmp(s, "1") == 0) {
+            out = true;
+            return true;
+        }
+        if (std::strcmp(s, "false") == 0 || std::strcmp(s, "0") == 0) {
+            out = false;
+            return true;
+        }
+        return false;
+    }
+
+    common_speculative_impl_draft_solospec(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, n_seq, params.draft.n_max)
+        , params_draft(params.draft)
+        , params_solo(params.solospec) {
+        SPC_TRC("%s", "adding speculative implementation 'draft-solospec'\n");
+
+        llama_context * ctx_tgt = params_draft.ctx_tgt;
+        if (ctx_tgt == nullptr) {
+            throw std::runtime_error("draft-solospec requires a target context");
+        }
+        if (params_solo.lora_path.empty()) {
+            throw std::runtime_error("draft-solospec requires --solospec-lora");
+        }
+
+        const llama_model * model_tgt = llama_get_model(ctx_tgt);
+        lora = llama_adapter_lora_init(const_cast<llama_model *>(model_tgt), params_solo.lora_path.c_str());
+        if (lora == nullptr) {
+            throw std::runtime_error("failed to load SoloSpec LoRA adapter: " + params_solo.lora_path);
+        }
+
+        char meta_buf[64] = {};
+        if (params_solo.mask_token == LLAMA_TOKEN_NULL &&
+                llama_adapter_meta_val_str(lora, "adapter.solospec.mask_token", meta_buf, sizeof(meta_buf)) > 0) {
+            params_solo.mask_token = (llama_token) std::atoi(meta_buf);
+        }
+        if (llama_adapter_meta_val_str(lora, "adapter.solospec.block_size", meta_buf, sizeof(meta_buf)) > 0) {
+            const int32_t block_size = std::atoi(meta_buf);
+            if (block_size > 1 && n_max > block_size - 1) {
+                n_max = block_size - 1;
+            }
+        }
+        if (!params_solo.shifted_logits_set &&
+                llama_adapter_meta_val_str(lora, "adapter.solospec.shifted_logits", meta_buf, sizeof(meta_buf)) > 0) {
+            parse_meta_bool(meta_buf, params_solo.shifted_logits);
+        }
+        if (!params_solo.carry_set &&
+                llama_adapter_meta_val_str(lora, "adapter.solospec.carry", meta_buf, sizeof(meta_buf)) > 0) {
+            parse_meta_bool(meta_buf, params_solo.carry);
+        }
+
+        const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
+        if (params_solo.mask_token != LLAMA_TOKEN_NULL) {
+            mask_token_id = params_solo.mask_token;
+        } else if (llama_vocab_mask(vocab) != LLAMA_TOKEN_NULL) {
+            mask_token_id = llama_vocab_mask(vocab);
+        } else if (llama_vocab_pad(vocab) != LLAMA_TOKEN_NULL) {
+            mask_token_id = llama_vocab_pad(vocab);
+        } else {
+            mask_token_id = llama_vocab_eos(vocab);
+        }
+
+        carry_slots.resize(n_seq);
+        carry_pos0.assign(n_seq, -1);
+        last_draft_pos0.assign(n_seq, -1);
+
+        if (params_solo.carry && params_solo.carry_topk > 1) {
+            const int32_t d = llama_model_n_embd_inp(model_tgt);
+            if (d > 0) {
+                mask_embd.resize((size_t) d);
+                if (llama_model_get_tok_embd_rows(model_tgt, &mask_token_id, 1, mask_embd.data()) == (uint32_t) d) {
+                    n_embd_inp = d;
+                    use_soft_carry = true;
+                } else {
+                    mask_embd.clear();
+                    SPC_WRN("draft-solospec failed to read mask embedding for token %d, falling back to hard carry\n", (int) mask_token_id);
+                }
+            }
+        }
+
+        batch = common_batch(ctx_tgt);
+        SPC_INF("SoloSpec initialized: lora='%s' scale=%.3f mask_token=%d shifted_logits=%d carry=%d topk=%d soft=%d n_max=%d\n",
+                params_solo.lora_path.c_str(), params_solo.lora_scale,
+                (int) mask_token_id, (int) params_solo.shifted_logits, (int) params_solo.carry,
+                use_soft_carry ? params_solo.carry_topk : (params_solo.carry ? 1 : 0),
+                (int) use_soft_carry, n_max);
+    }
+
+    ~common_speculative_impl_draft_solospec() override {
+        if (lora != nullptr) {
+            llama_adapter_lora_free(lora);
+            lora = nullptr;
+        }
+    }
+
+    void clear_seq_carry(llama_seq_id seq_id) {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            carry_slots[seq_id].clear();
+            carry_pos0[seq_id]      = -1;
+            last_draft_pos0[seq_id] = -1;
+        }
+    }
+
+    const float * get_tok_embd_cached(const llama_model * model_tgt, llama_token tok) {
+        if (tok == mask_token_id) {
+            return mask_embd.data();
+        }
+        auto it = embd_cache.find(tok);
+        if (it != embd_cache.end()) {
+            return it->second.data();
+        }
+        if (embd_cache.size() >= 4096) {
+            embd_cache.clear();
+        }
+        std::vector<float> row((size_t) n_embd_inp);
+        if (llama_model_get_tok_embd_rows(model_tgt, &tok, 1, row.data()) != (uint32_t) n_embd_inp) {
+            return mask_embd.data();
+        }
+        auto [ins, _] = embd_cache.emplace(tok, std::move(row));
+        return ins->second.data();
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        clear_seq_carry(seq_id);
+    }
+
+    void reset_state(llama_seq_id seq_id) override {
+        clear_seq_carry(seq_id);
+    }
+
+    bool process(const common_batch & /*batch_in*/) override {
+        // ctx_tgt owns the committed prefix cache directly
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        llama_context * ctx_tgt = params_draft.ctx_tgt;
+        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx_tgt));
+        const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+
+        struct draft_span {
+            llama_seq_id seq_id;
+            llama_pos    pos0;
+            int32_t      beg;
+            int32_t      n_draft;
+        };
+        std::vector<draft_span> spans;
+        batch.clear();
+
+        const llama_model * model_tgt = llama_get_model(ctx_tgt);
+        size_t total_soft_rows = 0;
+        if (use_soft_carry) {
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (!dp.drafting) {
+                    continue;
+                }
+                const int32_t cur_max = (dp.n_max >= 0) ? std::min(n_max, dp.n_max) : n_max;
+                if (cur_max > 0) {
+                    total_soft_rows += (size_t) (cur_max + 1);
+                }
+            }
+            draft_embd_buf.resize(total_soft_rows * (size_t) n_embd_inp);
+        }
+
+        size_t soft_row_cursor = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            const int32_t cur_max = (dp.n_max >= 0) ? std::min(n_max, dp.n_max) : n_max;
+            if (cur_max <= 0) {
+                continue;
+            }
+            const bool use_carry = params_solo.carry && carry_pos0[seq_id] == dp.pos0 && !carry_slots[seq_id].empty();
+            const int32_t beg = (int32_t) batch.size();
+            const int32_t n_block = cur_max + 1;
+            for (int32_t i = 0; i < n_block; ++i) {
+                const bool want_logits = params_solo.shifted_logits ? (i < cur_max) : (i > 0);
+                if (use_soft_carry) {
+                    float * dst = draft_embd_buf.data() + soft_row_cursor * (size_t) n_embd_inp;
+                    if (i == 0) {
+                        const float * e = get_tok_embd_cached(model_tgt, dp.id_last);
+                        std::memcpy(dst, e, (size_t) n_embd_inp * sizeof(float));
+                    } else if (use_carry && (size_t) (i - 1) < carry_slots[seq_id].size()) {
+                        const auto & slot = carry_slots[seq_id][i - 1];
+                        std::fill(dst, dst + n_embd_inp, 0.0f);
+                        for (size_t k = 0; k < slot.ids.size(); ++k) {
+                            const float w = slot.weights[k];
+                            const float * e = get_tok_embd_cached(model_tgt, slot.ids[k]);
+                            for (int32_t d = 0; d < n_embd_inp; ++d) {
+                                dst[d] += w * e[d];
+                            }
+                        }
+                    } else {
+                        std::memcpy(dst, mask_embd.data(), (size_t) n_embd_inp * sizeof(float));
+                    }
+                    const llama_pos pos[4] = { dp.pos0 + i, 0, 0, 0 };
+                    batch.add_embd({ dst, 1, (size_t) n_embd_inp }, pos, seq_id, want_logits);
+                    ++soft_row_cursor;
+                } else {
+                    const llama_token tok = (i == 0)
+                        ? dp.id_last
+                        : ((use_carry && (size_t) (i - 1) < carry_slots[seq_id].size())
+                            ? carry_slots[seq_id][i - 1].ids[0]
+                            : mask_token_id);
+                    batch.add(tok, dp.pos0 + i, seq_id, want_logits);
+                }
+            }
+            carry_slots[seq_id].clear();
+            carry_pos0[seq_id]      = -1;
+            last_draft_pos0[seq_id] = dp.pos0;
+            spans.push_back({ seq_id, dp.pos0, beg, cur_max });
+        }
+
+        if (spans.empty()) {
+            return;
+        }
+
+        const bool prev_causal = llama_get_causal_attn(ctx_tgt);
+        float scale = params_solo.lora_scale;
+        llama_set_adapters_lora(ctx_tgt, &lora, 1, &scale);
+        llama_set_causal_attn(ctx_tgt, false);
+
+        const int ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (ret == 0) {
+            for (const auto & sp : spans) {
+                auto & result = *dparams[sp.seq_id].result;
+                result.clear();
+                for (int32_t i = 0; i < sp.n_draft; ++i) {
+                    const int32_t row = params_solo.shifted_logits ? (sp.beg + i) : (sp.beg + 1 + i);
+                    const float * logits = llama_get_logits_ith(ctx_tgt, row);
+                    if (logits == nullptr) {
+                        result.clear();
+                        break;
+                    }
+                    result.push_back(solospec_argmax_suppress_mask(logits, n_vocab, mask_token_id));
+                }
+                if (result.size() < (size_t) params_draft.n_min) {
+                    result.clear();
+                }
+            }
+        } else {
+            SPC_WRN("draft-solospec llama_process returned %d\n", ret);
+        }
+
+        // always roll back tentative draft KV/recurrent state and restore verifier mode
+        llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
+        bool rollback_ok = true;
+        for (const auto & sp : spans) {
+            if (!llama_memory_seq_rm(mem_tgt, sp.seq_id, sp.pos0, -1)) {
+                SPC_ERR("draft-solospec failed to roll back tentative state for seq %d from pos %d\n", (int) sp.seq_id, (int) sp.pos0);
+                rollback_ok = false;
+            }
+        }
+        llama_set_causal_attn(ctx_tgt, prev_causal);
+        llama_set_adapters_lora(ctx_tgt, nullptr, 0, nullptr);
+        if (!rollback_ok) {
+            throw std::runtime_error("draft-solospec failed to roll back tentative draft state");
+        }
+    }
+
+    void record_verify_logits(llama_seq_id seq_id, const int32_t * i_batch, int32_t n_batch, uint16_t n_accepted) override {
+        if (!params_solo.carry || seq_id < 0 || seq_id >= (llama_seq_id) n_seq ||
+                i_batch == nullptr || n_batch <= 1 || last_draft_pos0[seq_id] < 0) {
+            return;
+        }
+        llama_context * ctx_tgt = params_draft.ctx_tgt;
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt)));
+        carry_slots[seq_id].clear();
+        carry_pos0[seq_id] = -1;
+        const int32_t topk = use_soft_carry ? params_solo.carry_topk : 1;
+        solospec_extract_carry_slots(ctx_tgt, i_batch, n_batch, n_accepted, n_vocab, mask_token_id, topk, carry_slots[seq_id]);
+        if (!carry_slots[seq_id].empty()) {
+            carry_pos0[seq_id] = last_draft_pos0[seq_id] + 1 + (llama_pos) n_accepted;
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t /*n_accepted*/, bool is_other) override {
+        if (is_other) {
+            clear_seq_carry(seq_id);
+        }
+    }
+
+    bool manages_draft_kv() const override {
+        return true;
+    }
+};
+
 struct common_speculative_impl_ngram_simple : public common_speculative_impl {
     common_params_speculative_ngram_map params;
 
@@ -4530,6 +4971,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:   return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:  return "draft-dflash2";
         case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR: return "draft-lilicorr";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC: return "draft-solospec";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:   return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:    return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
@@ -4620,6 +5062,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
@@ -4977,7 +5420,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -4988,6 +5431,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC, params.draft.ctx_tgt != nullptr && !params.solospec.lora_path.empty());
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_MTP,      params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,   params.draft.ctx_dft != nullptr);
@@ -5004,6 +5448,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 break;
             case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_simple>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_SOLOSPEC: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_solospec>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3: {
@@ -5544,6 +5992,21 @@ void common_speculative_draft(common_speculative * spec) {
         if (dp.drafting) {
             dp.drafting = false;
         }
+    }
+}
+
+void common_speculative_record_verify_logits(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const int32_t * i_batch,
+        int32_t n_batch,
+        uint16_t n_accepted) {
+    if (spec == nullptr || seq_id < 0 || (size_t) seq_id >= spec->impl_last.size()) {
+        return;
+    }
+    common_speculative_impl * impl = spec->impl_last[seq_id];
+    if (impl != nullptr) {
+        impl->record_verify_logits(seq_id, i_batch, n_batch, n_accepted);
     }
 }
 

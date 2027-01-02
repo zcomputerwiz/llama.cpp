@@ -9,6 +9,8 @@ import argparse
 import os
 import sys
 import json
+import math
+import re
 from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence, SupportsIndex, cast
@@ -269,14 +271,111 @@ class LoraTorchTensor:
             raise NotImplementedError
 
 
-def get_base_tensor_name(lora_tensor_name: str) -> str:
-    base_name = lora_tensor_name.replace("base_model.model.", "")
-    base_name = base_name.replace(".lora_A.weight", ".weight")
-    base_name = base_name.replace(".lora_B.weight", ".weight")
-    # models produced by mergekit-extract-lora have token embeddings in the adapter
-    base_name = base_name.replace(".lora_embedding_A", ".weight")
-    base_name = base_name.replace(".lora_embedding_B", ".weight")
+_LORA_SUFFIX_RE = re.compile(
+    r"\.(?:(lora_[AB])(?:\.([^.]+))?\.weight|(lora_embedding_[AB])(?:\.([^.]+))?)$"
+)
+
+
+def parse_lora_tensor_name(lora_tensor_name: str, adapter_name: str | None = None) -> tuple[str, str | None]:
+    name = lora_tensor_name.replace("base_model.model.", "")
+    match = _LORA_SUFFIX_RE.search(name)
+    if match is None:
+        return (name, None)
+
+    lin_kind, lin_suffix, emb_kind, emb_suffix = match.groups()
+    if lin_kind is not None:
+        kind, name_suffix = lin_kind, lin_suffix
+    else:
+        if emb_suffix == "weight":
+            return (name, None)
+        kind, name_suffix = emb_kind, emb_suffix
+
+    if adapter_name is not None and name_suffix is not None and name_suffix != adapter_name:
+        return ("", "SKIP")
+
+    base_name = name[:match.start()] + ".weight"
+    ab_kind = "A" if kind.endswith("A") else "B"
+    return (base_name, ab_kind)
+
+
+def get_base_tensor_name(lora_tensor_name: str, adapter_name: str | None = None) -> str:
+    base_name, _ = parse_lora_tensor_name(lora_tensor_name, adapter_name)
     return base_name
+
+
+def _match_peft_pattern(pattern_dict: dict[str, Any], key: str) -> Any | None:
+    if not pattern_dict:
+        return None
+    for pat, val in pattern_dict.items():
+        if key == pat or key.endswith(pat) or re.search(pat, key):
+            return val
+    return None
+
+
+def compute_lora_b_scale(lparams: dict[str, Any], base_name: str, mod_r: int, gguf_alpha: float) -> float:
+    mod_key = base_name[:-7] if base_name.endswith(".weight") else base_name
+    base_r = int(lparams.get("r", mod_r))
+    base_alpha = float(lparams.get("lora_alpha", gguf_alpha))
+
+    pat_r = _match_peft_pattern(lparams.get("rank_pattern") or {}, mod_key)
+    pat_a = _match_peft_pattern(lparams.get("alpha_pattern") or {}, mod_key)
+    eff_r = int(pat_r) if pat_r is not None else mod_r
+    eff_alpha = float(pat_a) if pat_a is not None else base_alpha
+
+    if eff_r <= 0:
+        return 1.0
+    if lparams.get("use_rslora", False):
+        peft_scale = eff_alpha / math.sqrt(eff_r)
+    else:
+        peft_scale = eff_alpha / eff_r
+    gguf_scale = gguf_alpha / mod_r
+    if gguf_scale == 0.0:
+        return 1.0
+    _ = base_r
+    return peft_scale / gguf_scale
+
+
+def load_solospec_meta(dir_lora: Path, lparams: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    raw: dict[str, Any] = {}
+    for fname in ("solospec_config.json", "manifest.json"):
+        cfg_path = dir_lora / fname
+        if cfg_path.is_file():
+            with open(cfg_path, "r") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                raw.update(data)
+                if isinstance(data.get("solospec"), dict):
+                    raw.update(data["solospec"])
+    if isinstance(lparams.get("solospec"), dict):
+        raw.update(lparams["solospec"])
+
+    meta: dict[str, Any] = {}
+    if "mask_token" in raw and raw["mask_token"] is not None:
+        meta["mask_token"] = int(raw["mask_token"])
+    elif "mask_token_id" in raw and raw["mask_token_id"] is not None:
+        meta["mask_token"] = int(raw["mask_token_id"])
+
+    if "block_size" in raw and raw["block_size"] is not None:
+        meta["block_size"] = int(raw["block_size"])
+    elif "draft_width" in raw and raw["draft_width"] is not None:
+        meta["block_size"] = int(raw["draft_width"])
+
+    if "shifted_logits" in raw and raw["shifted_logits"] is not None:
+        meta["shifted_logits"] = bool(raw["shifted_logits"])
+
+    if "carry" in raw and raw["carry"] is not None:
+        meta["carry"] = bool(raw["carry"])
+
+    if args.solospec_mask_token is not None:
+        meta["mask_token"] = int(args.solospec_mask_token)
+    if args.solospec_block_size is not None:
+        meta["block_size"] = int(args.solospec_block_size)
+    if args.solospec_aligned_logits:
+        meta["shifted_logits"] = False
+    if args.solospec_carry:
+        meta["carry"] = True
+
+    return meta
 
 
 def parse_args() -> argparse.Namespace:
@@ -317,6 +416,26 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--trust-remote-code", default=False, action="store_true",
         help="trust remote code in the model",
+    )
+    parser.add_argument(
+        "--adapter-name", type=str, default=None,
+        help="select a specific named PEFT adapter when keys include .lora_A.<name>.weight / .lora_B.<name>.weight",
+    )
+    parser.add_argument(
+        "--solospec-mask-token", type=int, default=None,
+        help="write adapter.solospec.mask_token GGUF metadata",
+    )
+    parser.add_argument(
+        "--solospec-block-size", type=int, default=None,
+        help="write adapter.solospec.block_size GGUF metadata",
+    )
+    parser.add_argument(
+        "--solospec-aligned-logits", action="store_true",
+        help="write adapter.solospec.shifted_logits=false GGUF metadata",
+    )
+    parser.add_argument(
+        "--solospec-carry", action="store_true",
+        help="write adapter.solospec.carry=true GGUF metadata",
     )
     parser.add_argument(
         "lora_path", type=Path,
@@ -411,13 +530,17 @@ if __name__ == '__main__':
             model_arch = model_class.model_arch
 
             lora_alpha: float
+            solospec_meta: dict[str, Any]
+            adapter_name: str | None
 
-            def __init__(self, *args, dir_lora_model: Path, lora_alpha: float, **kwargs):
+            def __init__(self, *args, dir_lora_model: Path, lora_alpha: float, solospec_meta: dict[str, Any] | None = None, adapter_name: str | None = None, **kwargs):
 
                 super().__init__(*args, **kwargs)
 
                 self.dir_model_card = dir_lora_model
                 self.lora_alpha = float(lora_alpha)
+                self.solospec_meta = solospec_meta or {}
+                self.adapter_name = adapter_name
 
             def set_vocab(self):
                 pass
@@ -429,6 +552,14 @@ if __name__ == '__main__':
             def set_gguf_parameters(self):
                 logger.debug("GGUF KV: %s = %d", gguf.Keys.Adapter.LORA_ALPHA, self.lora_alpha)
                 self.gguf_writer.add_float32(gguf.Keys.Adapter.LORA_ALPHA, self.lora_alpha)
+                if "mask_token" in self.solospec_meta:
+                    self.gguf_writer.add_int32("adapter.solospec.mask_token", int(self.solospec_meta["mask_token"]))
+                if "block_size" in self.solospec_meta:
+                    self.gguf_writer.add_uint32("adapter.solospec.block_size", int(self.solospec_meta["block_size"]))
+                if "shifted_logits" in self.solospec_meta:
+                    self.gguf_writer.add_bool("adapter.solospec.shifted_logits", bool(self.solospec_meta["shifted_logits"]))
+                if "carry" in self.solospec_meta:
+                    self.gguf_writer.add_bool("adapter.solospec.carry", bool(self.solospec_meta["carry"]))
                 alora_invocation_tokens = lparams.get("alora_invocation_tokens")
                 invocation_string = lparams.get("invocation_string")
                 if invocation_string and not alora_invocation_tokens:
@@ -464,15 +595,17 @@ if __name__ == '__main__':
                 for name, tensor in lora_model.items():
                     if self.lazy:
                         tensor = LazyTorchTensor.from_eager(tensor)
-                    base_name = get_base_tensor_name(name)
+                    base_name, ab_kind = parse_lora_tensor_name(name, self.adapter_name)
+                    if ab_kind == "SKIP":
+                        continue
                     # filter base name, ignore tensor transformations for now
                     data_gen = lambda g=tensor: g  # noqa: E731
                     if (titem := self.filter_tensors((base_name, data_gen))) is None:
                         continue
                     base_name, _ = titem
                     # note: mergekit-extract-lora also adds token embeddings to the adapter
-                    is_lora_a = ".lora_A.weight" in name or ".lora_embedding_A" in name
-                    is_lora_b = ".lora_B.weight" in name or ".lora_embedding_B" in name
+                    is_lora_a = ab_kind == "A"
+                    is_lora_b = ab_kind == "B"
                     if not is_lora_a and not is_lora_b:
                         if ".base_layer.weight" in name:
                             continue
@@ -500,7 +633,10 @@ if __name__ == '__main__':
                 for name, tensor in tensor_map.items():
                     assert tensor.A is not None
                     assert tensor.B is not None
-                    yield (name, cast(torch.Tensor, LoraTorchTensor(tensor.A, tensor.B)))
+                    mod_r = int(tensor.B.shape[-1])
+                    b_scale = compute_lora_b_scale(lparams, name, mod_r, self.lora_alpha)
+                    b_tensor = tensor.B * b_scale if abs(b_scale - 1.0) > 1e-6 else tensor.B
+                    yield (name, cast(torch.Tensor, LoraTorchTensor(tensor.A, b_tensor)))
 
             def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
                 dest = list(super().modify_tensors(data_torch, name, bid))
@@ -529,7 +665,10 @@ if __name__ == '__main__':
                     yield (dest_name + ".lora_a", lora_a)
                     yield (dest_name + ".lora_b", lora_b)
 
-        alpha: float = lparams["lora_alpha"]
+        alpha: float = float(lparams["lora_alpha"])
+        r_val = float(lparams.get("r", 0))
+        gguf_alpha = alpha * math.sqrt(r_val) if lparams.get("use_rslora", False) and r_val > 0 else alpha
+        solospec_meta = load_solospec_meta(dir_lora, lparams, args)
 
         model_instance = LoraModel(
             dir_base_model,
@@ -540,7 +679,9 @@ if __name__ == '__main__':
             eager=args.no_lazy,
             dry_run=args.dry_run,
             dir_lora_model=dir_lora,
-            lora_alpha=alpha,
+            lora_alpha=gguf_alpha,
+            solospec_meta=solospec_meta,
+            adapter_name=args.adapter_name,
             hparams=hparams,
             remote_hf_model_id=base_model_id,
         )

@@ -15,6 +15,7 @@
 
 #include <array>
 #include <map>
+#include <unordered_set>
 #include <vector>
 
 struct llama_model;
@@ -153,6 +154,7 @@ struct llama_context {
 
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
+    bool adapters_lora_match(const llama_adapter_loras & map, llama_adapter_lora ** adapters, size_t n_adapters, float * scales) const;
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
     bool set_adapter_cvec(
@@ -333,7 +335,7 @@ private:
     llm_graph_result * get_gf_res_prev();
 
     // make the graph slot for this batch size and input type the one in use
-    void graph_slot_select(uint32_t n_tokens, bool embd);
+    void graph_slot_select(uint32_t n_tokens, bool embd, bool non_causal, bool has_lora);
 
     // the previous graphs can no longer be reused
     void graph_res_reset();
@@ -413,6 +415,7 @@ private:
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
+    llama_adapter_loras_ptr loras_prev; // alternate LoRA map for pointer-stable A/B toggles
 
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
@@ -496,6 +499,9 @@ private:
 
     bool sched_need_reserve = true;
 
+    std::unordered_set<const llama_adapter_lora *> loras_reserved;
+    size_t loras_reserved_max = 0;
+
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
     bool graph_has_logits = true;
@@ -570,7 +576,7 @@ private:
     // Small batches of different sizes alternate in speculative decoding. Each size keeps its scheduler and graphs, so that a switch needs no rebuild.
     // The slot in use is swapped with the members above. The schedulers share the compute buffers.
     struct graph_slot {
-        uint32_t n_tokens = 0; // 0 = larger batches, more than 32 = embeddings
+        uint32_t key      = 0; // 0 = larger batches; flags separate embd, non-causal, and LoRA graphs
         uint64_t last_use = 0;
 
         ggml_backend_sched_ptr              sched;
@@ -579,8 +585,8 @@ private:
     };
 
     std::vector<graph_slot> graph_slots; // the slots not in use
-    uint32_t graph_slot_n_tokens = 0;    // the slot in use
-    uint64_t graph_slot_use      = 0;
+    uint32_t graph_slot_key = 0;         // the slot in use
+    uint64_t graph_slot_use = 0;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

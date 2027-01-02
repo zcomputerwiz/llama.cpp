@@ -1093,6 +1093,12 @@ void llama_context::sched_reserve() {
 
     sched_need_reserve = false;
 
+    loras_reserved.clear();
+    loras_reserved_max = loras->size();
+    for (const auto & it : *loras) {
+        loras_reserved.insert(it.first);
+    }
+
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
@@ -1328,10 +1334,12 @@ void llama_context::sched_reserve() {
                             });
         const bool solokv = has_meta && model.hparams.is_solokv() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
                             cparams.n_seq_max == 1;
+        const bool solospec_tp = has_meta && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                                 cparams.n_seq_max == 1 && (!loras_reserved.empty() || !loras->empty());
         // other split modes use graph_slots
         gf_cache_enabled = !model.no_alloc() && !opt_ctx && !cparams.pipeline_parallel && tensor_split &&
-                           (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp || gf_cache_muse || solokv) &&
-                           (gf_cache_meta_mtp || gf_cache_muse || solokv || total_compute_bytes <= (size_t) 96 * 1024 * 1024);
+                           (!has_meta || model.arch == LLM_ARCH_DFLASH || gf_cache_meta_mtp || gf_cache_muse || solokv || solospec_tp) &&
+                           (gf_cache_meta_mtp || gf_cache_muse || solokv || solospec_tp || total_compute_bytes <= (size_t) 96 * 1024 * 1024);
         gf_cache_meta = gf_cache_enabled && has_meta;
     }
 
@@ -2391,41 +2399,70 @@ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_a
         return;
     }
 
-    loras.reset(new llama_adapter_loras());
+    auto map_is_live = [&](const llama_adapter_loras_ptr & map) {
+        if (!map) {
+            return false;
+        }
+        for (const auto & it : *map) {
+            if (model.loras.find(it.first) == model.loras.end()) {
+                return false;
+            }
+        }
+        return true;
+    };
 
-    for (size_t i = 0; i < n_adapters; i ++) {
-        if (scales[i] != 0.0f) {
-            loras->insert({adapters[i], scales[i]});
+    if (map_is_live(loras_prev) && adapters_lora_match(*loras_prev, adapters, n_adapters, scales)) {
+        std::swap(loras, loras_prev);
+    } else {
+        if (map_is_live(loras)) {
+            loras_prev = std::move(loras);
+        }
+        loras.reset(new llama_adapter_loras());
+
+        for (size_t i = 0; i < n_adapters; i++) {
+            if (scales[i] != 0.0f) {
+                loras->insert({adapters[i], scales[i]});
+            }
         }
     }
 
-    sched_need_reserve = true;
+    bool need_reserve = loras->size() > loras_reserved_max;
+    if (!need_reserve) {
+        for (const auto & it : *loras) {
+            if (loras_reserved.find(it.first) == loras_reserved.end()) {
+                need_reserve = true;
+                break;
+            }
+        }
+    }
+    if (need_reserve) {
+        sched_need_reserve = true;
+    }
 }
 
-bool llama_context::adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
-    LLAMA_LOG_DEBUG("%s: adapters = %p\n", __func__, (void *) adapters);
-
+bool llama_context::adapters_lora_match(const llama_adapter_loras & map, llama_adapter_lora ** adapters, size_t n_adapters, float * scales) const {
     // Adapters with a zero scale are never added to `loras`, so also ignore them for the comparison.
     size_t n_non_zero = 0;
 
-    for (size_t i = 0; i < n_adapters; i ++) {
+    for (size_t i = 0; i < n_adapters; i++) {
         if (scales[i] == 0.0f) {
             continue;
         }
         n_non_zero++;
 
-        auto it = loras->find(adapters[i]);
+        auto it = map.find(adapters[i]);
 
-        if (it == loras->end() || it->second != scales[i]) {
+        if (it == map.end() || it->second != scales[i]) {
             return false;
         }
     }
 
-    if (n_non_zero != loras->size()) {
-        return false;
-    }
+    return n_non_zero == map.size();
+}
 
-    return true;
+bool llama_context::adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
+    LLAMA_LOG_DEBUG("%s: adapters = %p\n", __func__, (void *) adapters);
+    return adapters_lora_match(*loras, adapters, n_adapters, scales);
 }
 
 bool llama_context::set_adapter_cvec(
@@ -2451,15 +2488,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     // the tensor split has its own graph cache below
-    graph_slot_select(ubatch.n_tokens, ubatch.has_embd() || ubatch.embd_row);
+    graph_slot_select(ubatch.n_tokens, ubatch.has_embd() || ubatch.embd_row, !cparams.causal_attn, !loras->empty());
 
     llm_graph_result * res = nullptr;
 
     const bool solokv = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
                         model.hparams.is_solokv() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+    const bool solokv_lora = solokv && (!loras_reserved.empty() || !loras->empty());
+    const bool solospec_tp = model.split_mode() == LLAMA_SPLIT_MODE_TENSOR &&
+                             cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                             (!loras_reserved.empty() || !loras->empty());
     // Keep prompt batches on the primary scheduler.
-    const bool cache_shape = solokv ? ubatch.n_tokens <= 8 && n_outputs == ubatch.n_tokens :
+    const bool cache_shape = solokv ? ubatch.n_tokens <= (solokv_lora ? 32u : 8u) && n_outputs == ubatch.n_tokens :
                              gf_cache_muse ? (ubatch.n_tokens == 8 || ubatch.n_tokens == 16) && n_outputs == ubatch.n_tokens :
+                             solospec_tp ? ubatch.n_tokens <= 32u :
                              !gf_cache_meta_mtp || ubatch.n_tokens <= 16;
     if (gf_cache_enabled && !graph_reuse_disable && cache_shape) {
         const auto gparams_key = graph_params(nullptr, ubatch, mctx, gtype, skip_loop_pp);
@@ -2478,7 +2520,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             n_reused++;
         } else {
             // DFlash injects any number of accepted rows, and each count is a graph of its own
-            size_t max_cache_slots = solokv ? 1 : gf_cache_muse ? 2 : gf_cache_meta_mtp ? 12 : model.arch == LLM_ARCH_DFLASH ? 20 : 6;
+            size_t max_cache_slots = solokv ? (solokv_lora ? 2 : 1) : gf_cache_muse ? 2 : gf_cache_meta_mtp ? 12 : model.arch == LLM_ARCH_DFLASH ? 20 : 6;
             if (gf_cache_meta_mtp && !gf_cache.empty() && gf_cache.size() < max_cache_slots) {
                 static const size_t budget = []() -> size_t {
                     const char * mib = std::getenv("LLAMA_META_MTP_CACHE_MIB");
@@ -4051,31 +4093,37 @@ void llama_context::graph_res_reset() {
     }
 }
 
-void llama_context::graph_slot_select(uint32_t n_tokens, bool embd) {
+void llama_context::graph_slot_select(uint32_t n_tokens, bool embd, bool non_causal, bool has_lora) {
     constexpr uint32_t n_tokens_max = 32;
     constexpr size_t   n_slots_max  = 8; // each scheduler reserves about 100 MB for the split inputs
 
-    // pipeline parallelism and the MoE cache keep state in the scheduler or in the compute buffers
-    if (graph_reuse_disable || cparams.pipeline_parallel || cparams.training || moe_cache || tensor_split) {
+    // the MoE cache keeps state in the scheduler or in the compute buffers
+    if (graph_reuse_disable || cparams.training || moe_cache || tensor_split) {
         return;
     }
 
-    if (n_tokens > n_tokens_max) {
-        n_tokens = 0;
-    } else if (embd) {
-        // tokens and embeddings have different graphs
-        n_tokens += n_tokens_max;
+    uint32_t key = (n_tokens > n_tokens_max) ? 0 : n_tokens;
+    if (key != 0) {
+        if (embd) {
+            key |= (1u << 8);
+        }
+        if (non_causal) {
+            key |= (1u << 9);
+        }
+        if (has_lora) {
+            key |= (1u << 10);
+        }
     }
-    if (n_tokens == graph_slot_n_tokens) {
+    if (key == graph_slot_key) {
         return;
     }
 
-    auto it = std::find_if(graph_slots.begin(), graph_slots.end(), [&](const graph_slot & slot) { return slot.n_tokens == n_tokens; });
+    auto it = std::find_if(graph_slots.begin(), graph_slots.end(), [&](const graph_slot & slot) { return slot.key == key; });
     if (it == graph_slots.end()) {
         if (graph_slots.size() < n_slots_max) {
             graph_slot slot;
             // the graph build already assigns tensors to backends, so the scheduler needs its full size now
-            slot.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), gf_res_reserve->get_max_nodes(), false, cparams.op_offload));
+            slot.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), gf_res_reserve->get_max_nodes(), cparams.pipeline_parallel, cparams.op_offload));
             ggml_backend_sched_set_copy_callback(slot.sched.get(), sched_copy_experts, this);
             ggml_backend_sched_set_realloc_callback(slot.sched.get(), sched_graph_realloc, this);
             for (auto & res : slot.gf_res_prev) {
@@ -4086,10 +4134,15 @@ void llama_context::graph_slot_select(uint32_t n_tokens, bool embd) {
         } else {
             it = std::min_element(graph_slots.begin(), graph_slots.end(), [](const graph_slot & a, const graph_slot & b) { return a.last_use < b.last_use; });
         }
-        it->n_tokens = n_tokens;
+        it->key = key;
     }
 
-    std::swap(it->n_tokens,           graph_slot_n_tokens);
+    if (cparams.pipeline_parallel && sched) {
+        // child schedulers share the compute buffer pool, so drain in-flight work before switching
+        ggml_backend_sched_synchronize(sched.get());
+    }
+
+    std::swap(it->key,                graph_slot_key);
     std::swap(it->sched,              sched);
     std::swap(it->gf_res_prev,        gf_res_prev);
     std::swap(it->gf_res_prev_active, gf_res_prev_active);

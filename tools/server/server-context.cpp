@@ -2242,6 +2242,7 @@ private:
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
             try {
+                params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 // the compiled shaders stay in the process after a sleep
                 if (params_base.warmup && !is_resume && !params_base.embedding && llama_model_has_decoder(model_tgt) && !llama_model_has_encoder(model_tgt)) {
                     common_speculative_warmup(params_base.speculative, ctx_tgt, params_base.n_parallel);
@@ -6493,6 +6494,10 @@ private:
 
                 if (trace > 0) {
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                }
+
+                if (!use_tree_verify && !slot.spec_is_replay && synth_probs.empty()) {
+                    common_speculative_record_verify_logits(spec.get(), slot.id, spec_i_batch.data(), (int32_t) spec_i_batch.size(), (uint16_t) (accepted.size() - 1));
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
